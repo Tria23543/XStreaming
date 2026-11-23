@@ -76,6 +76,20 @@ const titlesFingerprint = (titles: any[]): string => {
   return titles.length + ':' + json.length + ':' + hash;
 };
 
+// The previous fingerprint format (productIds only), kept so a
+// cache written by v6.3.8 is still accepted on its first load under
+// the content fingerprint — it is re-saved in the new format on the
+// next save — instead of being refused and leaving an offline open
+// with no cached fallback.
+const legacyTitlesFingerprint = (titles: any[]): string => {
+  const ids = titles.map(t => t.productId).join('|');
+  let hash = 0;
+  for (let i = 0; i < ids.length; i++) {
+    hash = (hash * 31 + ids.charCodeAt(i)) | 0;
+  }
+  return titles.length + ':' + hash;
+};
+
 export const emptySections = (): CatalogSections => ({
   popular: [],
   leaving: [],
@@ -181,7 +195,8 @@ export const loadCatalogCache = (): CatalogCache | null => {
     // accepted; they gain one on the next save.
     if (
       typeof meta.fingerprint === 'string' &&
-      meta.fingerprint !== titlesFingerprint(titles)
+      meta.fingerprint !== titlesFingerprint(titles) &&
+      meta.fingerprint !== legacyTitlesFingerprint(titles)
     ) {
       return null;
     }

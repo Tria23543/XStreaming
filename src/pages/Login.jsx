@@ -92,8 +92,18 @@ function LoginScreen({navigation, route}) {
           source={{uri: authUrl}}
           originWhitelist={['*']}
           setSupportMultipleWindows={false}
-          onLoadStart={() => {
+          onLoadStart={syntheticEvent => {
             loadedUrlRef.current = null;
+            // The load event's own URL is the authoritative record
+            // of the document now loading — independent of
+            // navigation-state timing, which can lag a redirect hop.
+            const startUrl =
+              syntheticEvent &&
+              syntheticEvent.nativeEvent &&
+              syntheticEvent.nativeEvent.url;
+            if (startUrl) {
+              currentUrlRef.current = startUrl;
+            }
             setPageLoading(true);
           }}
           onLoadEnd={syntheticEvent => {
@@ -111,19 +121,25 @@ function LoginScreen({navigation, route}) {
             // callback also fires for subresource requests, and one
             // failed asset or XHR — with or without a file extension
             // in its URL — must not bounce the user out of a page
-            // that is loading or has loaded fine. So the failing URL
-            // is compared with the document's: the loaded document's
-            // URL once a load has finished, the current main-frame
-            // URL while one is in flight. Only an exact match is the
-            // document failing. (A main-frame failure also fires
-            // onError, which lands on the same error screen.)
+            // that is loading or has loaded fine. The fatal case is
+            // judged only while a load is IN FLIGHT (no document has
+            // completed for this navigation): the failing URL must
+            // equal the URL the current load started with, which
+            // onLoadStart records from its own event. Once a document
+            // HAS loaded, no http error is fatal — a same-URL XHR
+            // the page makes to its own endpoint is indistinguishable
+            // from a document load by URL alone, and the page handles
+            // those responses itself.
             const errorUrl =
               (syntheticEvent &&
                 syntheticEvent.nativeEvent &&
                 syntheticEvent.nativeEvent.url) ||
               '';
-            const documentUrl = loadedUrlRef.current || currentUrlRef.current;
-            if (errorUrl && documentUrl && errorUrl === documentUrl) {
+            if (
+              !loadedUrlRef.current &&
+              errorUrl &&
+              errorUrl === currentUrlRef.current
+            ) {
               setLoadError(true);
               return;
             }

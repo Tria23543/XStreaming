@@ -19,6 +19,15 @@ export default class TokenStore {
     return this._revision;
   }
 
+  // Signal that an authoritative writer outside any refresh flow
+  // (an interactive login) replaced the store's contents: a refresh
+  // that captured the old revision must no longer persist into it.
+  // (Not folded into save(): refreshTokens saves twice and would
+  // invalidate its own second save.)
+  invalidate() {
+    this._revision += 1;
+  }
+
   load() {
     this._revision += 1;
     let tokens = null;

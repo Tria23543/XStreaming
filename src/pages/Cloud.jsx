@@ -101,6 +101,12 @@ function CloudScreen({navigation}) {
   // current account's it may leave up. Null when the screen's
   // provenance is unknown (a cache serve).
   const appliedTokenRef = React.useRef(null);
+  // The account owner (from the web token) whose fetch applied the
+  // titles, stamped alongside appliedTokenRef: the foreign-catalog
+  // test compares owners when both are known, because a same-account
+  // token re-mint replaces the token OBJECT and must not condemn
+  // its own account's catalog.
+  const appliedOwnerRef = React.useRef(null);
   // False only once the screen has unmounted: a superseded fetch
   // hands its refetch to the newest effect run, but must not start
   // work for a screen that no longer exists.
@@ -283,6 +289,23 @@ function CloudScreen({navigation}) {
     }
   }, []);
 
+  // Whether the fetch-applied catalog on screen belongs to a
+  // different account than the current one: by owner when both
+  // owners are known, else by token identity. A cache serve is never
+  // foreign (appliedTokenRef is null then).
+  const fetchAppliedCatalogIsForeign = currentToken => {
+    const applied = appliedTokenRef.current;
+    if (!applied || applied === currentToken) {
+      return false;
+    }
+    const appliedOwner = appliedOwnerRef.current;
+    const currentOwner = catalogOwnerOf(webTokenRef.current);
+    if (appliedOwner && currentOwner) {
+      return appliedOwner !== currentOwner;
+    }
+    return true;
+  };
+
   React.useEffect(() => {
     let cancelled = false;
     const handleFetchError = e => {
@@ -368,11 +391,9 @@ function CloudScreen({navigation}) {
           // must not stay up behind it: no effect run will retry, so
           // drop it here exactly as the background path does once its
           // retries are exhausted.
-          if (
-            appliedTokenRef.current &&
-            appliedTokenRef.current !== xCloudToken
-          ) {
+          if (fetchAppliedCatalogIsForeign(xCloudToken)) {
             appliedTokenRef.current = null;
+            appliedOwnerRef.current = null;
             applyCatalog([], emptySections());
           }
           handleFetchError(e);
@@ -399,11 +420,9 @@ function CloudScreen({navigation}) {
                   fetchGamesRef.current(true);
                 }
               }, 5000);
-            } else if (
-              appliedTokenRef.current &&
-              appliedTokenRef.current !== xCloudToken
-            ) {
+            } else if (fetchAppliedCatalogIsForeign(xCloudToken)) {
               appliedTokenRef.current = null;
+              appliedOwnerRef.current = null;
               applyCatalog([], emptySections());
             }
           }
@@ -468,6 +487,8 @@ function CloudScreen({navigation}) {
                 // the genre memo and keyword filter dereference the
                 // raw list, so partial data needs it too.
                 appliedTokenRef.current = xCloudToken;
+                appliedOwnerRef.current =
+                  catalogOwnerOf(webTokenRef.current);
                 setTitles(
                   (partialTitles || [])
                     .filter(
@@ -525,6 +546,8 @@ function CloudScreen({navigation}) {
               // curated list must not hold the whole tab hostage
               // while everything waits for it.
               appliedTokenRef.current = xCloudToken;
+              appliedOwnerRef.current =
+                catalogOwnerOf(webTokenRef.current);
               applyCatalog(_titles, lastSectionsRef.current);
               const aux = await auxPromise;
               // Check the token AGAIN after the wait: the curated
@@ -564,6 +587,8 @@ function CloudScreen({navigation}) {
               };
               lastFetchToken.current = xCloudToken;
               appliedTokenRef.current = xCloudToken;
+              appliedOwnerRef.current =
+                catalogOwnerOf(webTokenRef.current);
               catalogRetryCountRef.current = 0;
               // A retry timer armed by an earlier failure must not
               // fire now that a fetch has succeeded: it would
@@ -609,6 +634,7 @@ function CloudScreen({navigation}) {
             // Provenance unknown for fail()'s foreign-catalog drop:
             // a cache display must never be dropped by it.
             appliedTokenRef.current = null;
+            appliedOwnerRef.current = null;
             cacheApplied.current = true;
             cacheSavedAt.current = cache.savedAt;
             // Stamp lastFetchToken ONLY when the owner is known to

@@ -239,6 +239,12 @@ export default class Xal {
     this._webToken = undefined;
     this._xhomeToken = undefined;
     this._xcloudToken = undefined;
+    // The login also replaces the store for any silent refresh still
+    // in flight: invalidate the revision it captured, or its saves
+    // race this one last-writer-wins — persisting the previous
+    // account's tokens, or a mixed user/Sisu pairing, over the login
+    // that just completed.
+    tokenStore.invalidate();
     tokenStore.save();
     return true;
   }

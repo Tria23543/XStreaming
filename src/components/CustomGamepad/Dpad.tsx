@@ -2,10 +2,6 @@ import React from 'react';
 import {View, TouchableOpacity, StyleSheet} from 'react-native';
 import {SvgXml} from 'react-native-svg';
 
-// The plus outline in a 100x100 box (the cross spans 37.5%..62.5% on
-// both axes), drawn by the SVG layer below.
-const DPAD_OUTLINE_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" preserveAspectRatio="none"><polygon points="38.5,1 61.5,1 61.5,38.5 99,38.5 99,61.5 61.5,61.5 61.5,99 38.5,99 38.5,61.5 1,61.5 1,38.5 38.5,38.5" fill="none" stroke="#ffffff" stroke-width="2"/></svg>`;
-
 type Props = {
   style?: any;
   scale?: number;
@@ -31,6 +27,19 @@ const Dpad: React.FC<Props> = ({
     onPressOut && onPressOut(name);
   };
 
+  // The plus outline (the cross spans 37.5%..62.5% on both axes),
+  // computed in px for the pad's actual size rather than stretched
+  // from a fixed viewBox, so the stroke is the constant 2px the old
+  // borders drew at every size and aspect ratio. The polygon is
+  // inset by half the stroke, like the inside borders it replaces.
+  const outlineW = size * scale;
+  const outlineH = (height !== undefined ? height : size) * scale;
+  const ox1 = outlineW * 0.375;
+  const ox2 = outlineW * 0.625;
+  const oy1 = outlineH * 0.375;
+  const oy2 = outlineH * 0.625;
+  const outlineSvg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${outlineW} ${outlineH}"><polygon points="${ox1 + 1},1 ${ox2 - 1},1 ${ox2 - 1},${oy1 + 1} ${outlineW - 1},${oy1 + 1} ${outlineW - 1},${oy2 - 1} ${ox2 - 1},${oy2 - 1} ${ox2 - 1},${outlineH - 1} ${ox1 + 1},${outlineH - 1} ${ox1 + 1},${oy2 - 1} 1,${oy2 - 1} 1,${oy1 + 1} ${ox1 + 1},${oy1 + 1}" fill="none" stroke="#ffffff" stroke-width="2"/></svg>`;
+
   return (
     <View
       style={[
@@ -48,7 +57,7 @@ const Dpad: React.FC<Props> = ({
         style,
       ]}>
       <View style={styles.outline} pointerEvents="none">
-        <SvgXml xml={DPAD_OUTLINE_SVG} width="100%" height="100%" />
+        <SvgXml xml={outlineSvg} width="100%" height="100%" />
       </View>
       <TouchableOpacity
         style={[styles.button, styles.dpadLeft]}

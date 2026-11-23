@@ -94,8 +94,15 @@ function HomeScreen({navigation, route}) {
   React.useEffect(() => {
     _isFocused.current = isFocused;
     if (isFocused && pendingLoginPromptRef.current) {
-      pendingLoginPromptRef.current = false;
-      if (!_redirect.current && promptLoginRef.current) {
+      if (_redirect.current?.sisuAuth?.MsaOauthRedirect) {
+        // A usable redirect arrived meanwhile: the standalone Login
+        // button renders, so no replay is needed. (The test is the
+        // URL test the button itself uses — a redirect object
+        // without the OAuth URL renders no button and must not
+        // retire the pending prompt.)
+        pendingLoginPromptRef.current = false;
+      } else if (promptLoginRef.current) {
+        pendingLoginPromptRef.current = false;
         promptLoginRef.current();
       }
     }

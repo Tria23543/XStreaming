@@ -198,6 +198,10 @@ function StreamScreen({navigation, route}) {
   // stop/restart side effects).
   const timeoutExitFinishedRef = React.useRef(false);
   const timeoutExitInFlightRef = React.useRef(false);
+  // True while the session effect is live; its cleanup clears it.
+  // Async completions that outlive the screen (a stopStream promise
+  // settling after unmount) check it before causing effects.
+  const streamAliveRef = React.useRef(false);
   const [modalMaxHeight, setModalMaxHeight] = React.useState(250);
   const [message, setMessage] = React.useState('');
   const [messageSending, setMessageSending] = React.useState(false);
@@ -286,6 +290,7 @@ function StreamScreen({navigation, route}) {
     closedAlertShownRef.current = false;
     timeoutExitFinishedRef.current = false;
     timeoutExitInFlightRef.current = false;
+    streamAliveRef.current = true;
     const tokens = streamTokensRef.current || {};
     let builtHomeApi = null;
     let builtCloudApi = null;
@@ -340,6 +345,7 @@ function StreamScreen({navigation, route}) {
     );
 
     return () => {
+      streamAliveRef.current = false;
       timeoutIds.forEach(id => clearTimeout(id));
       Orientation.unlockAllOrientations();
       timer.current && clearInterval(timer.current);
@@ -447,7 +453,11 @@ function StreamScreen({navigation, route}) {
   };
 
   const handleExit = () => {
-    if (isExiting) {
+    // exitedRef as well as the state: finishExit resets isExiting
+    // when the first exit completes, and a late trigger (the
+    // streamingClosed alert's Confirm or dismiss timer, firing after
+    // the user was already taken Home) must not run a second exit.
+    if (isExiting || exitedRef.current) {
       return;
     }
     // Mark the exit as begun NOW, not when finishExit's navigation
@@ -499,6 +509,12 @@ function StreamScreen({navigation, route}) {
     }
     timeoutExitInFlightRef.current = true;
     const finishTimeoutExit = () => {
+      // The user already left: a stopStream promise settling late
+      // must not arm the restart timer now — nothing would clear it,
+      // and the app would restart over whatever the user moved on to.
+      if (!streamAliveRef.current) {
+        return;
+      }
       if (timeoutExitFinishedRef.current) {
         return;
       }
@@ -994,11 +1010,20 @@ function StreamScreen({navigation, route}) {
     setShowModal(false);
     // If the WebView never answers with streamingClosed/exit, leave via
     // handleExit anyway instead of stranding the user on a dead picture.
-    // (The streamingClosed handler clears this timer when it does answer.)
+    // If it DOES answer, the streamingClosed alert takes over the exit
+    // and this timer stands down when it fires (below).
     if (exitFallbackTimer.current) {
       clearTimeout(exitFallbackTimer.current);
     }
     exitFallbackTimer.current = setTimeout(() => {
+      exitFallbackTimer.current = null;
+      // The streamingClosed alert is up: it owns the exit from here
+      // (its Confirm and onDismiss both lead to handleExit). Firing
+      // handleExit underneath it would leave the alert floating over
+      // Home, where its callbacks would attempt a second exit.
+      if (closedAlertShownRef.current) {
+        return;
+      }
       handleExit();
     }, 2000);
   };
