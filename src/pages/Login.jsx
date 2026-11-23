@@ -18,10 +18,15 @@ function LoginScreen({navigation, route}) {
   // show a loader rather than the "no login link" error.
   const [paramsChecked, setParamsChecked] = React.useState(false);
   const redirectHandled = React.useRef(false);
-  // True once the login document itself has finished loading for the
-  // current WebView mount: from then on, http errors can only come
-  // from subresources/XHR, never from the document.
-  const documentLoadedRef = React.useRef(false);
+  // The URL of the login document that most recently finished
+  // loading (null while a load is in flight), and the WebView's
+  // current main-frame URL as tracked from navigation state changes.
+  // Http errors are judged against these: only a failure of the
+  // document itself is fatal — a bare "a load ended" boolean cannot
+  // tell a good document from an error page, and an extension test
+  // cannot catch extensionless subresource failures.
+  const loadedUrlRef = React.useRef(null);
+  const currentUrlRef = React.useRef('');
 
   React.useEffect(() => {
     setParamsChecked(true);
@@ -29,7 +34,8 @@ function LoginScreen({navigation, route}) {
       // Do not write the full auth URL (it carries auth parameters) to logs.
       log.info('Receive authUrl');
       redirectHandled.current = false;
-      documentLoadedRef.current = false;
+      loadedUrlRef.current = null;
+      currentUrlRef.current = route.params?.authUrl;
       setLoadError(false);
       setAuthUrl(route.params?.authUrl);
     }
@@ -61,7 +67,8 @@ function LoginScreen({navigation, route}) {
             // Remount the WebView (new key) and try loading again,
             // instead of sending the user back to restart the whole
             // login prompt from Home.
-            documentLoadedRef.current = false;
+            loadedUrlRef.current = null;
+            currentUrlRef.current = authUrl;
             setLoadError(false);
             setWebviewKey(k => k + 1);
           }}>
@@ -86,53 +93,52 @@ function LoginScreen({navigation, route}) {
           originWhitelist={['*']}
           setSupportMultipleWindows={false}
           onLoadStart={() => {
-            documentLoadedRef.current = false;
+            loadedUrlRef.current = null;
             setPageLoading(true);
           }}
-          onLoadEnd={() => {
-            documentLoadedRef.current = true;
+          onLoadEnd={syntheticEvent => {
+            loadedUrlRef.current =
+              (syntheticEvent &&
+                syntheticEvent.nativeEvent &&
+                syntheticEvent.nativeEvent.url) ||
+              currentUrlRef.current ||
+              null;
             setPageLoading(false);
           }}
           onError={() => setLoadError(true)}
           onHttpError={syntheticEvent => {
-            // Only a failure of the login page ITSELF is fatal: on
-            // Android this callback also fires for subresource
-            // requests, and one 404 asset (script/style/image/font)
-            // must not bounce the user out of a page that loaded
-            // fine. The extension test below only catches assets
-            // whose URL carries an extension — extensionless XHR and
-            // API failures slip past it — so once the document has
-            // loaded, ALL http errors are non-fatal: by definition
-            // they did not come from the document. Document failures
-            // (which happen before load) still land on the error
-            // screen.
-            if (documentLoadedRef.current) {
-              log.info('Ignoring subresource http error after load');
-              return;
-            }
+            // Only a failure of the login page ITSELF is fatal: this
+            // callback also fires for subresource requests, and one
+            // failed asset or XHR — with or without a file extension
+            // in its URL — must not bounce the user out of a page
+            // that is loading or has loaded fine. So the failing URL
+            // is compared with the document's: the loaded document's
+            // URL once a load has finished, the current main-frame
+            // URL while one is in flight. Only an exact match is the
+            // document failing. (A main-frame failure also fires
+            // onError, which lands on the same error screen.)
             const errorUrl =
               (syntheticEvent &&
                 syntheticEvent.nativeEvent &&
                 syntheticEvent.nativeEvent.url) ||
               '';
-            if (
-              /\.(js|css|png|jpe?g|gif|svg|ico|woff2?|ttf|map)(\?|#|$)/i.test(
-                errorUrl,
-              )
-            ) {
+            const documentUrl = loadedUrlRef.current || currentUrlRef.current;
+            if (errorUrl && documentUrl && errorUrl === documentUrl) {
+              setLoadError(true);
               return;
             }
-            setLoadError(true);
+            log.info('Ignoring subresource http error');
           }}
-        onShouldStartLoadWithRequest={request => {
-          if (request.url.startsWith('ms-xal-000000004c20a908:')) {
-            handleRedirect(request.url);
-            return false;
-          }
-          return true;
-        }}
+          onShouldStartLoadWithRequest={request => {
+            if (request.url.startsWith('ms-xal-000000004c20a908:')) {
+              handleRedirect(request.url);
+              return false;
+            }
+            return true;
+          }}
           onNavigationStateChange={navState => {
             const {url} = navState;
+            currentUrlRef.current = url;
             if (url.startsWith('ms-xal-000000004c20a908:')) {
               handleRedirect(url);
             }

@@ -78,12 +78,13 @@ export default class Authentication {
       try {
         this._tokenStore.load();
         log.info('[checkAuthentication] Starting token check...');
+        const hasValidAuthTokens = this._tokenStore.hasValidAuthTokens();
         log.info(
           '[checkAuthentication] hasValidAuthTokens:',
-          this._tokenStore.hasValidAuthTokens(),
+          hasValidAuthTokens,
         );
 
-        if (this._tokenStore.hasValidAuthTokens()) {
+        if (hasValidAuthTokens) {
           log.info('[checkAuthentication] Tokens are valid.');
           // Resolve from the silent flow's actual outcome (via
           // _notifyCompleted/_notifyFailed), not before it is known.

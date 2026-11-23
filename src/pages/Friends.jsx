@@ -28,6 +28,7 @@ function FriendsScreen({navigation}) {
   // activation coincides with the mount fetch, so only later
   // activations fetch immediately.
   const pollActivatedRef = React.useRef(false);
+  const pollTokenRef = React.useRef(null);
 
   React.useEffect(() => {
     // Guard the async completions: a fetch that resolves after
@@ -83,7 +84,9 @@ function FriendsScreen({navigation}) {
     // back, because the interval's first tick is a full period away
     // and the mount fetch does not re-run on focus. The very first
     // activation is skipped — the mount effect just fetched.
-    if (pollActivatedRef.current) {
+    const tokenChanged = pollTokenRef.current !== webToken;
+    pollTokenRef.current = webToken;
+    if (pollActivatedRef.current && !tokenChanged) {
       poll();
     }
     pollActivatedRef.current = true;

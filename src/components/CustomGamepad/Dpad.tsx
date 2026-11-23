@@ -1,8 +1,13 @@
 import React from 'react';
 import {View, TouchableOpacity, StyleSheet} from 'react-native';
+import {SvgXml} from 'react-native-svg';
+
+// The plus outline in a 100x100 box (the cross spans 37.5%..62.5% on
+// both axes), drawn by the SVG layer below.
+const DPAD_OUTLINE_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" preserveAspectRatio="none"><polygon points="38.5,1 61.5,1 61.5,38.5 99,38.5 99,61.5 61.5,61.5 61.5,99 38.5,99 38.5,61.5 1,61.5 1,38.5 38.5,38.5" fill="none" stroke="#ffffff" stroke-width="2"/></svg>`;
 
 type Props = {
-  style: any;
+  style?: any;
   scale?: number;
   size?: number;
   height?: number;
@@ -42,6 +47,9 @@ const Dpad: React.FC<Props> = ({
         },
         style,
       ]}>
+      <View style={styles.outline} pointerEvents="none">
+        <SvgXml xml={DPAD_OUTLINE_SVG} width="100%" height="100%" />
+      </View>
       <TouchableOpacity
         style={[styles.button, styles.dpadLeft]}
         onPressIn={() => {
@@ -95,44 +103,40 @@ const styles = StyleSheet.create({
   dpad: {
     position: 'absolute',
   },
+  outline: {
+    position: 'absolute',
+    left: 0,
+    top: 0,
+    right: 0,
+    bottom: 0,
+  },
   button: {
     position: 'absolute',
   },
+  // Touch geometry only — the visible outline is the SVG layer's.
   dpadLeft: {
     width: '50%',
     height: '25%',
-    borderWidth: 2,
-    borderColor: '#fff',
     left: 0,
     top: '37.5%',
-    borderRightWidth: 0,
   },
   dpadTop: {
     width: '25%',
     height: '50%',
-    borderWidth: 2,
-    borderColor: '#fff',
     left: '37.5%',
     top: 0,
-    borderBottomWidth: 0,
   },
   dpadRight: {
     width: '50%',
     height: '25%',
-    borderWidth: 2,
-    borderColor: '#fff',
     left: '50%',
     top: '37.5%',
-    borderLeftWidth: 0,
   },
   dpadBottom: {
     width: '25%',
     height: '50%',
-    borderWidth: 2,
-    borderColor: '#fff',
     left: '37.5%',
     top: '50%',
-    borderTopWidth: 0,
   },
 });
 

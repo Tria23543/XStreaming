@@ -23,6 +23,7 @@ import {
   saveCatalogCache,
   emptySections,
   CATALOG_TTL_MS,
+  projectTitle,
 } from '../store/catalogCache';
 import {debugFactory} from '../utils/debug';
 import {useTranslation} from 'react-i18next';
@@ -41,19 +42,22 @@ const SIGL_TOUCH = '9c86f07a-f3e8-45ad-82a0-a1f759597059';
 // account's library as its own.
 const catalogOwnerOf = token => {
   try {
+    // The token handed in is the XSTS web token: its claims sit at
+    // data.DisplayClaims (the same place WebApi.getClaims reads).
+    // Reading the Sisu shape (data.AuthorizationToken...) here made
+    // this return null for every real token.
     const xui =
       token &&
       token.data &&
-      token.data.AuthorizationToken &&
-      token.data.AuthorizationToken.DisplayClaims &&
-      token.data.AuthorizationToken.DisplayClaims.xui;
+      token.data.DisplayClaims &&
+      token.data.DisplayClaims.xui;
     return (xui && xui[0] && (xui[0].uhs || xui[0].gtg)) || null;
   } catch (e) {
     return null;
   }
 };
 
-function CloudScreen({navigation, route}) {
+function CloudScreen({navigation}) {
   const {t} = useTranslation();
   const theme = useTheme();
   const streamingTokens = useSelector(state => state.streamingTokens);
@@ -187,9 +191,13 @@ function CloudScreen({navigation, route}) {
     // keyword filter and the grid key extractor all dereference the
     // raw list, so the malformed-entry skip must cover it too, not
     // just the map built below.
-    const safeTitles = (allTitles || []).filter(
-      item => item && typeof item.productId === 'string',
-    );
+    const safeTitles = (allTitles || [])
+      .filter(item => item && typeof item.productId === 'string')
+      // Normalise through the cache projection: live fetch results
+      // must get the same field-type guarantees as cached ones, or a
+      // malformed API entry crashes the memos the projection exists
+      // to protect.
+      .map(projectTitle);
     const _titleMap = {};
     const _orgTitles = [];
     safeTitles.forEach(item => {
@@ -338,7 +346,7 @@ function CloudScreen({navigation, route}) {
         // this effect run, so checking cancelled first would make
         // this recovery unreachable exactly when it is needed.
         if (xCloudTokenRef.current !== xCloudToken) {
-          if (fetchGamesRef.current) {
+          if (mountedRef.current && fetchGamesRef.current) {
             fetchGamesRef.current(background);
           }
           return;
@@ -355,6 +363,18 @@ function CloudScreen({navigation, route}) {
           return;
         }
         if (!background) {
+          // A foreground failure leaves the error alert as the only
+          // feedback, but a catalog a DIFFERENT token's fetch applied
+          // must not stay up behind it: no effect run will retry, so
+          // drop it here exactly as the background path does once its
+          // retries are exhausted.
+          if (
+            appliedTokenRef.current &&
+            appliedTokenRef.current !== xCloudToken
+          ) {
+            appliedTokenRef.current = null;
+            applyCatalog([], emptySections());
+          }
           handleFetchError(e);
         } else {
           log.error('Background catalog refresh failed:', (e && e.message) || e);
@@ -447,10 +467,13 @@ function CloudScreen({navigation, route}) {
                 // Same malformed-entry filter applyCatalog applies:
                 // the genre memo and keyword filter dereference the
                 // raw list, so partial data needs it too.
+                appliedTokenRef.current = xCloudToken;
                 setTitles(
-                  (partialTitles || []).filter(
-                    item => item && typeof item.productId === 'string',
-                  ),
+                  (partialTitles || [])
+                    .filter(
+                      item => item && typeof item.productId === 'string',
+                    )
+                    .map(projectTitle),
                 );
               }
             })
@@ -467,7 +490,7 @@ function CloudScreen({navigation, route}) {
               // fetchInFlight latched forever and wedges the tab.
               if (xCloudTokenRef.current !== xCloudToken) {
                 finish();
-                if (fetchGamesRef.current) {
+                if (mountedRef.current && fetchGamesRef.current) {
                   fetchGamesRef.current(background);
                 }
                 return;
@@ -513,7 +536,7 @@ function CloudScreen({navigation, route}) {
               // handler.)
               if (xCloudTokenRef.current !== xCloudToken) {
                 finish();
-                if (fetchGamesRef.current) {
+                if (mountedRef.current && fetchGamesRef.current) {
                   fetchGamesRef.current(background);
                 }
                 return;
