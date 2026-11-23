@@ -6,8 +6,9 @@ import {
   FlatList,
   Dimensions,
   SafeAreaView,
+  ActivityIndicator,
 } from 'react-native';
-import {Text, FAB, Portal, Modal, Card} from 'react-native-paper';
+import {Text, FAB, Portal, Modal, Card, Button} from 'react-native-paper';
 import Spinner from 'react-native-loading-spinner-overlay';
 import {useIsFocused} from '@react-navigation/native';
 import ConsoleItem from '../components/ConsoleItem';
@@ -92,11 +93,73 @@ function HomeScreen({navigation, route}) {
       return;
     }
 
+    const promptLogin = () => {
+      _authentication.current._xal
+        .getRedirectUri()
+        .then(redirectObj => {
+          setLoading(false);
+          log.info('Redirect:', redirectObj);
+          _redirect.current = redirectObj;
+          dispatch({
+            type: 'SET_REDIRECT',
+            payload: redirectObj,
+          });
+          Alert.alert(
+            t('Warning'),
+            t('Login has expired or not logged in, please log in again'),
+            [
+              {
+                text: t('Later'),
+                style: 'cancel',
+              },
+              {
+                text: t('Confirm'),
+                style: 'default',
+                onPress: () => {
+                  navigation.navigate('Login', {
+                    authUrl: redirectObj.sisuAuth.MsaOauthRedirect,
+                  });
+                },
+              },
+            ],
+          );
+        })
+        .catch(e => {
+          setLoading(false);
+          Alert.alert(t('Error'), (e && e.message) || String(e));
+        });
+    };
+
     if (!_authentication.current) {
       log.info('Authentication initial.');
+      const authenticationFailed = () => {
+        // Silent refresh failed (tokens were cleared) or an interactive
+        // login was cancelled. Never leave the page stuck on the loading
+        // spinner: drop back to the login prompt.
+        dispatch({
+          type: 'SET_LOGIN',
+          payload: false,
+        });
+        _isLogined.current = false;
+        setLoading(false);
+        promptLogin();
+      };
       const authenticationCompleted = async (_streamingTokens, _webToken) => {
         log.info('Authentication completed');
         webTokenRef.current = _webToken;
+        // Re-apply the user's saved signal-server choices, because fresh
+        // streaming tokens always start from Microsoft's default region.
+        const _savedSettings = getSettings();
+        if (_streamingTokens?.xCloudToken && _savedSettings.signaling_cloud) {
+          _streamingTokens.xCloudToken.setDefaultRegion(
+            _savedSettings.signaling_cloud,
+          );
+        }
+        if (_streamingTokens?.xHomeToken && _savedSettings.signaling_home) {
+          _streamingTokens.xHomeToken.setDefaultRegion(
+            _savedSettings.signaling_home,
+          );
+        }
         // log.info('AuthenticationCompleted streamingTokens:', streamingTokens);
         dispatch({
           type: 'SET_STREAMING_TOKEN',
@@ -127,12 +190,15 @@ function HomeScreen({navigation, route}) {
           const _consoles = await webApi.getConsoles();
           setConsoles(_consoles);
         } catch (e) {
-          Alert.alert(t('Error'), e);
+          Alert.alert(t('Error'), (e && e.message) || String(e));
         }
         setLoading(false);
       };
 
-      _authentication.current = new Authentication(authenticationCompleted);
+      _authentication.current = new Authentication(
+        authenticationCompleted,
+        authenticationFailed,
+      );
       dispatch({
         type: 'SET_AUTHENTICATION',
         payload: _authentication.current,
@@ -176,38 +242,11 @@ function HomeScreen({navigation, route}) {
               payload: _authentication.current,
             });
             if (!isAuth) {
-              _authentication.current._xal
-                .getRedirectUri()
-                .then(redirectObj => {
-                  setLoading(false);
-                  log.info('Redirect:', redirectObj);
-                  _redirect.current = redirectObj;
-                  dispatch({
-                    type: 'SET_REDIRECT',
-                    payload: redirectObj,
-                  });
-                  Alert.alert(
-                    t('Warning'),
-                    t(
-                      'Login has expired or not logged in, please log in again',
-                    ),
-                    [
-                      {
-                        text: t('Confirm'),
-                        style: 'default',
-                        onPress: () => {
-                          navigation.navigate('Login', {
-                            authUrl: redirectObj.sisuAuth.MsaOauthRedirect,
-                          });
-                        },
-                      },
-                    ],
-                  );
-                });
+              promptLogin();
             }
           })
           .catch(e => {
-            Alert.alert(t('Error'), e);
+            Alert.alert(t('Error'), (e && e.message) || String(e));
           });
       }
 
@@ -305,8 +344,8 @@ function HomeScreen({navigation, route}) {
       },
       {
         icon: 'trophy',
-        label: t('Achivements'),
-        onPress: () => navigation.navigate('Achivements'),
+        label: t('Achievements'),
+        onPress: () => navigation.navigate('Achievements'),
       },
     ];
 
@@ -326,7 +365,29 @@ function HomeScreen({navigation, route}) {
   };
 
   const renderContent = () => {
-    if (!isLogined || loading) {
+    if (!isLogined) {
+      if (loading) {
+        return null;
+      }
+      return (
+        <View style={styles.noConsoles}>
+          <Text variant="titleMedium">{t('NoConsoles')}</Text>
+          {_redirect.current && (
+            <Button
+              mode="contained"
+              style={{marginTop: 16}}
+              onPress={() => {
+                navigation.navigate('Login', {
+                  authUrl: _redirect.current.sisuAuth.MsaOauthRedirect,
+                });
+              }}>
+              {t('Login')}
+            </Button>
+          )}
+        </View>
+      );
+    }
+    if (loading) {
       return null;
     }
     if (consoles.length) {
@@ -369,17 +430,16 @@ function HomeScreen({navigation, route}) {
   return (
     <SafeAreaView style={styles.container} renderToHardwareTextureAndroid>
       <View>
-        <Spinner
-          visible={loading}
-          color={'#107C10'}
-          textContent={loadingText}
-          textStyle={styles.spinnerTextStyle}
-        />
-
         {renderProfile()}
 
         {renderContent()}
       </View>
+      {loading && (
+        <View style={styles.loadingOverlay} pointerEvents="none">
+          <ActivityIndicator size="large" color="#107C10" />
+          <Text style={styles.spinnerTextStyle}>{loadingText}</Text>
+        </View>
+      )}
       {renderFab()}
     </SafeAreaView>
   );
@@ -392,6 +452,16 @@ const styles = StyleSheet.create({
   spinnerTextStyle: {
     color: '#107C10',
     textAlign: 'center',
+  },
+  loadingOverlay: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    right: 0,
+    bottom: 0,
+    justifyContent: 'center',
+    alignItems: 'center',
+    zIndex: 10,
   },
   menuWrap: {
     width: 250,
