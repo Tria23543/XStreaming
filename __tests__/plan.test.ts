@@ -1,6 +1,7 @@
 import {
   parseSubscriptionPlan,
   extractEntitlements,
+  describeResponseShape,
   PLAN_PRODUCTS,
 } from '../src/subscription/plan';
 
@@ -177,6 +178,104 @@ describe('parseSubscriptionPlan', () => {
     if (res.kind === 'active') {
       expect(res.daysLeft).toBe(0);
     }
+  });
+});
+
+describe('v6.3.12 parser expansion', () => {
+  it('parses an entitlementDetails wrapper (array)', () => {
+    const res = parseSubscriptionPlan(
+      {entitlementDetails: [CAPTURED_ULTIMATE]},
+      NOW,
+    );
+    expect(res.kind).toBe('active');
+    if (res.kind === 'active') {
+      expect(res.planName).toBe('Game Pass Ultimate');
+    }
+  });
+
+  it('parses an EntitlementDetails wrapper and an empty one as none', () => {
+    expect(
+      parseSubscriptionPlan({EntitlementDetails: [CAPTURED_ULTIMATE]}, NOW)
+        .kind,
+    ).toBe('active');
+    expect(parseSubscriptionPlan({entitlementDetails: []}, NOW)).toEqual({
+      kind: 'none',
+      lastPlanName: null,
+    });
+  });
+
+  it('parses a dict keyed by productId', () => {
+    const res = parseSubscriptionPlan(
+      {
+        CFQ7TTC0KHS0: {
+          productId: 'CFQ7TTC0KHS0',
+          status: 'Active',
+          endDate: '2026-12-13',
+        },
+      },
+      NOW,
+    );
+    expect(res.kind).toBe('active');
+    if (res.kind === 'active') {
+      expect(res.planName).toBe('Game Pass Ultimate');
+      expect(res.daysLeft).toBe(6);
+    }
+  });
+
+  it('parses a dict where the productId exists only as the key', () => {
+    const res = parseSubscriptionPlan(
+      {CFQ7TTC0KHS0: {status: 'Expired', endDate: '2026-11-13'}},
+      NOW,
+    );
+    expect(res).toEqual({kind: 'none', lastPlanName: 'Game Pass Ultimate'});
+  });
+
+  it('parses a dict inside an entitlementDetails wrapper', () => {
+    const res = parseSubscriptionPlan(
+      {
+        entitlementDetails: {
+          CFQ7TTC0KHS0: {status: 'Active', endDate: '2026-12-13'},
+        },
+      },
+      NOW,
+    );
+    expect(res.kind).toBe('active');
+  });
+
+  it('does not misread a nested non-entitlement object as a dict', () => {
+    expect(parseSubscriptionPlan({something: {else: 1}}, NOW).kind).toBe(
+      'unknown',
+    );
+    expect(parseSubscriptionPlan({settings: {theme: 'dark'}}, NOW).kind).toBe(
+      'unknown',
+    );
+  });
+});
+
+describe('describeResponseShape (diagnostics safety)', () => {
+  it('describes an array by count only', () => {
+    expect(describeResponseShape([CAPTURED_ULTIMATE])).toEqual({
+      topType: 'array',
+      keys: [],
+      count: 1,
+    });
+  });
+
+  it('describes an object by key names only, never values', () => {
+    const shape = describeResponseShape({entitlements: [CAPTURED_ULTIMATE]});
+    expect(shape.topType).toBe('object');
+    expect(shape.keys).toEqual(['entitlements']);
+    expect(shape.count).toBe(1);
+    const asText = JSON.stringify(shape);
+    expect(asText).not.toContain('Active');
+    expect(asText).not.toContain('2026-12-13');
+    expect(asText).not.toContain('CFQ7TTC0KHS0');
+  });
+
+  it('describes garbage without throwing', () => {
+    expect(describeResponseShape(null).topType).toBe('null');
+    expect(describeResponseShape('oops').topType).toBe('string');
+    expect(describeResponseShape(42).count).toBeNull();
   });
 });
 

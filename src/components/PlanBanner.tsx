@@ -1,8 +1,8 @@
 import React from 'react';
-import {StyleSheet, View} from 'react-native';
+import {StyleSheet, View, Pressable, Alert} from 'react-native';
 import {Text} from 'react-native-paper';
 import {useTranslation} from 'react-i18next';
-import WebApi from '../web';
+import WebApi, {PlanAttemptDiagnostic} from '../web';
 import {PlanResult} from '../subscription/plan';
 import {debugFactory} from '../utils/debug';
 
@@ -21,15 +21,55 @@ type Props = {
 // left"), red when a successfully parsed entitlements response shows
 // no active plan ("No active Game Pass plan" / "Not subscribed",
 // plus the last plan only when an expired known plan was actually
-// seen). Hidden while loading and whenever the plan is unknown —
-// any fetch/parse failure hides it rather than guessing.
+// seen). Hidden while the first check is loading.
+//
+// v6.3.12 behaviour change: when the check itself fails ('unknown'),
+// a small neutral grey banner now shows instead of nothing —
+// "Game Pass plan" / "Couldn't check • Tap to retry". Tapping it
+// opens the attempt diagnostics (variant, status, response shape —
+// never tokens, headers or response values) with a Retry button.
 const PlanBanner: React.FC<Props> = ({webToken}) => {
   const {t} = useTranslation();
   const [plan, setPlan] = React.useState<PlanResult | null>(null);
+  const [diagnostics, setDiagnostics] = React.useState<PlanAttemptDiagnostic[]>(
+    [],
+  );
+  const [checking, setChecking] = React.useState(false);
   const fetchInFlightRef = React.useRef(false);
   // The token object the current fetch belongs to: a completion for
   // a superseded token (e.g. an account switch mid-fetch) is dropped.
   const fetchTokenRef = React.useRef<any>(null);
+
+  const runFetch = React.useCallback((token: any) => {
+    if (fetchInFlightRef.current && fetchTokenRef.current === token) {
+      return;
+    }
+    fetchInFlightRef.current = true;
+    fetchTokenRef.current = token;
+    setChecking(true);
+    const webApi = new WebApi(token);
+    webApi
+      .getSubscriptionPlanWithDiagnostics()
+      .then(outcome => {
+        if (fetchTokenRef.current === token) {
+          setPlan(outcome.result);
+          setDiagnostics(outcome.diagnostics || []);
+        }
+      })
+      .catch(e => {
+        log.error('Plan fetch failed:', (e && e.message) || e);
+        if (fetchTokenRef.current === token) {
+          setPlan({kind: 'unknown'});
+          setDiagnostics([]);
+        }
+      })
+      .finally(() => {
+        if (fetchTokenRef.current === token) {
+          fetchInFlightRef.current = false;
+          setChecking(false);
+        }
+      });
+  }, []);
 
   React.useEffect(() => {
     // The redux store initialises webToken to {} before sign-in:
@@ -37,43 +77,70 @@ const PlanBanner: React.FC<Props> = ({webToken}) => {
     // auth header, so anything else is "not ready", not a failure.
     if (!webToken || !webToken.data || !webToken.data.Token) {
       setPlan(null);
+      setDiagnostics([]);
       return undefined;
     }
-    if (fetchInFlightRef.current && fetchTokenRef.current === webToken) {
-      return undefined;
-    }
-    let cancelled = false;
-    fetchInFlightRef.current = true;
-    fetchTokenRef.current = webToken;
     // A new token means any plan on screen belongs to the previous
     // account: clear it before fetching the new account's.
     setPlan(null);
-    const webApi = new WebApi(webToken);
-    webApi
-      .getSubscriptionPlan()
-      .then(res => {
-        if (!cancelled && fetchTokenRef.current === webToken) {
-          setPlan(res);
-        }
-      })
-      .catch(e => {
-        log.error('Plan fetch failed:', (e && e.message) || e);
-        if (!cancelled && fetchTokenRef.current === webToken) {
-          setPlan({kind: 'unknown'});
-        }
-      })
-      .finally(() => {
-        if (fetchTokenRef.current === webToken) {
-          fetchInFlightRef.current = false;
-        }
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [webToken]);
+    setDiagnostics([]);
+    runFetch(webToken);
+    return undefined;
+  }, [webToken, runFetch]);
 
-  if (!plan || plan.kind === 'unknown') {
+  const handleUnknownPress = React.useCallback(() => {
+    const lines =
+      diagnostics.length > 0
+        ? diagnostics.map(d => {
+            let line = d.variant + ': ' + d.outcome;
+            if (d.status !== null && d.status !== undefined) {
+              line += ', HTTP ' + d.status;
+            }
+            line += ', type ' + d.topType;
+            if (d.keys && d.keys.length > 0) {
+              line += ', keys [' + d.keys.join(', ') + ']';
+            }
+            if (d.count !== null && d.count !== undefined) {
+              line += ', ' + d.count + ' entitlements';
+            }
+            if (d.message) {
+              line += ', ' + d.message;
+            }
+            return line;
+          })
+        : ['No check attempts were recorded.'];
+    Alert.alert(t('Game Pass plan'), lines.join('\n'), [
+      {
+        text: t('Retry'),
+        onPress: () => {
+          if (webToken && webToken.data && webToken.data.Token) {
+            runFetch(webToken);
+          }
+        },
+      },
+      {text: t('Cancel'), style: 'cancel'},
+    ]);
+  }, [diagnostics, t, webToken, runFetch]);
+
+  if (!plan) {
     return null;
+  }
+
+  if (plan.kind === 'unknown') {
+    return (
+      <Pressable onPress={handleUnknownPress}>
+        <View style={[styles.banner, styles.bannerUnknown]}>
+          <Text style={styles.title} numberOfLines={2}>
+            {t('Game Pass plan')}
+          </Text>
+          <Text style={styles.sub} numberOfLines={2}>
+            {checking
+              ? t('Loading...')
+              : t("Couldn't check") + ' • ' + t('Tap to retry')}
+          </Text>
+        </View>
+      </Pressable>
+    );
   }
 
   if (plan.kind === 'active') {
@@ -137,6 +204,10 @@ const styles = StyleSheet.create({
   bannerNone: {
     backgroundColor: '#3a1d1d',
     borderColor: '#8a3a3a',
+  },
+  bannerUnknown: {
+    backgroundColor: '#2c2c30',
+    borderColor: '#55555c',
   },
   title: {
     color: '#ffffff',

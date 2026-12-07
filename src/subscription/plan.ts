@@ -166,6 +166,8 @@ export function extractEntitlements(input: any): Entitlement[] | null {
     const wrapped = pick(input, [
       'entitlements',
       'Entitlements',
+      'entitlementDetails',
+      'EntitlementDetails',
       'items',
       'Items',
       'results',
@@ -175,6 +177,21 @@ export function extractEntitlements(input: any): Entitlement[] | null {
     ]);
     if (Array.isArray(wrapped)) {
       list = wrapped;
+    } else if (wrapped && typeof wrapped === 'object') {
+      // A wrapper whose value is itself an object: either a dict
+      // keyed by productId, or a single entitlement object.
+      const fromDict = entitlementsFromDict(wrapped);
+      if (fromDict !== null) {
+        return fromDict;
+      }
+      if (
+        pick(wrapped, ['productId', 'ProductId']) !== undefined ||
+        pick(wrapped, ['status', 'Status', 'state', 'State']) !== undefined
+      ) {
+        list = [wrapped];
+      } else {
+        return null;
+      }
     } else if (
       pick(input, ['productId', 'ProductId']) !== undefined ||
       pick(input, ['status', 'Status', 'state', 'State']) !== undefined
@@ -182,11 +199,23 @@ export function extractEntitlements(input: any): Entitlement[] | null {
       // A single bare entitlement object.
       list = [input];
     } else {
+      // A dict keyed by productId, whose values are the entitlement
+      // objects (the productId may exist ONLY as the key).
+      const fromDict = entitlementsFromDict(input);
+      if (fromDict !== null) {
+        return fromDict;
+      }
       return null;
     }
   } else {
     return null;
   }
+  return entitlementsFromList(list);
+}
+
+// Normalise a raw entitlement list. Entries without a usable
+// productId are skipped (they cannot be a plan record either way).
+function entitlementsFromList(list: any[]): Entitlement[] {
   const out: Entitlement[] = [];
   for (const raw of list) {
     if (!raw || typeof raw !== 'object') {
@@ -214,6 +243,79 @@ export function extractEntitlements(input: any): Entitlement[] | null {
     });
   }
   return out;
+}
+
+// A dict keyed by productId: {CFQ7TTC0KHS0: {status, endDate}, ...}.
+// The productId may exist only as the key, so an object value with
+// no productId field of its own inherits its key. Returns null when
+// NO value is an object at all — a plain {something: 'else'} object
+// is not a dict of entitlements and stays unrecognised.
+function entitlementsFromDict(obj: any): Entitlement[] | null {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+    return null;
+  }
+  const keys = Object.keys(obj);
+  // A value only counts as an entitlement record when it carries at
+  // least one entitlement field of its own — otherwise any nested
+  // object (a settings blob, an error detail) would be misread as a
+  // dict of entitlements and could produce a false 'none'.
+  const looksEntitlement = (v: any) =>
+    v &&
+    typeof v === 'object' &&
+    !Array.isArray(v) &&
+    (pick(v, ['productId', 'ProductId', 'productID']) !== undefined ||
+      pick(v, ['status', 'Status', 'state', 'State']) !== undefined ||
+      pick(v, [
+        'endDate',
+        'EndDate',
+        'expiryDate',
+        'ExpiryDate',
+        'expirationDate',
+        'ExpirationDate',
+      ]) !== undefined);
+  const objectKeys = keys.filter(k => looksEntitlement(obj[k]));
+  if (objectKeys.length === 0) {
+    return null;
+  }
+  const raws = objectKeys.map(k => {
+    const value = obj[k];
+    const ownId = pick(value, ['productId', 'ProductId', 'productID']);
+    return ownId !== undefined ? value : {...value, productId: k};
+  });
+  return entitlementsFromList(raws);
+}
+
+// A SAFE description of a response for on-device diagnostics: only
+// the top-level type, the top-level key NAMES (never values), and
+// the entitlement count when the shape parses. Nothing in here can
+// carry a token, a header, or response content.
+export type ResponseShape = {
+  topType: string;
+  keys: string[];
+  count: number | null;
+};
+
+export function describeResponseShape(input: any): ResponseShape {
+  if (input === null) {
+    return {topType: 'null', keys: [], count: null};
+  }
+  if (Array.isArray(input)) {
+    const extracted = extractEntitlements(input);
+    return {
+      topType: 'array',
+      keys: [],
+      count: extracted === null ? null : extracted.length,
+    };
+  }
+  if (typeof input === 'object') {
+    const extracted = extractEntitlements(input);
+    return {
+      topType: 'object',
+      keys: Object.keys(input).slice(0, 20),
+      count: extracted === null ? null : extracted.length,
+    };
+  }
+  return {topType: typeof input, keys: [], count: null};
 }
 
 function isActive(e: Entitlement, nowMs: number): boolean {
