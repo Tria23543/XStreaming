@@ -8,7 +8,6 @@ import {
   extractEntitlements,
   describeResponseShape,
   describeErrorBody,
-  extractErrorCode,
   PLAN_PRODUCTS,
   PlanResult,
 } from '../subscription/plan';
@@ -23,9 +22,17 @@ import {
 export type PlanAttemptDiagnostic = {
   variant: string;
   // The API-version mechanism this attempt used, e.g. 'hdr:1.0',
-  // 'none', 'qry:1.0' — v6.3.14's sweep varies exactly this, so the
-  // diagnostics must say which mechanism each line belongs to.
+  // 'none', 'qry:1.0' — v6.3.14's sweep varied exactly this, so the
+  // diagnostics said which mechanism each line belonged to.
+  // v6.3.15 always sends 'hdr:1.0' (the mechanism the device
+  // evidence proved passes the version gate); the field stays so
+  // the rendering is unchanged.
   version: string;
+  // Which token authorized the attempt: 'mp' (a marketplace-RP
+  // XSTS token) or 'web' (the xboxlive.com web token). v6.3.15
+  // varies exactly this, so each line names it. Null on the MINT
+  // diagnostic line, which is not an emerald attempt.
+  token: string | null;
   outcome: 'parsed' | 'unparseable' | 'http-error' | 'network-error';
   status: number | null;
   message: string | null;
@@ -87,9 +94,18 @@ export function makeCorrelationVector(): string {
 
 export default class WebApi {
   webToken: XstsToken;
+  // Optional (plan banner only): mints the marketplace-RP XSTS
+  // token for the current session. Supplied by PlanBanner from
+  // the Authentication instance; every other WebApi caller omits
+  // it and the plan fetch falls back to the web token.
+  marketplaceTokenProvider?: () => Promise<XstsToken>;
 
-  constructor(webToken: XstsToken) {
+  constructor(
+    webToken: XstsToken,
+    marketplaceTokenProvider?: () => Promise<XstsToken>,
+  ) {
     this.webToken = webToken;
+    this.marketplaceTokenProvider = marketplaceTokenProvider;
   }
 
   // Read the preferred language fresh on every call: a constructor
@@ -292,128 +308,75 @@ export default class WebApi {
   // which returned this account's Ultimate record (productId
   // CFQ7TTC0KHS0, Active, endDate) when captured in Nov 2026.
   //
-  // v6.3.14 fetch strategy, rebuilt on REAL device evidence from
-  // v6.3.13's diagnostics (Glenda's phone, 2026-12-08 00:37):
-  // ALL SEVEN v6.3.13 attempts — every body shape, with/without
-  // ?locale, with/without ms-cv — returned HTTP 400 with the
-  // identical server error:
-  //   code: UnsupportedApiVersion
-  //   message: "The HTTP resource that matches the request URI
-  //   'http://xbs-prod.southeastasia.cloudapp.azure.com/xboxcomfd/
-  //   entitlements/..." (truncated by the old 120-char snippet cap)
-  // So the body, locale and CV were never even evaluated: the API
-  // VERSION mechanism was rejected at routing. Every attempt sent
-  // header 'x-ms-api-version': '1.1'. That made this a one-variable
-  // problem, and research (see REVIEW-V6314) then found the answer
-  // in the wild: a working open-source client of THIS endpoint
-  // (psbox-cloud-gaming) sends header 'X-MS-API-Version': '1.0'
-  // with body {"ProductIds":[...]} — 1.0, not 1.1. (The catalog
-  // front door's search/browse endpoints do accept 1.1; the
-  // entitlements service behind xbs-prod is a separate ASP.NET
-  // API-Versioning service, whose default version reader is the
-  // `api-version` QUERY parameter and which can also be configured
-  // to assume a default version when none is sent.)
+  // v6.3.15 fetch strategy, rebuilt on REAL device evidence from
+  // v6.3.14's diagnostics (Glenda's phone, 2026-12-08 01:10):
+  // attempt A — header 'x-ms-api-version': '1.0', body
+  // {"ProductIds":[...]}, ?locale=en-US, the app's WEB token —
+  // returned HTTP 401, NOT UnsupportedApiVersion, and so did the
+  // phase-2 body sweep under the same mechanism. So the version
+  // gate is passed, the request format is right, and the rejected
+  // variable is the TOKEN: the web token is an XSTS token minted
+  // for relying party http://xboxlive.com, while the one working
+  // client of this door (psbox-cloud-gaming, fetchSubscription)
+  // authorizes with a dedicated XSTS token minted for
+  // http://mp.microsoft.com/ ("store / subscriptions"). Research
+  // details: REVIEW-V6315.
   //
-  // TWO PHASES, at most NINE requests total:
-  // Phase 1 — VERSION SWEEP (5 attempts, variants A–E): the body
-  // is FIXED to the observed working shape {"ProductIds":[...]}
-  // and ONLY the version mechanism varies, ordered by evidence:
-  // header 1.0 (observed working) · no version at all (default-
-  // version assumption; v6.3.12's headerless UWA attempt got 401,
-  // not UnsupportedApiVersion) · query api-version=1.0 (the
-  // framework's default reader, the observed value) · query
-  // api-version=1.1 · header 1.1 + query 1.1 (combined reader).
-  // An UnsupportedApiVersion reply continues the sweep; the first
-  // attempt that gets PAST the version gate (parseable, a
-  // different error, anything else) ends it.
-  // Phase 2 — BODY SWEEP (up to 4 attempts, variants F–I): only
-  // when phase 1 found a version mechanism that passed the gate
-  // but the fixed body did not parse: the remaining body shapes
-  // under the winning mechanism ({productSkuIds}, {}, [ids],
-  // {products:[{productId}]}).
-  // If every phase-1 attempt is UnsupportedApiVersion, there is
-  // no phase 2. The first parseable response wins anywhere (a
-  // parsed empty list is a real answer: no plan). ANY overall
-  // failure still resolves as {kind: 'unknown'}.
+  // THE FLOW (at most 3 requests to emerald, plus at most one
+  // XSTS mint, which Xal caches in memory):
+  // 1. Mint: when a marketplaceTokenProvider was supplied, ask it
+  //    for the mp token. The minted token is accepted only if its
+  //    uhs equals the web token's — a token from a different
+  //    session is never sent. A mint failure is recorded as a
+  //    MINT diagnostic (stage + message, NO token material) and
+  //    the flow falls back to step 3.
+  // 2. mp attempts (A/B/C): psbox's recipe — POST
+  //    entitlements/bulk?locale=en-US, header x-ms-api-version
+  //    1.0, the mp token, psbox's four-header set — with bodies
+  //    {"ProductIds":[...]} · {productSkuIds} · {} (control).
+  //    psbox's static 'PSBoxProfile.1' ms-cv is that app's own
+  //    label; a correlation vector is not a credential and
+  //    v6.3.14 proved our generated CV reaches the auth check,
+  //    so attempts keep makeCorrelationVector().
+  // 3. Fallback (mint failed, or no provider): v6.3.14's attempt
+  //    A exactly — web token, hdr 1.0, {"ProductIds":[...]} — so
+  //    behaviour never regresses when the mint is unavailable.
+  // The first parseable response wins anywhere (a parsed empty
+  // list is a real answer: no plan). ANY overall failure still
+  // resolves as {kind: 'unknown'}.
   async getSubscriptionPlanWithDiagnostics(): Promise<SubscriptionPlanOutcome> {
     const http = new Http();
     const host = 'emerald.xboxservices.com';
-    const basePath = '/xboxcomfd/entitlements/bulk?locale=en-US';
+    const path = '/xboxcomfd/entitlements/bulk?locale=en-US';
     const planIds = PLAN_PRODUCTS.map(p => p.productId);
     const productSkuIds = PLAN_PRODUCTS.map(p =>
       p.skuId
         ? {productId: p.productId, skuId: p.skuId}
         : {productId: p.productId},
     );
-    const authHeader = this.getAuthHeader();
     const correlationVector = makeCorrelationVector();
+    const diagnostics: PlanAttemptDiagnostic[] = [];
 
-    // A version mechanism: how the API version is presented to
-    // the entitlements service. The value goes in the
-    // x-ms-api-version header when `inHeader`, in the api-version
-    // query parameter when `inQuery`; a null value sends no
-    // version at all, letting the service assume its default.
-    // Ordered by research evidence — see the strategy comment
-    // above and REVIEW-V6314.
-    type VersionMechanism = {
-      label: string;
-      versionValue: string | null;
-      inHeader: boolean;
-      inQuery: boolean;
-    };
-    const versionMechanisms: VersionMechanism[] = [
-      {label: 'hdr:1.0', versionValue: '1.0', inHeader: true, inQuery: false},
-      {label: 'none', versionValue: null, inHeader: false, inQuery: false},
-      {label: 'qry:1.0', versionValue: '1.0', inHeader: false, inQuery: true},
-      {label: 'qry:1.1', versionValue: '1.1', inHeader: false, inQuery: true},
-      {
-        label: 'hdr:1.1+qry:1.1',
-        versionValue: '1.1',
-        inHeader: true,
-        inQuery: true,
-      },
-    ];
-    const headersFor = (mech: VersionMechanism): {[key: string]: string} => {
-      const headers: {[key: string]: string} = {
-        Authorization: authHeader,
-        'Accept-Language': 'en-US',
-        'Content-Type': 'application/json',
-        'ms-cv': correlationVector,
-      };
-      if (mech.inHeader && mech.versionValue !== null) {
-        headers['x-ms-api-version'] = mech.versionValue;
-      }
-      return headers;
-    };
-    const pathFor = (mech: VersionMechanism): string =>
-      mech.inQuery && mech.versionValue !== null
-        ? basePath + '&api-version=' + mech.versionValue
-        : basePath;
-
-    // Phase 1's fixed body is the exact shape a working client of
-    // this endpoint sends (PascalCase ProductIds); phase 2 walks
-    // the remaining shapes under the winning mechanism.
-    const phase1Body = {ProductIds: planIds};
-    const phase2Bodies: any[] = [
-      {productSkuIds},
-      {},
-      planIds,
-      {products: planIds.map(productId => ({productId}))},
-    ];
-
-    type AttemptOutcome = {
-      diagnostic: PlanAttemptDiagnostic;
-      result: PlanResult | null;
-      errorCode: string | null;
-    };
     const runAttempt = async (
       variant: string,
-      mech: VersionMechanism,
+      tokenLabel: 'mp' | 'web',
+      authHeader: string,
       body: any,
-    ): Promise<AttemptOutcome> => {
+    ): Promise<{
+      diagnostic: PlanAttemptDiagnostic;
+      result: PlanResult | null;
+    }> => {
+      // psbox's header set for this door: Authorization,
+      // Content-Type, X-MS-API-Version, MS-CV — nothing else.
+      const headers: {[key: string]: string} = {
+        Authorization: authHeader,
+        'Content-Type': 'application/json',
+        'x-ms-api-version': '1.0',
+        'ms-cv': correlationVector,
+      };
       let res: any;
       try {
-        res = await http.post(host, pathFor(mech), headersFor(mech), body);
+        res = await http.post(host, path, headers, body);
       } catch (e) {
         // axios rejection: the HTTP status and the server's error
         // body ride on e.response — v6.3.12 discarded both the body
@@ -427,14 +390,18 @@ export default class WebApi {
         const errorData = (e as any)?.response?.data;
         const errorBody = describeErrorBody(errorData);
         const rawMessage = (e as any)?.message;
+        // Message only, never the error object: an axios error
+        // carries its request config, whose headers here hold the
+        // auth header.
         log.error(
           '[getSubscriptionPlan] attempt ' + variant + ' failed:',
-          rawMessage || e,
+          typeof rawMessage === 'string' ? rawMessage : 'unknown error',
         );
         return {
           diagnostic: {
             variant,
-            version: mech.label,
+            version: 'hdr:1.0',
+            token: tokenLabel,
             outcome: 'network-error',
             status,
             message:
@@ -448,7 +415,6 @@ export default class WebApi {
             errorKeys: errorBody.keys,
           },
           result: null,
-          errorCode: extractErrorCode(errorData),
         };
       }
       const shape = describeResponseShape(res);
@@ -465,7 +431,8 @@ export default class WebApi {
         return {
           diagnostic: {
             variant,
-            version: mech.label,
+            version: 'hdr:1.0',
+            token: tokenLabel,
             outcome: 'http-error',
             status:
               typeof (res as any).statuscode === 'number'
@@ -479,14 +446,14 @@ export default class WebApi {
             errorKeys: errorBody.keys,
           },
           result: null,
-          errorCode: extractErrorCode((res as any).body),
         };
       }
       if (extractEntitlements(res) !== null) {
         return {
           diagnostic: {
             variant,
-            version: mech.label,
+            version: 'hdr:1.0',
+            token: tokenLabel,
             outcome: 'parsed',
             status: null,
             message: null,
@@ -497,13 +464,13 @@ export default class WebApi {
             errorKeys: [],
           },
           result: parseSubscriptionPlan(res),
-          errorCode: null,
         };
       }
       return {
         diagnostic: {
           variant,
-          version: mech.label,
+          version: 'hdr:1.0',
+          token: tokenLabel,
           outcome: 'unparseable',
           status: null,
           message: null,
@@ -514,57 +481,156 @@ export default class WebApi {
           errorKeys: [],
         },
         result: null,
-        errorCode: null,
       };
     };
-    const diagnostics: PlanAttemptDiagnostic[] = [];
-    // Phase 1 — the version sweep. An UnsupportedApiVersion reply
-    // (the code is the one thing the server told us verbatim;
-    // compared case-insensitively) moves to the next mechanism.
-    // The first attempt that gets PAST the version gate ends the
-    // sweep: a parsed result finishes everything; anything else
-    // (a different error, an unparseable success) makes its
-    // mechanism the phase-2 winner.
-    const variantLetters = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I'];
-    let letterIndex = 0;
-    let winner: VersionMechanism | null = null;
-    for (const mech of versionMechanisms) {
+
+    // Step 1 — the marketplace mint. The provider is the app's
+    // existing Xal machinery (see Authentication.getMarketplaceToken);
+    // the token it returns is used only to build this fetch's auth
+    // headers and is never stored here, persisted, or logged.
+    let mpAuthHeader: string | null = null;
+    if (this.marketplaceTokenProvider) {
+      try {
+        const mpToken = await this.marketplaceTokenProvider();
+        // Session binding: the mp token must belong to the same
+        // user as this WebApi's web token. Its uhs comes from the
+        // same Sisu user token, so a mismatch means the mint ran
+        // against a different session — refuse to send it.
+        const webUhs = this.webToken?.data?.DisplayClaims?.xui?.[0]?.uhs;
+        const mpUhs = mpToken?.data?.DisplayClaims?.xui?.[0]?.uhs;
+        if (!mpToken?.data?.Token || !mpUhs) {
+          const err: any = new Error(
+            'marketplace token response was not usable',
+          );
+          err.planMintStage = 'xsts-authorize';
+          throw err;
+        }
+        if (webUhs && mpUhs !== webUhs) {
+          const err: any = new Error(
+            'marketplace token belongs to a different session',
+          );
+          err.planMintStage = 'session-check';
+          throw err;
+        }
+        mpAuthHeader = 'XBL3.0 x=' + mpUhs + ';' + mpToken.data.Token;
+      } catch (e) {
+        // The MINT diagnostic: stage + a truncated message, and
+        // nothing else. The message is WITHHELD entirely if it
+        // carries anything auth-looking — an error string is not
+        // worth leaking token material for.
+        let status: number | null = null;
+        if (typeof (e as any)?.response?.status === 'number') {
+          status = (e as any).response.status;
+        } else if (typeof (e as any)?.statuscode === 'number') {
+          status = (e as any).statuscode;
+        } else if (typeof (e as any)?.status === 'number') {
+          status = (e as any).status;
+        }
+        let stage = 'xsts-authorize';
+        if (typeof (e as any)?.planMintStage === 'string') {
+          stage = (e as any).planMintStage;
+        } else if (
+          typeof (e as any)?.message === 'string' &&
+          (e as any).message.indexOf('Sisu token') !== -1
+        ) {
+          stage = 'sisu-token';
+        }
+        let message =
+          typeof (e as any)?.message === 'string'
+            ? (e as any).message
+            : 'mint failed';
+        if (/xbl3\.0|authorization/i.test(message)) {
+          message = 'error details withheld';
+        }
+        // Log the message only, never the error object: an axios
+        // error carries its request config, and the mint request's
+        // body holds the Sisu user token. (Logs the scrubbed
+        // `message`, not the raw one.)
+        log.error(
+          '[getSubscriptionPlan] marketplace mint failed (' + stage + '):',
+          message,
+        );
+        diagnostics.push({
+          variant: 'MINT',
+          version: '',
+          token: null,
+          outcome: 'network-error',
+          status,
+          message: stage + ': ' + message.slice(0, 120),
+          topType: 'none',
+          keys: [],
+          count: null,
+          errorSnippet: null,
+          errorKeys: [],
+        });
+      }
+    }
+
+    // Steps 2/3 — the emerald attempts. With an mp token: psbox's
+    // recipe across the three body shapes. Without one (mint
+    // failed or no provider): v6.3.14's attempt A on the web
+    // token, so the check never does worse than the last build.
+    // Building the web auth header can itself throw (a web token
+    // without claims): that must still resolve as 'unknown', not
+    // reject — this function's contract is total.
+    let webAuthHeader: string | null = null;
+    if (mpAuthHeader === null) {
+      try {
+        webAuthHeader = this.getAuthHeader();
+      } catch (e) {
+        log.error(
+          '[getSubscriptionPlan] web auth header unavailable:',
+          typeof (e as any)?.message === 'string'
+            ? (e as any).message
+            : 'unknown error',
+        );
+      }
+    }
+    const attempts: {
+      variant: string;
+      tokenLabel: 'mp' | 'web';
+      authHeader: string;
+      body: any;
+    }[] = [];
+    if (mpAuthHeader !== null) {
+      attempts.push(
+        {
+          variant: 'A',
+          tokenLabel: 'mp',
+          authHeader: mpAuthHeader,
+          body: {ProductIds: planIds},
+        },
+        {
+          variant: 'B',
+          tokenLabel: 'mp',
+          authHeader: mpAuthHeader,
+          body: {productSkuIds},
+        },
+        {
+          variant: 'C',
+          tokenLabel: 'mp',
+          authHeader: mpAuthHeader,
+          body: {},
+        },
+      );
+    } else if (webAuthHeader !== null) {
+      attempts.push({
+        variant: 'A',
+        tokenLabel: 'web',
+        authHeader: webAuthHeader,
+        body: {ProductIds: planIds},
+      });
+    }
+    for (const attempt of attempts) {
       const outcome = await runAttempt(
-        variantLetters[letterIndex++],
-        mech,
-        phase1Body,
+        attempt.variant,
+        attempt.tokenLabel,
+        attempt.authHeader,
+        attempt.body,
       );
       diagnostics.push(outcome.diagnostic);
       if (outcome.result !== null) {
         return {result: outcome.result, diagnostics};
-      }
-      if (
-        outcome.errorCode !== null &&
-        outcome.errorCode.toLowerCase() === 'unsupportedapiversion'
-      ) {
-        continue;
-      }
-      winner = mech;
-      break;
-    }
-    // Phase 2 — the body sweep under the winning mechanism. Runs
-    // only when a mechanism passed the version gate, so the total
-    // stays within 5 + 4 = 9 requests.
-    if (winner !== null) {
-      // Phase-2 variants are always lettered F–I (phase 1 owns
-      // A–E), so a diagnostic line's letter names its phase as
-      // well as its order within it.
-      let phase2Index = 0;
-      for (const body of phase2Bodies) {
-        const outcome = await runAttempt(
-          variantLetters[5 + phase2Index++],
-          winner,
-          body,
-        );
-        diagnostics.push(outcome.diagnostic);
-        if (outcome.result !== null) {
-          return {result: outcome.result, diagnostics};
-        }
       }
     }
     return {result: {kind: 'unknown'}, diagnostics};

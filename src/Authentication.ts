@@ -238,6 +238,17 @@ export default class Authentication {
   }
 
   /**
+   * The marketplace XSTS token (RP http://mp.microsoft.com/) for
+   * the plan banner's entitlements check. A thin passthrough to
+   * the Xal machinery over this instance's token store: the token
+   * is minted from the stored Sisu token and cached only in
+   * memory by Xal. No login/streaming/catalogue flow uses this.
+   */
+  getMarketplaceToken() {
+    return this._xal.getMarketplaceToken(this._tokenStore);
+  }
+
+  /**
    * 开始交互式登录流程
    * @param redirect 数据（可能来自 App 或 WebView）
    * @param redirectUri 重定向 URI
