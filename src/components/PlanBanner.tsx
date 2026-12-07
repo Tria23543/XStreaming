@@ -93,6 +93,12 @@ const PlanBanner: React.FC<Props> = ({webToken}) => {
       diagnostics.length > 0
         ? diagnostics.map(d => {
             let line = d.variant + ': ' + d.outcome;
+            // v6.3.14: which API-version mechanism the attempt
+            // used — the sweep varies exactly this, so a screenshot
+            // has to name it per attempt.
+            if (d.version) {
+              line += ', ver ' + d.version;
+            }
             if (d.status !== null && d.status !== undefined) {
               line += ', HTTP ' + d.status;
             }

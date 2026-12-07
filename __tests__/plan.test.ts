@@ -3,6 +3,7 @@ import {
   extractEntitlements,
   describeResponseShape,
   describeErrorBody,
+  extractErrorCode,
   PLAN_PRODUCTS,
 } from '../src/subscription/plan';
 
@@ -340,10 +341,55 @@ describe('describeErrorBody (diagnostics v2)', () => {
   it('drops auth-looking values whole and truncates long ones', () => {
     const dropped = describeErrorBody({message: 'hdr XBL3.0 x=zzz'});
     expect(dropped.snippet).toBeNull();
+    // v6.3.14: the per-field cap is 300 (was 120), so a 200-char
+    // value now survives whole...
     const long = describeErrorBody({description: 'x'.repeat(200)});
     expect(long.snippet).not.toBeNull();
-    expect((long.snippet || '').length).toBeLessThanOrEqual(300);
-    expect(long.snippet).toContain('x'.repeat(120));
-    expect(long.snippet).not.toContain('x'.repeat(121));
+    expect(long.snippet).toContain('x'.repeat(200));
+    // ...and a 400-char value truncates at exactly 300.
+    const longer = describeErrorBody({description: 'x'.repeat(400)});
+    expect(longer.snippet).toContain('x'.repeat(300));
+    expect(longer.snippet).not.toContain('x'.repeat(301));
+  });
+
+  it('keeps a full long server message visible past the old 120 cap', () => {
+    // The UnsupportedApiVersion message embeds the full request
+    // URI; at the old cap it was cut off mid-path.
+    const uri =
+      'http://xbs-prod.southeastasia.cloudapp.azure.com/xboxcomfd/entitlements/bulk';
+    const message =
+      "The HTTP resource that matches the request URI '" +
+      uri +
+      "' does not support the API version.";
+    expect(message.length).toBeGreaterThan(120);
+    const d = describeErrorBody({
+      error: {code: 'UnsupportedApiVersion', message},
+    });
+    expect(d.snippet).toContain('UnsupportedApiVersion');
+    expect(d.snippet).toContain(uri);
+    expect(d.snippet).toContain('does not support the API version.');
+  });
+});
+
+describe('extractErrorCode (v6.3.14 version sweep)', () => {
+  it('reads the code from the top level and from a nested error', () => {
+    expect(extractErrorCode({code: 'UnsupportedApiVersion'})).toBe(
+      'UnsupportedApiVersion',
+    );
+    expect(extractErrorCode({error: {code: 'UnsupportedApiVersion'}})).toBe(
+      'UnsupportedApiVersion',
+    );
+    expect(extractErrorCode({error: {code: 42}})).toBe('42');
+  });
+
+  it('parses a JSON string body and tolerates garbage', () => {
+    expect(extractErrorCode('{"error":{"code":"BadVersion"}}')).toBe(
+      'BadVersion',
+    );
+    expect(extractErrorCode('<html>oops</html>')).toBeNull();
+    expect(extractErrorCode(null)).toBeNull();
+    expect(extractErrorCode(42)).toBeNull();
+    expect(extractErrorCode({message: 'no code here'})).toBeNull();
+    expect(extractErrorCode([{code: 'X'}])).toBeNull();
   });
 });

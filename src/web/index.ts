@@ -8,6 +8,7 @@ import {
   extractEntitlements,
   describeResponseShape,
   describeErrorBody,
+  extractErrorCode,
   PLAN_PRODUCTS,
   PlanResult,
 } from '../subscription/plan';
@@ -21,6 +22,10 @@ import {
 // rejection can be read off the device.
 export type PlanAttemptDiagnostic = {
   variant: string;
+  // The API-version mechanism this attempt used, e.g. 'hdr:1.0',
+  // 'none', 'qry:1.0' — v6.3.14's sweep varies exactly this, so the
+  // diagnostics must say which mechanism each line belongs to.
+  version: string;
   outcome: 'parsed' | 'unparseable' | 'http-error' | 'network-error';
   status: number | null;
   message: string | null;
@@ -287,38 +292,53 @@ export default class WebApi {
   // which returned this account's Ultimate record (productId
   // CFQ7TTC0KHS0, Active, endDate) when captured in Nov 2026.
   //
-  // v6.3.13 fetch strategy, rebuilt on REAL device evidence from
-  // v6.3.12's diagnostics (Glenda's phone, 2026-12-07 23:06):
-  //   A POST emerald-style {}                 -> HTTP 400
-  //   B POST emerald-style {productIds}       -> HTTP 400
-  //   C GET  UWA headers                      -> HTTP 405 (POST-only)
-  //   D POST UWA {productIds}                 -> HTTP 401 (auth rejected)
-  // So: the endpoint is POST-only (GET is dropped), the UWA header
-  // family is dropped, and with emerald-style headers the XBL3.0
-  // auth is ACCEPTED (400, not 401) — the body/params are wrong.
+  // v6.3.14 fetch strategy, rebuilt on REAL device evidence from
+  // v6.3.13's diagnostics (Glenda's phone, 2026-12-08 00:37):
+  // ALL SEVEN v6.3.13 attempts — every body shape, with/without
+  // ?locale, with/without ms-cv — returned HTTP 400 with the
+  // identical server error:
+  //   code: UnsupportedApiVersion
+  //   message: "The HTTP resource that matches the request URI
+  //   'http://xbs-prod.southeastasia.cloudapp.azure.com/xboxcomfd/
+  //   entitlements/..." (truncated by the old 120-char snippet cap)
+  // So the body, locale and CV were never even evaluated: the API
+  // VERSION mechanism was rejected at routing. Every attempt sent
+  // header 'x-ms-api-version': '1.1'. That made this a one-variable
+  // problem, and research (see REVIEW-V6314) then found the answer
+  // in the wild: a working open-source client of THIS endpoint
+  // (psbox-cloud-gaming) sends header 'X-MS-API-Version': '1.0'
+  // with body {"ProductIds":[...]} — 1.0, not 1.1. (The catalog
+  // front door's search/browse endpoints do accept 1.1; the
+  // entitlements service behind xbs-prod is a separate ASP.NET
+  // API-Versioning service, whose default version reader is the
+  // `api-version` QUERY parameter and which can also be configured
+  // to assume a default version when none is sent.)
   //
-  // Research for this version (see REVIEW-V6313): no public source
-  // documents this endpoint's body, but two conventions converge:
-  // (1) every emerald sibling endpoint (search/games, browse,
-  // wishlist) takes a ?locale= query param, which v6.3.12 never
-  // sent; (2) Microsoft's canonical entitlement query (Collections
-  // publisherQuery) names its product list "productSkuIds":
-  // [{productId, skuId?}] — and the correlation vector emerald
-  // expects is a base64 22-char base plus a ".N" suffix (v6.3.12
-  // sent a hex-only base).
-  //
-  // SEVEN bounded POST attempts, emerald-style headers, ordered by
-  // evidence strength; the first parseable response wins (a parsed
-  // empty list is a real answer: no plan). No retries, no polling.
-  // ANY overall failure still resolves as {kind: 'unknown'}.
-  // Diagnostics v2 also capture a whitelisted snippet of the
-  // server's error body, so a rejection can be read off the device
-  // in Microsoft's own words.
+  // TWO PHASES, at most NINE requests total:
+  // Phase 1 — VERSION SWEEP (5 attempts, variants A–E): the body
+  // is FIXED to the observed working shape {"ProductIds":[...]}
+  // and ONLY the version mechanism varies, ordered by evidence:
+  // header 1.0 (observed working) · no version at all (default-
+  // version assumption; v6.3.12's headerless UWA attempt got 401,
+  // not UnsupportedApiVersion) · query api-version=1.0 (the
+  // framework's default reader, the observed value) · query
+  // api-version=1.1 · header 1.1 + query 1.1 (combined reader).
+  // An UnsupportedApiVersion reply continues the sweep; the first
+  // attempt that gets PAST the version gate (parseable, a
+  // different error, anything else) ends it.
+  // Phase 2 — BODY SWEEP (up to 4 attempts, variants F–I): only
+  // when phase 1 found a version mechanism that passed the gate
+  // but the fixed body did not parse: the remaining body shapes
+  // under the winning mechanism ({productSkuIds}, {}, [ids],
+  // {products:[{productId}]}).
+  // If every phase-1 attempt is UnsupportedApiVersion, there is
+  // no phase 2. The first parseable response wins anywhere (a
+  // parsed empty list is a real answer: no plan). ANY overall
+  // failure still resolves as {kind: 'unknown'}.
   async getSubscriptionPlanWithDiagnostics(): Promise<SubscriptionPlanOutcome> {
     const http = new Http();
     const host = 'emerald.xboxservices.com';
-    const basePath = '/xboxcomfd/entitlements/bulk';
-    const localePath = basePath + '?locale=en-US';
+    const basePath = '/xboxcomfd/entitlements/bulk?locale=en-US';
     const planIds = PLAN_PRODUCTS.map(p => p.productId);
     const productSkuIds = PLAN_PRODUCTS.map(p =>
       p.skuId
@@ -326,72 +346,74 @@ export default class WebApi {
         : {productId: p.productId},
     );
     const authHeader = this.getAuthHeader();
-    const emeraldHeaders = {
-      Authorization: authHeader,
-      'Accept-Language': 'en-US',
-      'Content-Type': 'application/json',
-      'x-ms-api-version': '1.1',
-      'ms-cv': makeCorrelationVector(),
+    const correlationVector = makeCorrelationVector();
+
+    // A version mechanism: how the API version is presented to
+    // the entitlements service. The value goes in the
+    // x-ms-api-version header when `inHeader`, in the api-version
+    // query parameter when `inQuery`; a null value sends no
+    // version at all, letting the service assume its default.
+    // Ordered by research evidence — see the strategy comment
+    // above and REVIEW-V6314.
+    type VersionMechanism = {
+      label: string;
+      versionValue: string | null;
+      inHeader: boolean;
+      inQuery: boolean;
     };
-    const emeraldHeadersNoCv = {
-      Authorization: emeraldHeaders.Authorization,
-      'Accept-Language': 'en-US',
-      'Content-Type': 'application/json',
-      'x-ms-api-version': '1.1',
-    };
-    type Attempt = {
-      variant: string;
-      run: () => Promise<any>;
-    };
-    const attempts: Attempt[] = [
+    const versionMechanisms: VersionMechanism[] = [
+      {label: 'hdr:1.0', versionValue: '1.0', inHeader: true, inQuery: false},
+      {label: 'none', versionValue: null, inHeader: false, inQuery: false},
+      {label: 'qry:1.0', versionValue: '1.0', inHeader: false, inQuery: true},
+      {label: 'qry:1.1', versionValue: '1.1', inHeader: false, inQuery: true},
       {
-        // Strongest: Collections-style body + locale + proper CV.
-        variant: 'A',
-        run: () => http.post(host, localePath, emeraldHeaders, {productSkuIds}),
-      },
-      {
-        // v6.3.12's A, with only the locale param (and CV) fixed.
-        variant: 'B',
-        run: () => http.post(host, localePath, emeraldHeaders, {}),
-      },
-      {
-        // A bare JSON array of productId strings.
-        variant: 'C',
-        run: () => http.post(host, localePath, emeraldHeaders, planIds),
-      },
-      {
-        // {products: [{productId}, ...]} wrapper.
-        variant: 'D',
-        run: () =>
-          http.post(host, localePath, emeraldHeaders, {
-            products: planIds.map(productId => ({productId})),
-          }),
-      },
-      {
-        // A's body without the locale param: isolates locale if A
-        // failed for a different reason.
-        variant: 'E',
-        run: () => http.post(host, basePath, emeraldHeaders, {productSkuIds}),
-      },
-      {
-        // v6.3.12's B, with locale (and CV) fixed.
-        variant: 'F',
-        run: () =>
-          http.post(host, localePath, emeraldHeaders, {productIds: planIds}),
-      },
-      {
-        // A's request without the ms-cv header: isolates the CV if
-        // the server validates it strictly and rejects ours.
-        variant: 'G',
-        run: () =>
-          http.post(host, localePath, emeraldHeadersNoCv, {productSkuIds}),
+        label: 'hdr:1.1+qry:1.1',
+        versionValue: '1.1',
+        inHeader: true,
+        inQuery: true,
       },
     ];
-    const diagnostics: PlanAttemptDiagnostic[] = [];
-    for (const attempt of attempts) {
+    const headersFor = (mech: VersionMechanism): {[key: string]: string} => {
+      const headers: {[key: string]: string} = {
+        Authorization: authHeader,
+        'Accept-Language': 'en-US',
+        'Content-Type': 'application/json',
+        'ms-cv': correlationVector,
+      };
+      if (mech.inHeader && mech.versionValue !== null) {
+        headers['x-ms-api-version'] = mech.versionValue;
+      }
+      return headers;
+    };
+    const pathFor = (mech: VersionMechanism): string =>
+      mech.inQuery && mech.versionValue !== null
+        ? basePath + '&api-version=' + mech.versionValue
+        : basePath;
+
+    // Phase 1's fixed body is the exact shape a working client of
+    // this endpoint sends (PascalCase ProductIds); phase 2 walks
+    // the remaining shapes under the winning mechanism.
+    const phase1Body = {ProductIds: planIds};
+    const phase2Bodies: any[] = [
+      {productSkuIds},
+      {},
+      planIds,
+      {products: planIds.map(productId => ({productId}))},
+    ];
+
+    type AttemptOutcome = {
+      diagnostic: PlanAttemptDiagnostic;
+      result: PlanResult | null;
+      errorCode: string | null;
+    };
+    const runAttempt = async (
+      variant: string,
+      mech: VersionMechanism,
+      body: any,
+    ): Promise<AttemptOutcome> => {
       let res: any;
       try {
-        res = await attempt.run();
+        res = await http.post(host, pathFor(mech), headersFor(mech), body);
       } catch (e) {
         // axios rejection: the HTTP status and the server's error
         // body ride on e.response — v6.3.12 discarded both the body
@@ -402,27 +424,32 @@ export default class WebApi {
         } else if (typeof (e as any)?.status === 'number') {
           status = (e as any).status;
         }
-        const errorBody = describeErrorBody((e as any)?.response?.data);
+        const errorData = (e as any)?.response?.data;
+        const errorBody = describeErrorBody(errorData);
         const rawMessage = (e as any)?.message;
-        diagnostics.push({
-          variant: attempt.variant,
-          outcome: 'network-error',
-          status,
-          message:
-            typeof rawMessage === 'string'
-              ? rawMessage.slice(0, 120)
-              : 'request failed',
-          topType: 'none',
-          keys: [],
-          count: null,
-          errorSnippet: errorBody.snippet,
-          errorKeys: errorBody.keys,
-        });
         log.error(
-          '[getSubscriptionPlan] attempt ' + attempt.variant + ' failed:',
+          '[getSubscriptionPlan] attempt ' + variant + ' failed:',
           rawMessage || e,
         );
-        continue;
+        return {
+          diagnostic: {
+            variant,
+            version: mech.label,
+            outcome: 'network-error',
+            status,
+            message:
+              typeof rawMessage === 'string'
+                ? rawMessage.slice(0, 120)
+                : 'request failed',
+            topType: 'none',
+            keys: [],
+            count: null,
+            errorSnippet: errorBody.snippet,
+            errorKeys: errorBody.keys,
+          },
+          result: null,
+          errorCode: extractErrorCode(errorData),
+        };
       }
       const shape = describeResponseShape(res);
       // The Http util resolves HTTP failures as a plain object with
@@ -435,47 +462,110 @@ export default class WebApi {
         (res as any).statuscode !== undefined
       ) {
         const errorBody = describeErrorBody((res as any).body);
-        diagnostics.push({
-          variant: attempt.variant,
-          outcome: 'http-error',
-          status:
-            typeof (res as any).statuscode === 'number'
-              ? (res as any).statuscode
-              : null,
-          message: null,
-          topType: shape.topType,
-          keys: shape.keys,
-          count: null,
-          errorSnippet: errorBody.snippet,
-          errorKeys: errorBody.keys,
-        });
-        continue;
+        return {
+          diagnostic: {
+            variant,
+            version: mech.label,
+            outcome: 'http-error',
+            status:
+              typeof (res as any).statuscode === 'number'
+                ? (res as any).statuscode
+                : null,
+            message: null,
+            topType: shape.topType,
+            keys: shape.keys,
+            count: null,
+            errorSnippet: errorBody.snippet,
+            errorKeys: errorBody.keys,
+          },
+          result: null,
+          errorCode: extractErrorCode((res as any).body),
+        };
       }
       if (extractEntitlements(res) !== null) {
-        diagnostics.push({
-          variant: attempt.variant,
-          outcome: 'parsed',
+        return {
+          diagnostic: {
+            variant,
+            version: mech.label,
+            outcome: 'parsed',
+            status: null,
+            message: null,
+            topType: shape.topType,
+            keys: shape.keys,
+            count: shape.count,
+            errorSnippet: null,
+            errorKeys: [],
+          },
+          result: parseSubscriptionPlan(res),
+          errorCode: null,
+        };
+      }
+      return {
+        diagnostic: {
+          variant,
+          version: mech.label,
+          outcome: 'unparseable',
           status: null,
           message: null,
           topType: shape.topType,
           keys: shape.keys,
-          count: shape.count,
+          count: null,
           errorSnippet: null,
           errorKeys: [],
-        });
-        return {result: parseSubscriptionPlan(res), diagnostics};
+        },
+        result: null,
+        errorCode: null,
+      };
+    };
+    const diagnostics: PlanAttemptDiagnostic[] = [];
+    // Phase 1 — the version sweep. An UnsupportedApiVersion reply
+    // (the code is the one thing the server told us verbatim;
+    // compared case-insensitively) moves to the next mechanism.
+    // The first attempt that gets PAST the version gate ends the
+    // sweep: a parsed result finishes everything; anything else
+    // (a different error, an unparseable success) makes its
+    // mechanism the phase-2 winner.
+    const variantLetters = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I'];
+    let letterIndex = 0;
+    let winner: VersionMechanism | null = null;
+    for (const mech of versionMechanisms) {
+      const outcome = await runAttempt(
+        variantLetters[letterIndex++],
+        mech,
+        phase1Body,
+      );
+      diagnostics.push(outcome.diagnostic);
+      if (outcome.result !== null) {
+        return {result: outcome.result, diagnostics};
       }
-      diagnostics.push({
-        variant: attempt.variant,
-        outcome: 'unparseable',
-        status: null,
-        message: null,
-        topType: shape.topType,
-        keys: shape.keys,
-        count: null,
-        errorSnippet: null,
-        errorKeys: [],
-      });
+      if (
+        outcome.errorCode !== null &&
+        outcome.errorCode.toLowerCase() === 'unsupportedapiversion'
+      ) {
+        continue;
+      }
+      winner = mech;
+      break;
+    }
+    // Phase 2 — the body sweep under the winning mechanism. Runs
+    // only when a mechanism passed the version gate, so the total
+    // stays within 5 + 4 = 9 requests.
+    if (winner !== null) {
+      // Phase-2 variants are always lettered F–I (phase 1 owns
+      // A–E), so a diagnostic line's letter names its phase as
+      // well as its order within it.
+      let phase2Index = 0;
+      for (const body of phase2Bodies) {
+        const outcome = await runAttempt(
+          variantLetters[5 + phase2Index++],
+          winner,
+          body,
+        );
+        diagnostics.push(outcome.diagnostic);
+        if (outcome.result !== null) {
+          return {result: outcome.result, diagnostics};
+        }
+      }
     }
     return {result: {kind: 'unknown'}, diagnostics};
   }

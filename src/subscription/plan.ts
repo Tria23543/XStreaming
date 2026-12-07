@@ -337,8 +337,10 @@ export function describeResponseShape(input: any): ResponseShape {
 // away. This extracts ONLY whitelisted fields (code / description /
 // message / error / reason), from the top level of the error body
 // or one level down under an `error` object, each value truncated
-// to 120 chars. No other field is ever read into the snippet, so an
-// error body echoing request data or carrying unrelated fields
+// to 300 chars (v6.3.14: raised from 120 — the UnsupportedApiVersion
+// message embeds the full request URI, which the 120-char cap cut
+// off mid-path). No other field is ever read into the snippet, so
+// an error body echoing request data or carrying unrelated fields
 // cannot leak through it; a whitelisted value that itself contains
 // an auth-looking string is dropped whole.
 export type ErrorBodyDescription = {
@@ -367,7 +369,7 @@ function snippetFieldValue(v: any): string | null {
   if (/xbl3\.0|authorization|bearer\s/i.test(s)) {
     return null;
   }
-  return s.slice(0, 120);
+  return s.slice(0, 300);
 }
 
 export function describeErrorBody(body: any): ErrorBodyDescription {
@@ -408,8 +410,51 @@ export function describeErrorBody(body: any): ErrorBodyDescription {
   }
   return {
     keys,
-    snippet: parts.length > 0 ? parts.join(' | ').slice(0, 300) : null,
+    // The joined cap leaves room for a full 300-char message next
+    // to its "code: ..." prefix, so the request URI embedded in
+    // Microsoft's version errors survives whole.
+    snippet: parts.length > 0 ? parts.join(' | ').slice(0, 640) : null,
   };
+}
+
+// The machine-readable error code of a server error body ('code'
+// at the top level or under a nested `error` object), or null when
+// there is none. v6.3.14's version sweep branches on this: an
+// 'UnsupportedApiVersion' code means the version mechanism was
+// rejected and the sweep moves on; any other code (or none) means
+// the request got PAST the version gate. The value is only ever
+// compared, never displayed raw — display goes through
+// describeErrorBody's whitelist above.
+export function extractErrorCode(body: any): string | null {
+  let obj = body;
+  if (typeof obj === 'string') {
+    try {
+      obj = JSON.parse(obj);
+    } catch (e) {
+      return null;
+    }
+  }
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+    return null;
+  }
+  const direct = pick(obj, ['code', 'Code']);
+  if (typeof direct === 'string' && direct.length > 0) {
+    return direct;
+  }
+  if (typeof direct === 'number') {
+    return String(direct);
+  }
+  const nested = pick(obj, ['error', 'Error']);
+  if (nested && typeof nested === 'object') {
+    const inner = pick(nested, ['code', 'Code']);
+    if (typeof inner === 'string' && inner.length > 0) {
+      return inner;
+    }
+    if (typeof inner === 'number') {
+      return String(inner);
+    }
+  }
+  return null;
 }
 
 function isActive(e: Entitlement, nowMs: number): boolean {
