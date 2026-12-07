@@ -137,6 +137,17 @@ describe('getSubscriptionPlanWithDiagnostics (v6.3.15 marketplace token)', () =>
     expect(outcome.diagnostics[0].version).toBe('hdr:1.0');
     expect(outcome.diagnostics[0].outcome).toBe('parsed');
     expect(outcome.diagnostics[0].count).toBe(1);
+    // v6.3.16: the entitlements detail rides the diagnostic —
+    // wrapper key, dict shape, the entry key (a public productId)
+    // and the first entry's field NAMES, never its values.
+    const detail = outcome.diagnostics[0].entDetail;
+    expect(detail).not.toBeNull();
+    expect(detail && detail.wrapperKey).toBe('entitlements');
+    expect(detail && detail.valueType).toBe('dict');
+    expect(detail && detail.count).toBe(1);
+    expect(detail && detail.entryKeys).toEqual(['CFQ7TTC0KHS0']);
+    expect(detail && detail.firstEntryFields).toEqual(['status', 'endDate']);
+    expect(JSON.stringify(outcome.diagnostics)).not.toContain('2026-12-13');
   });
 
   it('mp attempts walk ProductIds → productSkuIds → {} until one parses', async () => {
@@ -186,9 +197,7 @@ describe('getSubscriptionPlanWithDiagnostics (v6.3.15 marketplace token)', () =>
 
   it('a dict whose only plan is expired reads as no plan, with the last plan named', async () => {
     // The realistic lapsed-account shape: the plan is present in
-    // the dict but no longer Active. (A wholly empty dict stays
-    // 'unknown' by the parser's standing guard — it cannot be
-    // told apart from a non-entitlement object.)
+    // the dict but no longer Active.
     (global as any).__httpQueue = [
       ok({
         entitlements: {
@@ -203,6 +212,51 @@ describe('getSubscriptionPlanWithDiagnostics (v6.3.15 marketplace token)', () =>
       lastPlanName: 'Game Pass Ultimate',
     });
     expect(outcome.diagnostics[0].token).toBe('mp');
+  });
+
+  it('the REAL v6.3.15 device response (empty entitlements dict + recurrences) reads as no plan on attempt A', async () => {
+    // Ground truth from Glenda's phone, 2026-12-08 02:10:
+    // attempt A answered HTTP 200 with keys [entitlements,
+    // recurrences] and v6.3.15 called it 'unparseable' — the
+    // strict dict guard rejected the (empty) dict. v6.3.16: a
+    // named wrapper's empty dict is Microsoft stating there are
+    // no entitlements.
+    (global as any).__httpQueue = [ok({entitlements: {}, recurrences: []})];
+    const api = new WebApi(FAKE_TOKEN, mpProvider());
+    const outcome = await api.getSubscriptionPlanWithDiagnostics();
+    expect(outcome.result).toEqual({kind: 'none', lastPlanName: null});
+    expect((global as any).__httpCalls).toHaveLength(1);
+    expect(outcome.diagnostics).toHaveLength(1);
+    expect(outcome.diagnostics[0].outcome).toBe('parsed');
+    const detail = outcome.diagnostics[0].entDetail;
+    expect(detail && detail.wrapperKey).toBe('entitlements');
+    expect(detail && detail.valueType).toBe('dict');
+    expect(detail && detail.count).toBe(0);
+    expect(detail && detail.entryKeys).toEqual([]);
+  });
+
+  it('the real response family with an expired Ultimate entry names the last plan and leaks no values', async () => {
+    (global as any).__httpQueue = [
+      ok({
+        entitlements: {
+          CFQ7TTC0KHS0: {status: 'Expired', endDate: '2026-12-13'},
+        },
+        recurrences: [{nextRenewalDate: '2026-12-13'}],
+      }),
+    ];
+    const api = new WebApi(FAKE_TOKEN, mpProvider());
+    const outcome = await api.getSubscriptionPlanWithDiagnostics();
+    expect(outcome.result).toEqual({
+      kind: 'none',
+      lastPlanName: 'Game Pass Ultimate',
+    });
+    const detail = outcome.diagnostics[0].entDetail;
+    expect(detail && detail.entryKeys).toEqual(['CFQ7TTC0KHS0']);
+    expect(detail && detail.firstEntryFields).toEqual(['status', 'endDate']);
+    const asText = JSON.stringify(outcome.diagnostics);
+    expect(asText).not.toContain('Expired');
+    expect(asText).not.toContain('2026-12-13');
+    expect(asText).not.toContain('MP-TOKEN-SECRET');
   });
 
   it('mint failure records a MINT line and falls back to the v6.3.14 web attempt', async () => {

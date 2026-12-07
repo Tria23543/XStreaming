@@ -7,9 +7,11 @@ import {
   parseSubscriptionPlan,
   extractEntitlements,
   describeResponseShape,
+  describeEntitlementsDetail,
   describeErrorBody,
   PLAN_PRODUCTS,
   PlanResult,
+  EntitlementsDetail,
 } from '../subscription/plan';
 
 // One emerald attempt, recorded for the plan banner's on-device
@@ -41,6 +43,12 @@ export type PlanAttemptDiagnostic = {
   count: number | null;
   errorSnippet: string | null;
   errorKeys: string[];
+  // v6.3.16: where the entitlements sat in the response and what
+  // shape they had (wrapper key, value type, raw entry count,
+  // dict entry keys = public productIds, first entry's field
+  // NAMES — never values). Null on the MINT line, which never
+  // received an emerald response.
+  entDetail: EntitlementsDetail | null;
 };
 
 export type SubscriptionPlanOutcome = {
@@ -344,6 +352,12 @@ export default class WebApi {
   // The first parseable response wins anywhere (a parsed empty
   // list is a real answer: no plan). ANY overall failure still
   // resolves as {kind: 'unknown'}.
+  //
+  // v6.3.16: this fetch is UNCHANGED — on device, attempt A came
+  // back HTTP 200 with keys [entitlements, recurrences] and the
+  // PARSER called it unparseable. The fix is in plan.ts (a named
+  // wrapper's value now decides, empty included) plus the
+  // entDetail diagnostic recorded per attempt below.
   async getSubscriptionPlanWithDiagnostics(): Promise<SubscriptionPlanOutcome> {
     const http = new Http();
     const host = 'emerald.xboxservices.com';
@@ -413,6 +427,7 @@ export default class WebApi {
             count: null,
             errorSnippet: errorBody.snippet,
             errorKeys: errorBody.keys,
+            entDetail: describeEntitlementsDetail(errorData),
           },
           result: null,
         };
@@ -444,6 +459,11 @@ export default class WebApi {
             count: null,
             errorSnippet: errorBody.snippet,
             errorKeys: errorBody.keys,
+            entDetail: describeEntitlementsDetail(
+              (res as any).body !== undefined && (res as any).body !== null
+                ? (res as any).body
+                : res,
+            ),
           },
           result: null,
         };
@@ -462,6 +482,7 @@ export default class WebApi {
             count: shape.count,
             errorSnippet: null,
             errorKeys: [],
+            entDetail: describeEntitlementsDetail(res),
           },
           result: parseSubscriptionPlan(res),
         };
@@ -479,6 +500,7 @@ export default class WebApi {
           count: null,
           errorSnippet: null,
           errorKeys: [],
+          entDetail: describeEntitlementsDetail(res),
         },
         result: null,
       };
@@ -562,6 +584,7 @@ export default class WebApi {
           count: null,
           errorSnippet: null,
           errorKeys: [],
+          entDetail: null,
         });
       }
     }
