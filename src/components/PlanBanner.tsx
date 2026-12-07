@@ -2,6 +2,7 @@ import React from 'react';
 import {StyleSheet, View, Pressable, Alert} from 'react-native';
 import {Text} from 'react-native-paper';
 import {useTranslation} from 'react-i18next';
+import {useSelector} from 'react-redux';
 import WebApi, {PlanAttemptDiagnostic} from '../web';
 import {PlanResult} from '../subscription/plan';
 import {debugFactory} from '../utils/debug';
@@ -28,8 +29,20 @@ type Props = {
 // "Game Pass plan" / "Couldn't check • Tap to retry". Tapping it
 // opens the attempt diagnostics (variant, status, response shape —
 // never tokens, headers or response values) with a Retry button.
+//
+// v6.3.15: the check authorizes with a marketplace-RP XSTS token
+// minted through the shared Authentication instance (emerald's
+// door rejected the xboxlive.com web token with 401 on device);
+// the diagnostics name the token per attempt (tok:mp / tok:web)
+// and carry a MINT line when the mint itself failed.
 const PlanBanner: React.FC<Props> = ({webToken}) => {
   const {t} = useTranslation();
+  // The shared Authentication instance (redux, set at sign-in):
+  // it owns the Xal machinery that mints the marketplace token
+  // the entitlements check needs (v6.3.15). Read fresh on every
+  // render; runFetch below depends on it, so a fetch can never
+  // outlive the session it started in.
+  const authentication = useSelector((state: any) => state.authentication);
   const [plan, setPlan] = React.useState<PlanResult | null>(null);
   const [diagnostics, setDiagnostics] = React.useState<PlanAttemptDiagnostic[]>(
     [],
@@ -40,36 +53,47 @@ const PlanBanner: React.FC<Props> = ({webToken}) => {
   // a superseded token (e.g. an account switch mid-fetch) is dropped.
   const fetchTokenRef = React.useRef<any>(null);
 
-  const runFetch = React.useCallback((token: any) => {
-    if (fetchInFlightRef.current && fetchTokenRef.current === token) {
-      return;
-    }
-    fetchInFlightRef.current = true;
-    fetchTokenRef.current = token;
-    setChecking(true);
-    const webApi = new WebApi(token);
-    webApi
-      .getSubscriptionPlanWithDiagnostics()
-      .then(outcome => {
-        if (fetchTokenRef.current === token) {
-          setPlan(outcome.result);
-          setDiagnostics(outcome.diagnostics || []);
-        }
-      })
-      .catch(e => {
-        log.error('Plan fetch failed:', (e && e.message) || e);
-        if (fetchTokenRef.current === token) {
-          setPlan({kind: 'unknown'});
-          setDiagnostics([]);
-        }
-      })
-      .finally(() => {
-        if (fetchTokenRef.current === token) {
-          fetchInFlightRef.current = false;
-          setChecking(false);
-        }
-      });
-  }, []);
+  const runFetch = React.useCallback(
+    (token: any) => {
+      if (fetchInFlightRef.current && fetchTokenRef.current === token) {
+        return;
+      }
+      fetchInFlightRef.current = true;
+      fetchTokenRef.current = token;
+      setChecking(true);
+      // The marketplace mint is offered only when the shared
+      // sign-in instance is available; WebApi falls back to the
+      // web token when it is not (or when the mint fails).
+      const marketplaceTokenProvider =
+        authentication &&
+        typeof authentication.getMarketplaceToken === 'function'
+          ? () => authentication.getMarketplaceToken()
+          : undefined;
+      const webApi = new WebApi(token, marketplaceTokenProvider);
+      webApi
+        .getSubscriptionPlanWithDiagnostics()
+        .then(outcome => {
+          if (fetchTokenRef.current === token) {
+            setPlan(outcome.result);
+            setDiagnostics(outcome.diagnostics || []);
+          }
+        })
+        .catch(e => {
+          log.error('Plan fetch failed:', (e && e.message) || e);
+          if (fetchTokenRef.current === token) {
+            setPlan({kind: 'unknown'});
+            setDiagnostics([]);
+          }
+        })
+        .finally(() => {
+          if (fetchTokenRef.current === token) {
+            fetchInFlightRef.current = false;
+            setChecking(false);
+          }
+        });
+    },
+    [authentication],
+  );
 
   React.useEffect(() => {
     // The redux store initialises webToken to {} before sign-in:
@@ -92,12 +116,30 @@ const PlanBanner: React.FC<Props> = ({webToken}) => {
     const lines =
       diagnostics.length > 0
         ? diagnostics.map(d => {
+            // v6.3.15: the marketplace mint gets its own line —
+            // it is not an emerald attempt, so it renders as the
+            // failure it was (stage + message, never token data).
+            if (d.variant === 'MINT') {
+              let mintLine = 'MINT: failed';
+              if (d.status !== null && d.status !== undefined) {
+                mintLine += ', HTTP ' + d.status;
+              }
+              if (d.message) {
+                mintLine += ', ' + d.message;
+              }
+              return mintLine;
+            }
             let line = d.variant + ': ' + d.outcome;
             // v6.3.14: which API-version mechanism the attempt
             // used — the sweep varies exactly this, so a screenshot
             // has to name it per attempt.
             if (d.version) {
               line += ', ver ' + d.version;
+            }
+            // v6.3.15: which token authorized the attempt — this
+            // build varies exactly that, so it is named per attempt.
+            if (d.token) {
+              line += ', tok:' + d.token;
             }
             if (d.status !== null && d.status !== undefined) {
               line += ', HTTP ' + d.status;

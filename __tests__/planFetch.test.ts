@@ -1,13 +1,15 @@
-// v6.3.14: the two-phase emerald fetch in WebApi, with the Http
-// layer mocked. Each queued entry is what one attempt's request
-// returns (or throws); the queue is consumed in attempt order.
-// Phase 1 (version sweep, body fixed to {ProductIds:[...]}):
-//   A hdr:1.0 · B none · C qry:1.0 · D qry:1.1 · E hdr:1.1+qry:1.1
-// An UnsupportedApiVersion error continues the sweep; the first
-// attempt past the version gate ends it. Phase 2 (body sweep
-// under the winning mechanism): F {productSkuIds} · G {} ·
-// H [ids] · I {products:[{productId}]}. Max 9 requests total.
-// Every call is also recorded in __httpCalls for shape assertions.
+// v6.3.15: the emerald plan fetch with the marketplace-token
+// mint, Http layer mocked. Each queued entry is what one emerald
+// request returns (or throws); the queue is consumed in attempt
+// order. Design (see REVIEW-V6315):
+//   Mint OK   → A mp/{ProductIds} · B mp/{productSkuIds} ·
+//               C mp/{} — all hdr x-ms-api-version 1.0,
+//               ?locale=en-US, psbox's four-header set.
+//   Mint fail → one MINT diagnostic, then fallback A web/
+//               {ProductIds} (v6.3.14's attempt A exactly).
+//   No provider → the same single web fallback, no MINT line.
+// Every call is also recorded in __httpCalls for shape assertions,
+// and the provider's call count in the test's own jest.fn.
 
 jest.mock('../src/utils/http', () => ({
   __esModule: true,
@@ -45,6 +47,23 @@ const FAKE_TOKEN: any = {
   },
 };
 
+// The marketplace XSTS token for the SAME session (uhs matches
+// the web token's), as Xal.getMarketplaceToken would return it.
+const MP_TOKEN: any = {
+  data: {
+    Token: 'MP-TOKEN-SECRET',
+    DisplayClaims: {xui: [{uhs: 'uhs0', xid: '1', gtg: 'Tester'}]},
+  },
+};
+
+// A marketplace token minted against a DIFFERENT session.
+const MP_TOKEN_OTHER_SESSION: any = {
+  data: {
+    Token: 'MP-OTHER-SECRET',
+    DisplayClaims: {xui: [{uhs: 'uhs-other', xid: '2', gtg: 'Other'}]},
+  },
+};
+
 const CAPTURED_ULTIMATE = {
   productId: 'CFQ7TTC0KHS0',
   skuId: '0004',
@@ -52,16 +71,24 @@ const CAPTURED_ULTIMATE = {
   endDate: '2026-12-13',
 };
 
-// The response shape a working client of this endpoint reads:
-// an `entitlements` dict keyed by productId.
+// The response shape psbox reads from this endpoint: an
+// `entitlements` dict keyed by productId.
 const PSBOX_SHAPE = {
   entitlements: {
     CFQ7TTC0KHS0: {status: 'Active', endDate: '2026-12-13'},
   },
 };
 
+const PLAN_IDS = [
+  'CFQ7TTC0KHS0',
+  'CFQ7TTC0P85B',
+  'CFQ7TTC0KGQ8',
+  'CFQ7TTC0K6L8',
+  'CFQ7TTC0K5DJ',
+  'CFQ7TTC10QFD',
+];
+
 const ok = (value: any) => () => Promise.resolve(value);
-const fail = (message: string) => () => Promise.reject(new Error(message));
 // An axios-style rejection: status and the server's error body ride
 // on error.response, exactly as the real Http/axios stack delivers.
 const failHttp = (status: number, body: any) => () =>
@@ -69,276 +96,231 @@ const failHttp = (status: number, body: any) => () =>
     message: 'Request failed with status code ' + status,
     response: {status, data: body},
   });
-// Microsoft's verbatim v6.3.13 device error.
-const unsupportedVersion = () =>
-  failHttp(400, {
-    error: {
-      code: 'UnsupportedApiVersion',
-      message:
-        'The HTTP resource that matches the request URI ' +
-        "'http://xbs-prod.southeastasia.cloudapp.azure.com/xboxcomfd/entitlements/bulk' " +
-        'does not support the API version.',
-    },
-  });
+// The v6.3.14 device rejection: 401 with no error body.
+const unauthorized = () => failHttp(401, {});
 
-describe('getSubscriptionPlanWithDiagnostics (v6.3.14 two-phase)', () => {
+const mpProvider = () => jest.fn(() => Promise.resolve(MP_TOKEN));
+
+describe('getSubscriptionPlanWithDiagnostics (v6.3.15 marketplace token)', () => {
   beforeEach(() => {
     (global as any).__httpQueue = [];
     (global as any).__httpCalls = [];
   });
 
-  it('attempt A sends header version 1.0, the ProductIds body and locale', async () => {
-    (global as any).__httpQueue = [ok([CAPTURED_ULTIMATE])];
-    const api = new WebApi(FAKE_TOKEN);
-    await api.getSubscriptionPlanWithDiagnostics();
+  it('attempt A is the psbox recipe with the mp token and parses the dict shape', async () => {
+    (global as any).__httpQueue = [ok(PSBOX_SHAPE)];
+    const provider = mpProvider();
+    const api = new WebApi(FAKE_TOKEN, provider);
+    const outcome = await api.getSubscriptionPlanWithDiagnostics();
+    expect(outcome.result.kind).toBe('active');
+    expect(provider).toHaveBeenCalledTimes(1);
     const calls = (global as any).__httpCalls;
     expect(calls).toHaveLength(1);
     const [host, path, headers, body] = calls[0];
     expect(host).toBe('emerald.xboxservices.com');
-    expect(path).toContain('/xboxcomfd/entitlements/bulk');
-    expect(path).toContain('locale=en-US');
-    expect(path).not.toContain('api-version');
+    expect(path).toBe('/xboxcomfd/entitlements/bulk?locale=en-US');
+    expect(headers.Authorization).toBe('XBL3.0 x=uhs0;MP-TOKEN-SECRET');
     expect(headers['x-ms-api-version']).toBe('1.0');
+    expect(headers['Content-Type']).toBe('application/json');
     expect(headers['ms-cv']).toMatch(/^[A-Za-z0-9+/]{22}\.\d+$/);
-    expect(body).toEqual({
-      ProductIds: [
-        'CFQ7TTC0KHS0',
-        'CFQ7TTC0P85B',
-        'CFQ7TTC0KGQ8',
-        'CFQ7TTC0K6L8',
-        'CFQ7TTC0K5DJ',
-        'CFQ7TTC10QFD',
-      ],
-    });
-  });
-
-  it('accepts the observed working response shape on attempt A', async () => {
-    (global as any).__httpQueue = [ok(PSBOX_SHAPE)];
-    const api = new WebApi(FAKE_TOKEN);
-    const outcome = await api.getSubscriptionPlanWithDiagnostics();
-    expect(outcome.result.kind).toBe('active');
+    // psbox's header set carries nothing else (no Accept-Language).
+    expect(Object.keys(headers).sort()).toEqual([
+      'Authorization',
+      'Content-Type',
+      'ms-cv',
+      'x-ms-api-version',
+    ]);
+    expect(body).toEqual({ProductIds: PLAN_IDS});
     expect(outcome.diagnostics).toHaveLength(1);
     expect(outcome.diagnostics[0].variant).toBe('A');
+    expect(outcome.diagnostics[0].token).toBe('mp');
     expect(outcome.diagnostics[0].version).toBe('hdr:1.0');
     expect(outcome.diagnostics[0].outcome).toBe('parsed');
     expect(outcome.diagnostics[0].count).toBe(1);
   });
 
-  it('sweeps past UnsupportedApiVersion replies until one parses', async () => {
+  it('mp attempts walk ProductIds → productSkuIds → {} until one parses', async () => {
     (global as any).__httpQueue = [
-      unsupportedVersion(),
-      unsupportedVersion(),
-      ok([CAPTURED_ULTIMATE]),
+      unauthorized(),
+      failHttp(400, {error: {code: 'InvalidRequest'}}),
+      ok(PSBOX_SHAPE),
     ];
-    const api = new WebApi(FAKE_TOKEN);
+    const provider = mpProvider();
+    const api = new WebApi(FAKE_TOKEN, provider);
     const outcome = await api.getSubscriptionPlanWithDiagnostics();
     expect(outcome.result.kind).toBe('active');
+    // The mint is asked once, however many attempts follow.
+    expect(provider).toHaveBeenCalledTimes(1);
     expect(outcome.diagnostics.map(d => d.variant)).toEqual(['A', 'B', 'C']);
-    expect(outcome.diagnostics.map(d => d.version)).toEqual([
-      'hdr:1.0',
-      'none',
-      'qry:1.0',
-    ]);
-    expect(outcome.diagnostics[0].errorSnippet).toContain(
-      'UnsupportedApiVersion',
-    );
-    // The full request URI survives the raised snippet cap.
-    expect(outcome.diagnostics[0].errorSnippet).toContain(
-      'xbs-prod.southeastasia.cloudapp.azure.com/xboxcomfd/entitlements/bulk',
-    );
+    expect(outcome.diagnostics.map(d => d.token)).toEqual(['mp', 'mp', 'mp']);
     const calls = (global as any).__httpCalls;
     expect(calls).toHaveLength(3);
-    // B sent no version anywhere; C sent it only as a query param.
-    expect(calls[1][2]['x-ms-api-version']).toBeUndefined();
-    expect(calls[1][1]).not.toContain('api-version');
-    expect(calls[2][2]['x-ms-api-version']).toBeUndefined();
-    expect(calls[2][1]).toContain('api-version=1.0');
-    // Every sweep attempt kept the fixed phase-1 body.
-    calls.forEach((c: any[]) => {
-      expect(c[3]).toHaveProperty('ProductIds');
-    });
-  });
-
-  it('treats a resolved statuscode object with UnsupportedApiVersion the same', async () => {
-    (global as any).__httpQueue = [
-      ok({
-        statuscode: 400,
-        headers: {},
-        body: {error: {code: 'UnsupportedApiVersion', message: 'no'}},
-        message: 'Error fetching',
-      }),
-      ok([CAPTURED_ULTIMATE]),
-    ];
-    const api = new WebApi(FAKE_TOKEN);
-    const outcome = await api.getSubscriptionPlanWithDiagnostics();
-    expect(outcome.result.kind).toBe('active');
-    expect(outcome.diagnostics.map(d => d.variant)).toEqual(['A', 'B']);
-    expect(outcome.diagnostics[0].outcome).toBe('http-error');
-    expect(outcome.diagnostics[1].version).toBe('none');
-  });
-
-  it('stops after phase 1 when every mechanism is UnsupportedApiVersion', async () => {
-    (global as any).__httpQueue = [
-      unsupportedVersion(),
-      unsupportedVersion(),
-      unsupportedVersion(),
-      unsupportedVersion(),
-      unsupportedVersion(),
-    ];
-    const api = new WebApi(FAKE_TOKEN);
-    const outcome = await api.getSubscriptionPlanWithDiagnostics();
-    expect(outcome.result.kind).toBe('unknown');
-    expect(outcome.diagnostics).toHaveLength(5);
-    expect(outcome.diagnostics.map(d => d.version)).toEqual([
-      'hdr:1.0',
-      'none',
-      'qry:1.0',
-      'qry:1.1',
-      'hdr:1.1+qry:1.1',
-    ]);
-    // No phase 2: exactly the 5 sweep requests were made.
-    expect((global as any).__httpCalls).toHaveLength(5);
-  });
-
-  it('a different error ends the sweep and phase 2 tries productSkuIds first', async () => {
-    (global as any).__httpQueue = [
-      failHttp(400, {
-        error: {code: 'InvalidRequest', description: 'body rejected'},
-      }),
-      ok([]),
-    ];
-    const api = new WebApi(FAKE_TOKEN);
-    const outcome = await api.getSubscriptionPlanWithDiagnostics();
-    expect(outcome.result).toEqual({kind: 'none', lastPlanName: null});
-    expect(outcome.diagnostics.map(d => d.variant)).toEqual(['A', 'F']);
-    expect(outcome.diagnostics.map(d => d.version)).toEqual([
-      'hdr:1.0',
-      'hdr:1.0',
-    ]);
-    const calls = (global as any).__httpCalls;
+    expect(calls[0][3]).toEqual({ProductIds: PLAN_IDS});
     expect(calls[1][3].productSkuIds[0]).toEqual({
       productId: 'CFQ7TTC0KHS0',
       skuId: '0004',
     });
     expect(calls[1][3].productSkuIds).toHaveLength(6);
-  });
-
-  it('phase 2 walks the remaining bodies in order under the winner', async () => {
-    (global as any).__httpQueue = [
-      failHttp(400, {error: {code: 'InvalidRequest'}}),
-      ok({weird: 'shape'}),
-      ok('a string'),
-      ok(PSBOX_SHAPE),
-    ];
-    const api = new WebApi(FAKE_TOKEN);
-    const outcome = await api.getSubscriptionPlanWithDiagnostics();
-    expect(outcome.result.kind).toBe('active');
-    expect(outcome.diagnostics.map(d => d.variant)).toEqual([
-      'A',
-      'F',
-      'G',
-      'H',
-    ]);
-    const calls = (global as any).__httpCalls;
-    expect(calls[1][3]).toHaveProperty('productSkuIds');
     expect(calls[2][3]).toEqual({});
-    expect(Array.isArray(calls[3][3])).toBe(true);
-    expect(calls[3][3]).toContain('CFQ7TTC0KHS0');
-  });
-
-  it('an unparseable phase-1 success also hands its mechanism to phase 2', async () => {
-    (global as any).__httpQueue = [
-      ok({weird: 'shape'}),
-      ok([CAPTURED_ULTIMATE]),
-    ];
-    const api = new WebApi(FAKE_TOKEN);
-    const outcome = await api.getSubscriptionPlanWithDiagnostics();
-    expect(outcome.result.kind).toBe('active');
-    expect(outcome.diagnostics.map(d => d.variant)).toEqual(['A', 'F']);
-    expect(outcome.diagnostics[0].outcome).toBe('unparseable');
-  });
-
-  it('never exceeds nine requests in the worst case', async () => {
-    (global as any).__httpQueue = [
-      unsupportedVersion(),
-      unsupportedVersion(),
-      unsupportedVersion(),
-      unsupportedVersion(),
-      failHttp(400, {error: {code: 'InvalidRequest'}}),
-      fail('boom'),
-      ok({statuscode: 500, message: 'err'}),
-      ok({nope: true}),
-      fail('boom2'),
-    ];
-    const api = new WebApi(FAKE_TOKEN);
-    const outcome = await api.getSubscriptionPlanWithDiagnostics();
-    expect(outcome.result.kind).toBe('unknown');
-    expect((global as any).__httpCalls).toHaveLength(9);
-    expect(outcome.diagnostics.map(d => d.variant)).toEqual([
-      'A',
-      'B',
-      'C',
-      'D',
-      'E',
-      'F',
-      'G',
-      'H',
-      'I',
-    ]);
-    // Phase 2 ran under E, the mechanism that got past the gate.
-    expect(outcome.diagnostics[8].version).toBe('hdr:1.1+qry:1.1');
-    const calls = (global as any).__httpCalls;
-    expect(calls[8][3]).toEqual({
-      products: expect.arrayContaining([{productId: 'CFQ7TTC0KHS0'}]),
+    calls.forEach((c: any[]) => {
+      expect(c[2].Authorization).toBe('XBL3.0 x=uhs0;MP-TOKEN-SECRET');
     });
   });
 
-  it('captures the server error-body snippet (whitelisted fields only)', async () => {
+  it('401 on every mp attempt resolves unknown with tok:mp labels (the v6.3.14 web-token result, one token over)', async () => {
+    (global as any).__httpQueue = [
+      unauthorized(),
+      unauthorized(),
+      unauthorized(),
+    ];
+    const api = new WebApi(FAKE_TOKEN, mpProvider());
+    const outcome = await api.getSubscriptionPlanWithDiagnostics();
+    expect(outcome.result.kind).toBe('unknown');
+    expect(outcome.diagnostics).toHaveLength(3);
+    outcome.diagnostics.forEach(d => {
+      expect(d.token).toBe('mp');
+      expect(d.status).toBe(401);
+    });
+    expect((global as any).__httpCalls).toHaveLength(3);
+  });
+
+  it('a dict whose only plan is expired reads as no plan, with the last plan named', async () => {
+    // The realistic lapsed-account shape: the plan is present in
+    // the dict but no longer Active. (A wholly empty dict stays
+    // 'unknown' by the parser's standing guard — it cannot be
+    // told apart from a non-entitlement object.)
+    (global as any).__httpQueue = [
+      ok({
+        entitlements: {
+          CFQ7TTC0KHS0: {status: 'Expired', endDate: '2026-12-07'},
+        },
+      }),
+    ];
+    const api = new WebApi(FAKE_TOKEN, mpProvider());
+    const outcome = await api.getSubscriptionPlanWithDiagnostics();
+    expect(outcome.result).toEqual({
+      kind: 'none',
+      lastPlanName: 'Game Pass Ultimate',
+    });
+    expect(outcome.diagnostics[0].token).toBe('mp');
+  });
+
+  it('mint failure records a MINT line and falls back to the v6.3.14 web attempt', async () => {
+    (global as any).__httpQueue = [ok([CAPTURED_ULTIMATE])];
+    const provider = jest.fn(() =>
+      Promise.reject(new Error('Sisu token missing')),
+    );
+    const api = new WebApi(FAKE_TOKEN, provider);
+    const outcome = await api.getSubscriptionPlanWithDiagnostics();
+    expect(outcome.result.kind).toBe('active');
+    expect(outcome.diagnostics.map(d => d.variant)).toEqual(['MINT', 'A']);
+    const mint = outcome.diagnostics[0];
+    expect(mint.token).toBeNull();
+    expect(mint.message).toContain('sisu-token');
+    expect(mint.message).toContain('Sisu token missing');
+    const fallback = outcome.diagnostics[1];
+    expect(fallback.token).toBe('web');
+    expect(fallback.version).toBe('hdr:1.0');
+    const calls = (global as any).__httpCalls;
+    expect(calls).toHaveLength(1);
+    expect(calls[0][2].Authorization).toBe('XBL3.0 x=uhs0;FAKE-TOKEN-VALUE');
+    expect(calls[0][3]).toEqual({ProductIds: PLAN_IDS});
+  });
+
+  it('an HTTP mint failure carries its status and the xsts-authorize stage', async () => {
+    (global as any).__httpQueue = [unauthorized()];
+    const provider = jest.fn(() =>
+      Promise.reject({
+        message: 'Request failed with status code 401',
+        response: {status: 401},
+      }),
+    );
+    const api = new WebApi(FAKE_TOKEN, provider);
+    const outcome = await api.getSubscriptionPlanWithDiagnostics();
+    expect(outcome.result.kind).toBe('unknown');
+    expect(outcome.diagnostics.map(d => d.variant)).toEqual(['MINT', 'A']);
+    expect(outcome.diagnostics[0].status).toBe(401);
+    expect(outcome.diagnostics[0].message).toContain('xsts-authorize');
+    expect(outcome.diagnostics[1].token).toBe('web');
+    expect(outcome.diagnostics[1].status).toBe(401);
+  });
+
+  it('a marketplace token from a different session is refused and never sent', async () => {
+    (global as any).__httpQueue = [ok(PSBOX_SHAPE)];
+    const provider = jest.fn(() => Promise.resolve(MP_TOKEN_OTHER_SESSION));
+    const api = new WebApi(FAKE_TOKEN, provider);
+    const outcome = await api.getSubscriptionPlanWithDiagnostics();
+    // The web fallback still answers the check.
+    expect(outcome.result.kind).toBe('active');
+    expect(outcome.diagnostics[0].variant).toBe('MINT');
+    expect(outcome.diagnostics[0].message).toContain('session-check');
+    const calls = (global as any).__httpCalls;
+    expect(calls).toHaveLength(1);
+    calls.forEach((c: any[]) => {
+      expect(c[2].Authorization).toContain('FAKE-TOKEN-VALUE');
+      expect(c[2].Authorization).not.toContain('MP-OTHER-SECRET');
+    });
+  });
+
+  it('mint error text carrying auth-looking strings is withheld whole', async () => {
+    (global as any).__httpQueue = [ok([])];
+    const provider = jest.fn(() =>
+      Promise.reject(new Error('bad header XBL3.0 x=leakvalue')),
+    );
+    const api = new WebApi(FAKE_TOKEN, provider);
+    const outcome = await api.getSubscriptionPlanWithDiagnostics();
+    expect(outcome.diagnostics[0].message).toContain('error details withheld');
+    const asText = JSON.stringify(outcome.diagnostics);
+    expect(asText).not.toContain('leakvalue');
+    expect(asText).not.toContain('XBL3.0');
+  });
+
+  it('with no provider the fetch is the single web attempt, no MINT line', async () => {
+    (global as any).__httpQueue = [unauthorized()];
+    const api = new WebApi(FAKE_TOKEN);
+    const outcome = await api.getSubscriptionPlanWithDiagnostics();
+    expect(outcome.result.kind).toBe('unknown');
+    expect(outcome.diagnostics).toHaveLength(1);
+    expect(outcome.diagnostics[0].variant).toBe('A');
+    expect(outcome.diagnostics[0].token).toBe('web');
+    expect((global as any).__httpCalls).toHaveLength(1);
+  });
+
+  it('a claims-less web token still resolves unknown when the mint fails', async () => {
+    // getAuthHeader() throws for a token without DisplayClaims:
+    // the fetch must resolve 'unknown' (MINT line only, no emerald
+    // request), never reject.
+    const claimless: any = {data: {Token: 'FAKE-TOKEN-VALUE'}};
+    const provider = jest.fn(() =>
+      Promise.reject(new Error('Sisu token missing')),
+    );
+    const api = new WebApi(claimless, provider);
+    const outcome = await api.getSubscriptionPlanWithDiagnostics();
+    expect(outcome.result.kind).toBe('unknown');
+    expect(outcome.diagnostics.map(d => d.variant)).toEqual(['MINT']);
+    expect((global as any).__httpCalls).toHaveLength(0);
+  });
+
+  it('diagnostics never contain token values, auth headers or uhs', async () => {
     (global as any).__httpQueue = [
       failHttp(400, {
         error: {
           code: 'InvalidRequest',
-          description: 'locale is required',
+          message: 'bad header XBL3.0 x=abc123',
           token: 'SECRET-VALUE',
         },
       }),
-      ok([]),
+      unauthorized(),
+      unauthorized(),
     ];
-    const api = new WebApi(FAKE_TOKEN);
-    const outcome = await api.getSubscriptionPlanWithDiagnostics();
-    expect(outcome.result).toEqual({kind: 'none', lastPlanName: null});
-    const d0 = outcome.diagnostics[0];
-    expect(d0.status).toBe(400);
-    expect(d0.errorSnippet).toContain('InvalidRequest');
-    expect(d0.errorSnippet).toContain('locale is required');
-    const asText = JSON.stringify(outcome.diagnostics);
-    expect(asText).not.toContain('SECRET-VALUE');
-  });
-
-  it('drops a whitelisted error value that carries an auth-looking string', async () => {
-    (global as any).__httpQueue = [
-      failHttp(400, {message: 'bad header XBL3.0 x=abc123'}),
-      ok([]),
-    ];
-    const api = new WebApi(FAKE_TOKEN);
-    const outcome = await api.getSubscriptionPlanWithDiagnostics();
-    expect(outcome.diagnostics[0].errorSnippet).toBeNull();
-    expect(JSON.stringify(outcome.diagnostics)).not.toContain('abc123');
-  });
-
-  it('diagnostics never contain the auth header or token values', async () => {
-    (global as any).__httpQueue = [
-      unsupportedVersion(),
-      fail('Network Error'),
-      ok({statuscode: 403, message: 'Error fetching'}),
-      ok({entitlements: 'not-an-array'}),
-      ok(42),
-    ];
-    const api = new WebApi(FAKE_TOKEN);
+    const api = new WebApi(FAKE_TOKEN, mpProvider());
     const outcome = await api.getSubscriptionPlanWithDiagnostics();
     expect(outcome.result.kind).toBe('unknown');
     const asText = JSON.stringify(outcome.diagnostics);
+    expect(asText).not.toContain('MP-TOKEN-SECRET');
     expect(asText).not.toContain('FAKE-TOKEN-VALUE');
+    expect(asText).not.toContain('SECRET-VALUE');
+    expect(asText).not.toContain('abc123');
     expect(asText).not.toContain('XBL3.0');
     expect(asText).not.toContain('Authorization');
     expect(asText).not.toContain('uhs0');

@@ -30,6 +30,7 @@ export default class Xal {
   codeChallange;
 
   _webToken;
+  _marketplaceToken;
   _xhomeToken;
   _xcloudToken;
 
@@ -237,6 +238,7 @@ export default class Xal {
     // web and streaming tokens while the stored tokens are the new
     // account's. They are re-minted from the new Sisu token on demand.
     this._webToken = undefined;
+    this._marketplaceToken = undefined;
     this._xhomeToken = undefined;
     this._xcloudToken = undefined;
     // The login also replaces the store for any silent refresh still
@@ -469,6 +471,34 @@ export default class Xal {
       );
     }
     return this._webToken;
+  }
+
+  // The marketplace XSTS token (relying party
+  // http://mp.microsoft.com/ — "store / subscriptions"). Emerald's
+  // entitlements door rejects the xboxlive.com web token with 401
+  // (v6.3.14 device evidence); the working client of that door
+  // (psbox-cloud-gaming's fetchSubscription) authorizes with an
+  // XSTS token minted for this RP. Mirrors getWebToken: the Sisu
+  // token from the store plus doXstsAuthorization, cached ONLY in
+  // memory on this instance (never persisted), reused while it
+  // has more than a minute left, and dropped with the other
+  // caches when a different account signs in interactively.
+  async getMarketplaceToken(tokenStore) {
+    const sisuToken = tokenStore.getSisuToken();
+    if (!sisuToken) {
+      throw new Error('Sisu token missing');
+    }
+
+    if (
+      !this._marketplaceToken ||
+      this._marketplaceToken.getSecondsValid() <= 60
+    ) {
+      this._marketplaceToken = await this.doXstsAuthorization(
+        sisuToken,
+        'http://mp.microsoft.com/',
+      );
+    }
+    return this._marketplaceToken;
   }
 
   getStreamToken(xstsToken, offering) {
