@@ -106,6 +106,15 @@ const PlanBanner: React.FC<Props> = ({webToken}) => {
             if (d.message) {
               line += ', ' + d.message;
             }
+            // v6.3.13 diagnostics v2: the server's own error words
+            // (whitelisted fields only) — this is what turns a
+            // "Couldn't check" screenshot into a usable bug report.
+            if (d.errorKeys && d.errorKeys.length > 0) {
+              line += ', errKeys [' + d.errorKeys.join(', ') + ']';
+            }
+            if (d.errorSnippet) {
+              line += ', err: ' + d.errorSnippet;
+            }
             return line;
           })
         : ['No check attempts were recorded.'];
