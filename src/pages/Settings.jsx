@@ -3,6 +3,7 @@ import {StyleSheet, ScrollView, Alert, View} from 'react-native';
 import {Text} from 'react-native-paper';
 import Spinner from 'react-native-loading-spinner-overlay';
 import SettingItem from '../components/SettingItem';
+import PlanBanner from '../components/PlanBanner';
 import {useSelector} from 'react-redux';
 import RNRestart from 'react-native-restart';
 import CookieManager from '@react-native-cookies/cookies';
@@ -25,6 +26,7 @@ function SettingsScreen({navigation}) {
   const {t} = useTranslation();
   const authentication = useSelector(state => state.authentication);
   const profile = useSelector(state => state.profile);
+  const webToken = useSelector(state => state.webToken);
 
   const [loading, setLoading] = React.useState(false);
 
@@ -73,6 +75,7 @@ function SettingsScreen({navigation}) {
       />
 
       <ScrollView>
+        <PlanBanner webToken={webToken} />
         <View>
           <View style={styles.contentTitle}>
             <Text variant="titleLarge" style={styles.titleText}>

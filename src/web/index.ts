@@ -3,6 +3,12 @@ import XstsToken from '../tokens/xststoken';
 import Http from '../utils/http';
 import {getSettings} from '../store/settingStore';
 import {debugFactory} from '../utils/debug';
+import {
+  parseSubscriptionPlan,
+  extractEntitlements,
+  PLAN_PRODUCTS,
+  PlanResult,
+} from '../subscription/plan';
 
 const log = debugFactory('web/index.ts');
 
@@ -206,6 +212,62 @@ export default class WebApi {
           reject(e);
         });
     });
+  }
+
+  // The user's Game Pass plan, from Microsoft's emerald
+  // entitlements check — the same service xbox.com itself queries,
+  // which returned this account's Ultimate record (productId
+  // CFQ7TTC0KHS0, Active, endDate) when captured in Nov 2026.
+  //
+  // Bounded fetch strategy: one GET; only if that response cannot
+  // be parsed into entitlements at all, one POST naming the known
+  // plan products. No retries, no polling. ANY failure — network,
+  // timeout, unparseable shape — resolves as {kind: 'unknown'} and
+  // callers hide the plan banner: a plan is only ever reported from
+  // a successfully parsed response.
+  async getSubscriptionPlan(): Promise<PlanResult> {
+    const http = new Http();
+    const headers = {
+      Authorization: this.getAuthHeader(),
+      'Accept-Language': 'en-US',
+      'Content-Type': 'application/json',
+      'x-xbl-contract-version': '2',
+      'x-xbl-client-name': 'XboxApp',
+      'x-xbl-client-type': 'UWA',
+      'x-xbl-client-version': '39.39.22001.0',
+    };
+    try {
+      const res: any = await http.get(
+        'emerald.xboxservices.com',
+        '/xboxcomfd/entitlements/bulk',
+        headers,
+      );
+      if (extractEntitlements(res) !== null) {
+        return parseSubscriptionPlan(res);
+      }
+      log.info('[getSubscriptionPlan] GET shape not parseable, trying POST');
+    } catch (e) {
+      log.error(
+        '[getSubscriptionPlan] GET failed, trying POST:',
+        (e as any)?.message || e,
+      );
+    }
+    try {
+      const res: any = await http.post(
+        'emerald.xboxservices.com',
+        '/xboxcomfd/entitlements/bulk',
+        headers,
+        {
+          productIds: PLAN_PRODUCTS.map(p => p.productId),
+        },
+      );
+      // parseSubscriptionPlan maps every unparseable shape to
+      // 'unknown', which is exactly the safe outcome here.
+      return parseSubscriptionPlan(res);
+    } catch (e) {
+      log.error('[getSubscriptionPlan] POST failed:', (e as any)?.message || e);
+      return {kind: 'unknown'};
+    }
   }
 
   getFriends() {

@@ -18,6 +18,7 @@ import TitleItem, {getTitleBadge} from '../components/TitleItem';
 import FastImage from 'react-native-fast-image';
 import XcloudApi from '../xCloud';
 import Empty from '../components/Empty';
+import PlanBanner from '../components/PlanBanner';
 import {
   loadCatalogCache,
   saveCatalogCache,
@@ -993,6 +994,7 @@ function CloudScreen({navigation}) {
                     </Text>
                   )}
                 </View>
+                <PlanBanner webToken={webToken} />
                 {renderSection(t('Jump back in'), RecentTitles, () =>
                   handleSelectCategories(0),
                 )}
