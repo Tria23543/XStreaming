@@ -1,13 +1,19 @@
-// v6.3.12: the multi-variant emerald fetch in WebApi, with the Http
-// layer mocked. Each queued entry is what one attempt's request
-// returns (or throws). The queue is consumed in attempt order
-// A (POST emerald, {}), B (POST emerald, productIds),
-// C (GET UWA), D (POST UWA, productIds).
+// v6.3.13: the multi-variant emerald fetch in WebApi, with the
+// Http layer mocked. Each queued entry is what one attempt's
+// request returns (or throws). The queue is consumed in attempt
+// order — seven POSTs, emerald-style headers:
+// A {productSkuIds} +locale, B {} +locale, C [ids] +locale,
+// D {products:[{productId}]} +locale, E {productSkuIds} no locale,
+// F {productIds} +locale, G {productSkuIds} +locale, no ms-cv.
+// Every call is also recorded in __httpCalls for shape assertions.
 
 jest.mock('../src/utils/http', () => ({
   __esModule: true,
   default: jest.fn().mockImplementation(() => {
-    const next = () => {
+    const next = (...args: any[]) => {
+      const calls = ((global as any).__httpCalls =
+        (global as any).__httpCalls || []);
+      calls.push(args);
       const queue = (global as any).__httpQueue || [];
       const item = queue.shift();
       if (!item) {
@@ -46,10 +52,18 @@ const CAPTURED_ULTIMATE = {
 
 const ok = (value: any) => () => Promise.resolve(value);
 const fail = (message: string) => () => Promise.reject(new Error(message));
+// An axios-style rejection: status and the server's error body ride
+// on error.response, exactly as the real Http/axios stack delivers.
+const failHttp = (status: number, body: any) => () =>
+  Promise.reject({
+    message: 'Request failed with status code ' + status,
+    response: {status, data: body},
+  });
 
 describe('getSubscriptionPlanWithDiagnostics', () => {
   beforeEach(() => {
     (global as any).__httpQueue = [];
+    (global as any).__httpCalls = [];
   });
 
   it('accepts variant A when it parses (single attempt)', async () => {
@@ -99,17 +113,29 @@ describe('getSubscriptionPlanWithDiagnostics', () => {
     ]);
   });
 
-  it('returns unknown with 4 diagnostics when nothing parses', async () => {
+  it('returns unknown with 7 diagnostics when nothing parses', async () => {
     (global as any).__httpQueue = [
       fail('boom'),
       ok({statuscode: 500, message: 'err'}),
       ok({nope: true}),
       ok(null),
+      fail('boom2'),
+      ok('text'),
+      ok(42),
     ];
     const api = new WebApi(FAKE_TOKEN);
     const outcome = await api.getSubscriptionPlanWithDiagnostics();
     expect(outcome.result.kind).toBe('unknown');
-    expect(outcome.diagnostics).toHaveLength(4);
+    expect(outcome.diagnostics).toHaveLength(7);
+    expect(outcome.diagnostics.map(d => d.variant)).toEqual([
+      'A',
+      'B',
+      'C',
+      'D',
+      'E',
+      'F',
+      'G',
+    ]);
   });
 
   it('diagnostics never contain the auth header or token values', async () => {
@@ -118,6 +144,9 @@ describe('getSubscriptionPlanWithDiagnostics', () => {
       ok({statuscode: 403, message: 'Error fetching'}),
       ok({entitlements: 'not-an-array'}),
       ok(42),
+      fail('x'),
+      ok(null),
+      ok('y'),
     ];
     const api = new WebApi(FAKE_TOKEN);
     const outcome = await api.getSubscriptionPlanWithDiagnostics();
@@ -126,5 +155,60 @@ describe('getSubscriptionPlanWithDiagnostics', () => {
     expect(asText).not.toContain('XBL3.0');
     expect(asText).not.toContain('Authorization');
     expect(asText).not.toContain('uhs0');
+  });
+
+  it('attempt A sends productSkuIds with locale and a well-formed ms-cv', async () => {
+    (global as any).__httpQueue = [ok([CAPTURED_ULTIMATE])];
+    const api = new WebApi(FAKE_TOKEN);
+    await api.getSubscriptionPlanWithDiagnostics();
+    const calls = (global as any).__httpCalls;
+    expect(calls).toHaveLength(1);
+    const [host, path, headers, body] = calls[0];
+    expect(host).toBe('emerald.xboxservices.com');
+    expect(path).toContain('locale=en-US');
+    expect(headers['x-ms-api-version']).toBe('1.1');
+    expect(headers['ms-cv']).toMatch(/^[A-Za-z0-9+/]{22}\.\d+$/);
+    expect(body.productSkuIds[0]).toEqual({
+      productId: 'CFQ7TTC0KHS0',
+      skuId: '0004',
+    });
+    expect(body.productSkuIds[1]).toEqual({productId: 'CFQ7TTC0P85B'});
+    expect(body.productSkuIds).toHaveLength(6);
+  });
+
+  it('captures the server error-body snippet (whitelisted fields only)', async () => {
+    (global as any).__httpQueue = [
+      failHttp(400, {
+        error: {
+          code: 'InvalidRequest',
+          description: 'locale is required',
+          token: 'SECRET-VALUE',
+        },
+      }),
+      ok([]),
+    ];
+    const api = new WebApi(FAKE_TOKEN);
+    const outcome = await api.getSubscriptionPlanWithDiagnostics();
+    expect(outcome.result).toEqual({kind: 'none', lastPlanName: null});
+    const d0 = outcome.diagnostics[0];
+    expect(d0.status).toBe(400);
+    expect(d0.errorSnippet).toContain('InvalidRequest');
+    expect(d0.errorSnippet).toContain('locale is required');
+    const asText = JSON.stringify(outcome.diagnostics);
+    expect(asText).not.toContain('SECRET-VALUE');
+    expect(asText).not.toContain('FAKE-TOKEN-VALUE');
+    expect(asText).not.toContain('XBL3.0');
+    expect(asText).not.toContain('uhs0');
+  });
+
+  it('drops a whitelisted error value that carries an auth-looking string', async () => {
+    (global as any).__httpQueue = [
+      failHttp(400, {message: 'bad header XBL3.0 x=abc123'}),
+      ok([]),
+    ];
+    const api = new WebApi(FAKE_TOKEN);
+    const outcome = await api.getSubscriptionPlanWithDiagnostics();
+    expect(outcome.diagnostics[0].errorSnippet).toBeNull();
+    expect(JSON.stringify(outcome.diagnostics)).not.toContain('abc123');
   });
 });

@@ -31,15 +31,28 @@ export type PlanResult =
 // documentation. `rank` decides which plan wins when several are
 // active at once (a higher tier satisfies the lower ones, so the
 // highest tier is the user's real plan).
-export const PLAN_PRODUCTS: {productId: string; name: string; rank: number}[] =
-  [
-    {productId: 'CFQ7TTC0KHS0', name: 'Game Pass Ultimate', rank: 6},
-    {productId: 'CFQ7TTC0P85B', name: 'Game Pass Premium', rank: 5},
-    {productId: 'CFQ7TTC0KGQ8', name: 'PC Game Pass', rank: 4},
-    {productId: 'CFQ7TTC0K6L8', name: 'Game Pass for Console', rank: 3},
-    {productId: 'CFQ7TTC0K5DJ', name: 'Game Pass Essential', rank: 2},
-    {productId: 'CFQ7TTC10QFD', name: 'Game Pass Starter', rank: 1},
-  ];
+export const PLAN_PRODUCTS: {
+  productId: string;
+  name: string;
+  rank: number;
+  // The plan's SKU where it is actually known: Ultimate's skuId
+  // "0004" comes from Glenda's own captured entitlement (Nov 2026).
+  // Other plans' SKUs were never seen, so they stay undefined and
+  // their productSkuIds entries carry the productId alone.
+  skuId?: string;
+}[] = [
+  {
+    productId: 'CFQ7TTC0KHS0',
+    name: 'Game Pass Ultimate',
+    rank: 6,
+    skuId: '0004',
+  },
+  {productId: 'CFQ7TTC0P85B', name: 'Game Pass Premium', rank: 5},
+  {productId: 'CFQ7TTC0KGQ8', name: 'PC Game Pass', rank: 4},
+  {productId: 'CFQ7TTC0K6L8', name: 'Game Pass for Console', rank: 3},
+  {productId: 'CFQ7TTC0K5DJ', name: 'Game Pass Essential', rank: 2},
+  {productId: 'CFQ7TTC10QFD', name: 'Game Pass Starter', rank: 1},
+];
 
 const PLAN_BY_ID: {[productId: string]: {name: string; rank: number}} = {};
 PLAN_PRODUCTS.forEach(p => {
@@ -316,6 +329,87 @@ export function describeResponseShape(input: any): ResponseShape {
     };
   }
   return {topType: typeof input, keys: [], count: null};
+}
+
+// v6.3.13 diagnostics v2: a SAFE snippet of a server's ERROR body.
+// v6.3.12 recorded only the HTTP status, so a 400 from emerald told
+// us nothing — Microsoft's own reason sat in the error body we threw
+// away. This extracts ONLY whitelisted fields (code / description /
+// message / error / reason), from the top level of the error body
+// or one level down under an `error` object, each value truncated
+// to 120 chars. No other field is ever read into the snippet, so an
+// error body echoing request data or carrying unrelated fields
+// cannot leak through it; a whitelisted value that itself contains
+// an auth-looking string is dropped whole.
+export type ErrorBodyDescription = {
+  keys: string[];
+  snippet: string | null;
+};
+
+const ERROR_SNIPPET_FIELDS = [
+  'code',
+  'description',
+  'message',
+  'error',
+  'reason',
+];
+
+function snippetFieldValue(v: any): string | null {
+  if (typeof v !== 'string' && typeof v !== 'number') {
+    return null;
+  }
+  const s = String(v).trim();
+  if (s.length === 0) {
+    return null;
+  }
+  // A value carrying an auth-looking string is dropped, never
+  // partially shown.
+  if (/xbl3\.0|authorization|bearer\s/i.test(s)) {
+    return null;
+  }
+  return s.slice(0, 120);
+}
+
+export function describeErrorBody(body: any): ErrorBodyDescription {
+  let obj = body;
+  if (typeof obj === 'string') {
+    try {
+      obj = JSON.parse(obj);
+    } catch (e) {
+      return {keys: [], snippet: null};
+    }
+  }
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+    return {keys: [], snippet: null};
+  }
+  const keys = Object.keys(obj).slice(0, 20);
+  const parts: string[] = [];
+  const collect = (source: any) => {
+    if (!source || typeof source !== 'object') {
+      return;
+    }
+    ERROR_SNIPPET_FIELDS.forEach(field => {
+      const value = pick(source, [field]);
+      const text = snippetFieldValue(value);
+      if (text !== null) {
+        parts.push(field + ': ' + text);
+      }
+    });
+  };
+  collect(obj);
+  const nestedError = pick(obj, ['error', 'Error']);
+  if (nestedError && typeof nestedError === 'object') {
+    collect(nestedError);
+  } else if (typeof nestedError === 'string') {
+    const text = snippetFieldValue(nestedError);
+    if (text !== null && parts.length === 0) {
+      parts.push('error: ' + text);
+    }
+  }
+  return {
+    keys,
+    snippet: parts.length > 0 ? parts.join(' | ').slice(0, 300) : null,
+  };
 }
 
 function isActive(e: Entitlement, nowMs: number): boolean {

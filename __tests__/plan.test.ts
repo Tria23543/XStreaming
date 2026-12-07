@@ -2,6 +2,7 @@ import {
   parseSubscriptionPlan,
   extractEntitlements,
   describeResponseShape,
+  describeErrorBody,
   PLAN_PRODUCTS,
 } from '../src/subscription/plan';
 
@@ -296,5 +297,53 @@ describe('extractEntitlements', () => {
     expect(ids).toContain('CFQ7TTC0KGQ8');
     expect(ids).toContain('CFQ7TTC0K6L8');
     expect(ids).toContain('CFQ7TTC10QFD');
+  });
+
+  it('carries the captured Ultimate skuId and no invented SKUs', () => {
+    const ultimate = PLAN_PRODUCTS.find(p => p.productId === 'CFQ7TTC0KHS0');
+    expect(ultimate && ultimate.skuId).toBe('0004');
+    PLAN_PRODUCTS.filter(p => p.productId !== 'CFQ7TTC0KHS0').forEach(p => {
+      expect(p.skuId).toBeUndefined();
+    });
+  });
+});
+
+describe('describeErrorBody (diagnostics v2)', () => {
+  it('extracts whitelisted fields from the top level', () => {
+    const d = describeErrorBody({
+      code: 'InvalidParameter',
+      message: 'productSkuIds is required',
+      other: 'should-not-appear',
+    });
+    expect(d.keys).toEqual(['code', 'message', 'other']);
+    expect(d.snippet).toContain('InvalidParameter');
+    expect(d.snippet).toContain('productSkuIds is required');
+    expect(d.snippet).not.toContain('should-not-appear');
+  });
+
+  it('extracts whitelisted fields from a nested error object', () => {
+    const d = describeErrorBody({
+      error: {code: 'BadRequest', description: 'locale missing'},
+    });
+    expect(d.snippet).toContain('BadRequest');
+    expect(d.snippet).toContain('locale missing');
+  });
+
+  it('parses a JSON string body and tolerates non-JSON', () => {
+    const d = describeErrorBody('{"code":"E1","message":"nope"}');
+    expect(d.snippet).toContain('E1');
+    expect(describeErrorBody('<html>oops</html>').snippet).toBeNull();
+    expect(describeErrorBody(null).snippet).toBeNull();
+    expect(describeErrorBody(42).snippet).toBeNull();
+  });
+
+  it('drops auth-looking values whole and truncates long ones', () => {
+    const dropped = describeErrorBody({message: 'hdr XBL3.0 x=zzz'});
+    expect(dropped.snippet).toBeNull();
+    const long = describeErrorBody({description: 'x'.repeat(200)});
+    expect(long.snippet).not.toBeNull();
+    expect((long.snippet || '').length).toBeLessThanOrEqual(300);
+    expect(long.snippet).toContain('x'.repeat(120));
+    expect(long.snippet).not.toContain('x'.repeat(121));
   });
 });
