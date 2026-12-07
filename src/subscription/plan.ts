@@ -14,6 +14,19 @@
 // object) and field casing beyond that are not fully known, so the
 // extraction below is deliberately tolerant — while never guessing:
 // a shape it does not recognise stays 'unknown', never 'none'.
+//
+// v6.3.16: the REAL bulk response finally arrived on device
+// (v6.3.15 diagnostics, 2026-12-08 02:10): attempt A returned
+// HTTP 200 with a payload whose top-level keys are [entitlements,
+// recurrences] — and still read 'unparseable', because the strict
+// dict guard below demanded field names the real entries do not
+// all carry (and an empty dict has no entries to carry any). The
+// stance now: when a response NAMES a recognised wrapper field,
+// that field's value decides — an empty array or empty dict under
+// it is Microsoft stating there are no entitlements ('none'),
+// never an unrecognised shape. The strict guard survives only for
+// wrapper-less payloads, where a random nested object must not be
+// misread as an entitlements dict.
 
 export type PlanResult =
   | {
@@ -154,6 +167,104 @@ type Entitlement = {
   endDate: Date | null;
 };
 
+// Field spellings an entitlement record can carry, shared by the
+// normaliser and the shape guards. v6.3.16 adds the aliases the
+// real emerald entries use beyond the Nov capture: a status may
+// ride in `entitlementState`, an end date in `expires`, and a
+// productId in a plain `id`.
+const ID_KEYS = ['productId', 'ProductId', 'productID', 'id', 'Id'];
+const STATUS_KEYS = [
+  'status',
+  'Status',
+  'state',
+  'State',
+  'entitlementState',
+  'EntitlementState',
+];
+const END_KEYS = [
+  'endDate',
+  'EndDate',
+  'expiryDate',
+  'ExpiryDate',
+  'expirationDate',
+  'ExpirationDate',
+  'expires',
+  'Expires',
+  'end',
+  'End',
+];
+
+// The wrapper keys a bulk response can carry its entitlement list
+// under, in the order they are tried.
+const WRAPPER_KEYS = [
+  'entitlements',
+  'Entitlements',
+  'entitlementDetails',
+  'EntitlementDetails',
+  'items',
+  'Items',
+  'results',
+  'Results',
+  'data',
+  'Data',
+];
+
+// The wrapper entry of a response object: the first recognised
+// wrapper key (exact spelling first, then case-insensitively —
+// the same order `pick` uses) whose value is present. Returns the
+// ACTUAL key as it appears in the payload, because diagnostics
+// name it.
+function findWrapper(input: any): {key: string; value: any} | null {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    return null;
+  }
+  for (const key of WRAPPER_KEYS) {
+    if (input[key] !== undefined && input[key] !== null) {
+      return {key, value: input[key]};
+    }
+  }
+  const actualByLower: {[k: string]: string} = {};
+  Object.keys(input).forEach(k => {
+    actualByLower[k.toLowerCase()] = k;
+  });
+  for (const key of WRAPPER_KEYS) {
+    const actual = actualByLower[key.toLowerCase()];
+    if (
+      actual !== undefined &&
+      input[actual] !== undefined &&
+      input[actual] !== null
+    ) {
+      return {key: actual, value: input[actual]};
+    }
+  }
+  return null;
+}
+
+// Does this object read as ONE entitlement record rather than a
+// dict of them? It needs a string productId of its own, or a
+// string status/state with no object-valued fields (a dict's
+// values are objects; a single record's fields are scalars). A
+// NUMERIC status must never qualify: an HTTP problem-details body
+// carries `status: 400`, and the v6.3.16 probe caught exactly that
+// shape being misread as a bare entitlement (and so as 'none').
+function isSingleEntitlementObject(obj: any): boolean {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+    return false;
+  }
+  const id = pick(obj, ID_KEYS);
+  if (typeof id === 'string' && id.length > 0) {
+    return true;
+  }
+  const status = pick(obj, STATUS_KEYS);
+  if (typeof status !== 'string') {
+    return false;
+  }
+  return Object.keys(obj).every(k => {
+    const v = obj[k];
+    return v === null || typeof v !== 'object';
+  });
+}
+
 // Pull the entitlement list out of a response of unknown shape.
 // Returns null when the shape is not one we can positively recognise
 // (the caller then treats the whole response as 'unknown'), and an
@@ -172,58 +283,36 @@ export function extractEntitlements(input: any): Entitlement[] | null {
   ) {
     return null;
   }
-  let list: any = null;
   if (Array.isArray(input)) {
-    list = input;
-  } else if (typeof input === 'object') {
-    const wrapped = pick(input, [
-      'entitlements',
-      'Entitlements',
-      'entitlementDetails',
-      'EntitlementDetails',
-      'items',
-      'Items',
-      'results',
-      'Results',
-      'data',
-      'Data',
-    ]);
-    if (Array.isArray(wrapped)) {
-      list = wrapped;
-    } else if (wrapped && typeof wrapped === 'object') {
-      // A wrapper whose value is itself an object: either a dict
-      // keyed by productId, or a single entitlement object.
-      const fromDict = entitlementsFromDict(wrapped);
-      if (fromDict !== null) {
-        return fromDict;
-      }
-      if (
-        pick(wrapped, ['productId', 'ProductId']) !== undefined ||
-        pick(wrapped, ['status', 'Status', 'state', 'State']) !== undefined
-      ) {
-        list = [wrapped];
-      } else {
-        return null;
-      }
-    } else if (
-      pick(input, ['productId', 'ProductId']) !== undefined ||
-      pick(input, ['status', 'Status', 'state', 'State']) !== undefined
-    ) {
-      // A single bare entitlement object.
-      list = [input];
-    } else {
-      // A dict keyed by productId, whose values are the entitlement
-      // objects (the productId may exist ONLY as the key).
-      const fromDict = entitlementsFromDict(input);
-      if (fromDict !== null) {
-        return fromDict;
-      }
-      return null;
-    }
-  } else {
+    return entitlementsFromList(input);
+  }
+  if (typeof input !== 'object') {
     return null;
   }
-  return entitlementsFromList(list);
+  const wrapper = findWrapper(input);
+  if (wrapper !== null) {
+    // A recognised wrapper field is present: its value decides.
+    const v = wrapper.value;
+    if (Array.isArray(v)) {
+      return entitlementsFromList(v);
+    }
+    if (v && typeof v === 'object') {
+      if (isSingleEntitlementObject(v)) {
+        return entitlementsFromList([v]);
+      }
+      return entitlementsFromWrapperDict(v);
+    }
+    // A wrapper key carrying a scalar is a shape we cannot read:
+    // it stays 'unknown', never a guessed 'none'.
+    return null;
+  }
+  // No wrapper key: only the standing strict shapes — a single
+  // bare entitlement object, or a bare dict keyed by productId
+  // whose values positively look like entitlements.
+  if (isSingleEntitlementObject(input)) {
+    return entitlementsFromList([input]);
+  }
+  return entitlementsFromDict(input);
 }
 
 // Normalise a raw entitlement list. Entries without a usable
@@ -234,21 +323,12 @@ function entitlementsFromList(list: any[]): Entitlement[] {
     if (!raw || typeof raw !== 'object') {
       continue;
     }
-    const productIdRaw = pick(raw, ['productId', 'ProductId', 'productID']);
+    const productIdRaw = pick(raw, ID_KEYS);
     if (typeof productIdRaw !== 'string' || productIdRaw.length === 0) {
       continue;
     }
-    const statusRaw = pick(raw, ['status', 'Status', 'state', 'State']);
-    const endRaw = pick(raw, [
-      'endDate',
-      'EndDate',
-      'expiryDate',
-      'ExpiryDate',
-      'expirationDate',
-      'ExpirationDate',
-      'end',
-      'End',
-    ]);
+    const statusRaw = pick(raw, STATUS_KEYS);
+    const endRaw = pick(raw, END_KEYS);
     out.push({
       productId: productIdRaw.toUpperCase(),
       status: typeof statusRaw === 'string' ? statusRaw : null,
@@ -258,11 +338,37 @@ function entitlementsFromList(list: any[]): Entitlement[] {
   return out;
 }
 
+// The dict under a RECOGNISED wrapper key: {productId: {…}, …}.
+// Membership in a named entitlements field is itself the evidence
+// (v6.3.16): ANY object value is an entry, its productId inherited
+// from the key when it has none of its own, and an EMPTY dict is a
+// definitive empty list — Microsoft naming the field and sending
+// it empty is a statement ("no entitlements"), not a shape we
+// failed to recognise. Entries for products we do not know are
+// normalised like any other and simply never match a plan.
+function entitlementsFromWrapperDict(obj: any): Entitlement[] {
+  const raws: any[] = [];
+  Object.keys(obj).forEach(k => {
+    const value = obj[k];
+    if (value && typeof value === 'object' && !Array.isArray(value)) {
+      const ownId = pick(value, ID_KEYS);
+      raws.push(
+        typeof ownId === 'string' && ownId.length > 0
+          ? value
+          : {...value, productId: k},
+      );
+    }
+  });
+  return entitlementsFromList(raws);
+}
+
 // A dict keyed by productId: {CFQ7TTC0KHS0: {status, endDate}, ...}.
 // The productId may exist only as the key, so an object value with
 // no productId field of its own inherits its key. Returns null when
-// NO value is an object at all — a plain {something: 'else'} object
-// is not a dict of entitlements and stays unrecognised.
+// NO value positively looks like an entitlement — a plain
+// {something: 'else'} object is not a dict of entitlements and
+// stays unrecognised. This STRICT reader is used only for
+// wrapper-less payloads, where nothing else vouches for the shape.
 function entitlementsFromDict(obj: any): Entitlement[] | null {
   if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
     return null;
@@ -276,24 +382,19 @@ function entitlementsFromDict(obj: any): Entitlement[] | null {
     v &&
     typeof v === 'object' &&
     !Array.isArray(v) &&
-    (pick(v, ['productId', 'ProductId', 'productID']) !== undefined ||
-      pick(v, ['status', 'Status', 'state', 'State']) !== undefined ||
-      pick(v, [
-        'endDate',
-        'EndDate',
-        'expiryDate',
-        'ExpiryDate',
-        'expirationDate',
-        'ExpirationDate',
-      ]) !== undefined);
+    (pick(v, ID_KEYS) !== undefined ||
+      pick(v, STATUS_KEYS) !== undefined ||
+      pick(v, END_KEYS) !== undefined);
   const objectKeys = keys.filter(k => looksEntitlement(obj[k]));
   if (objectKeys.length === 0) {
     return null;
   }
   const raws = objectKeys.map(k => {
     const value = obj[k];
-    const ownId = pick(value, ['productId', 'ProductId', 'productID']);
-    return ownId !== undefined ? value : {...value, productId: k};
+    const ownId = pick(value, ID_KEYS);
+    return typeof ownId === 'string' && ownId.length > 0
+      ? value
+      : {...value, productId: k};
   });
   return entitlementsFromList(raws);
 }
@@ -329,6 +430,114 @@ export function describeResponseShape(input: any): ResponseShape {
     };
   }
   return {topType: typeof input, keys: [], count: null};
+}
+
+// v6.3.16 diagnostics: WHERE the entitlements sat in a response
+// and what shape they had — the detail whose absence left
+// v6.3.15's device screenshot saying only "keys [entitlements,
+// recurrences], unparseable". Records the wrapper key used, the
+// value's type, the raw entry count, and — for a dict — up to 6
+// entry KEYS plus the first entry's field NAMES. Entry keys of an
+// entitlements dict are productIds: public catalog identifiers,
+// not account data. Field VALUES are never read, and a key that
+// is not shaped like a catalog id (short alphanumeric token) is
+// not recorded at all.
+export type EntitlementsDetail = {
+  wrapperKey: string | null;
+  valueType: 'array' | 'dict' | 'object' | 'scalar' | 'none';
+  count: number | null;
+  entryKeys: string[];
+  firstEntryFields: string[];
+};
+
+const DETAIL_KEY_PATTERN = /^[A-Za-z0-9_-]{1,40}$/;
+
+function fieldNamesOf(value: any): string[] {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return [];
+  }
+  return Object.keys(value)
+    .slice(0, 12)
+    .map(k => k.slice(0, 40));
+}
+
+export function describeEntitlementsDetail(input: any): EntitlementsDetail {
+  const none: EntitlementsDetail = {
+    wrapperKey: null,
+    valueType: 'none',
+    count: null,
+    entryKeys: [],
+    firstEntryFields: [],
+  };
+  if (input === null || input === undefined) {
+    return none;
+  }
+  if (Array.isArray(input)) {
+    return {
+      wrapperKey: null,
+      valueType: 'array',
+      count: input.length,
+      entryKeys: [],
+      firstEntryFields: fieldNamesOf(input[0]),
+    };
+  }
+  if (typeof input !== 'object') {
+    return {...none, valueType: 'scalar'};
+  }
+  const wrapper = findWrapper(input);
+  if (wrapper === null) {
+    return {...none, valueType: 'object'};
+  }
+  const v = wrapper.value;
+  if (Array.isArray(v)) {
+    return {
+      wrapperKey: wrapper.key,
+      valueType: 'array',
+      count: v.length,
+      entryKeys: [],
+      firstEntryFields: fieldNamesOf(v[0]),
+    };
+  }
+  if (v && typeof v === 'object') {
+    if (isSingleEntitlementObject(v)) {
+      return {
+        wrapperKey: wrapper.key,
+        valueType: 'object',
+        count: 1,
+        entryKeys: [],
+        firstEntryFields: fieldNamesOf(v),
+      };
+    }
+    const entryKeys: string[] = [];
+    let count = 0;
+    let firstEntryFields: string[] = [];
+    Object.keys(v).forEach(k => {
+      const val = v[k];
+      if (val && typeof val === 'object' && !Array.isArray(val)) {
+        count += 1;
+        if (count === 1) {
+          firstEntryFields = fieldNamesOf(val);
+        }
+        if (entryKeys.length < 6 && DETAIL_KEY_PATTERN.test(k)) {
+          entryKeys.push(k);
+        }
+      }
+    });
+    return {
+      wrapperKey: wrapper.key,
+      valueType: 'dict',
+      count,
+      entryKeys,
+      firstEntryFields,
+    };
+  }
+  return {
+    wrapperKey: wrapper.key,
+    valueType: 'scalar',
+    count: null,
+    entryKeys: [],
+    firstEntryFields: [],
+  };
 }
 
 // v6.3.13 diagnostics v2: a SAFE snippet of a server's ERROR body.
@@ -513,8 +722,7 @@ export function parseSubscriptionPlan(input: any, now?: Date): PlanResult {
   }
 
   // No active plan: the last plan is the known-plan entitlement with
-  // the latest end date (an expired one we actually saw). With no
-  // dated known entitlement there is no last plan to name.
+  // the latest end date (an expired one we actually saw).
   let lastPlanName: string | null = null;
   let lastEnd = -Infinity;
   known.forEach(e => {
@@ -523,5 +731,20 @@ export function parseSubscriptionPlan(input: any, now?: Date): PlanResult {
       lastPlanName = PLAN_BY_ID[e.productId].name;
     }
   });
+  if (lastPlanName === null && known.length > 0) {
+    // v6.3.16: a known-plan entry with NO usable date — an
+    // unmapped status and nothing else, say — is still evidence
+    // the account held that plan. Name the highest-tier such
+    // entry as the last plan instead of dropping the only trace
+    // of it.
+    let bestRank = -Infinity;
+    known.forEach(e => {
+      const rank = PLAN_BY_ID[e.productId].rank;
+      if (rank > bestRank) {
+        bestRank = rank;
+        lastPlanName = PLAN_BY_ID[e.productId].name;
+      }
+    });
+  }
   return {kind: 'none', lastPlanName};
 }

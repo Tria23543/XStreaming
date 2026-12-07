@@ -2,6 +2,7 @@ import {
   parseSubscriptionPlan,
   extractEntitlements,
   describeResponseShape,
+  describeEntitlementsDetail,
   describeErrorBody,
   extractErrorCode,
   PLAN_PRODUCTS,
@@ -250,6 +251,218 @@ describe('v6.3.12 parser expansion', () => {
     );
     expect(parseSubscriptionPlan({settings: {theme: 'dark'}}, NOW).kind).toBe(
       'unknown',
+    );
+  });
+});
+
+describe('v6.3.16 real emerald response family', () => {
+  // The shape that actually arrived on device (v6.3.15
+  // diagnostics, 2026-12-08 02:10): HTTP 200, top-level keys
+  // [entitlements, recurrences], attempt A "unparseable". The
+  // parser — not the transport — was the failure.
+  it('reads an EMPTY entitlements dict (with recurrences) as no plan', () => {
+    const res = parseSubscriptionPlan(
+      {entitlements: {}, recurrences: [{productId: 'CFQ7TTC0KHS0'}]},
+      NOW,
+    );
+    expect(res).toEqual({kind: 'none', lastPlanName: null});
+    // Extraction itself succeeds with an empty list — it must not
+    // come back null (null is what produced 'unknown' on device).
+    expect(extractEntitlements({entitlements: {}, recurrences: []})).toEqual(
+      [],
+    );
+  });
+
+  it('reads an expired Ultimate dict entry (with recurrences) as no plan, last plan named', () => {
+    const res = parseSubscriptionPlan(
+      {
+        entitlements: {
+          CFQ7TTC0KHS0: {status: 'Expired', endDate: '2026-12-13'},
+        },
+        recurrences: [],
+      },
+      NOW,
+    );
+    expect(res).toEqual({kind: 'none', lastPlanName: 'Game Pass Ultimate'});
+  });
+
+  it('maps the state alias for status', () => {
+    expect(
+      parseSubscriptionPlan(
+        {
+          entitlements: {
+            CFQ7TTC0KHS0: {state: 'Expired', endDate: '2026-11-13'},
+          },
+        },
+        NOW,
+      ),
+    ).toEqual({kind: 'none', lastPlanName: 'Game Pass Ultimate'});
+    const active = parseSubscriptionPlan(
+      {
+        entitlements: {
+          CFQ7TTC0KHS0: {state: 'Active', endDate: '2026-12-13'},
+        },
+      },
+      NOW,
+    );
+    expect(active.kind).toBe('active');
+    if (active.kind === 'active') {
+      expect(active.planName).toBe('Game Pass Ultimate');
+    }
+  });
+
+  it('maps the entitlementState and expires aliases', () => {
+    expect(
+      parseSubscriptionPlan(
+        {
+          entitlements: {
+            CFQ7TTC0KHS0: {
+              entitlementState: 'Expired',
+              expires: '2026-11-13',
+            },
+          },
+        },
+        NOW,
+      ),
+    ).toEqual({kind: 'none', lastPlanName: 'Game Pass Ultimate'});
+  });
+
+  it('treats an unmapped status with a past end date as expired', () => {
+    expect(
+      parseSubscriptionPlan(
+        {
+          entitlements: {
+            CFQ7TTC0KHS0: {status: 'Suspended', endDate: '2026-11-13'},
+          },
+        },
+        NOW,
+      ),
+    ).toEqual({kind: 'none', lastPlanName: 'Game Pass Ultimate'});
+  });
+
+  it('names a known plan seen only with an unmapped status and no date', () => {
+    expect(
+      parseSubscriptionPlan(
+        {entitlements: {CFQ7TTC0KHS0: {status: 'Suspended'}}},
+        NOW,
+      ),
+    ).toEqual({kind: 'none', lastPlanName: 'Game Pass Ultimate'});
+  });
+
+  it('counts a dict entry carrying no recognised fields as evidence of its plan', () => {
+    // The relaxed wrapper-dict rule: any object value under the
+    // entitlements key is an entry; a known productId with no
+    // status/date at all still names the last plan.
+    expect(
+      parseSubscriptionPlan(
+        {entitlements: {CFQ7TTC0KHS0: {autoRenew: false}}},
+        NOW,
+      ),
+    ).toEqual({kind: 'none', lastPlanName: 'Game Pass Ultimate'});
+  });
+
+  it('ignores unknown productIds in the dict without going unknown', () => {
+    expect(
+      parseSubscriptionPlan(
+        {
+          entitlements: {
+            SOMEOTHERID: {status: 'Active', endDate: '2030-01-01'},
+          },
+        },
+        NOW,
+      ),
+    ).toEqual({kind: 'none', lastPlanName: null});
+  });
+
+  it('keeps a scalar wrapper value unknown', () => {
+    expect(parseSubscriptionPlan({entitlements: 42}, NOW).kind).toBe('unknown');
+    expect(parseSubscriptionPlan({entitlements: 'nope'}, NOW).kind).toBe(
+      'unknown',
+    );
+    expect(extractEntitlements({entitlements: 42})).toBeNull();
+  });
+
+  it('keeps an HTTP problem-details body unknown (numeric status is not an entitlement)', () => {
+    // Regression: before v6.3.16 this parsed as 'none' — the bare
+    // single-object branch fired on the numeric `status` field and
+    // the entry was then dropped for having no productId.
+    const problem = {
+      errors: {},
+      type: 'https://example.invalid/problem',
+      title: 'Bad Request',
+      status: 400,
+      traceId: '00-abc-01',
+    };
+    expect(parseSubscriptionPlan(problem, NOW).kind).toBe('unknown');
+    expect(extractEntitlements(problem)).toBeNull();
+  });
+});
+
+describe('describeEntitlementsDetail (v6.3.16 diagnostics)', () => {
+  it('describes the real empty-dict response', () => {
+    const d = describeEntitlementsDetail({entitlements: {}, recurrences: []});
+    expect(d).toEqual({
+      wrapperKey: 'entitlements',
+      valueType: 'dict',
+      count: 0,
+      entryKeys: [],
+      firstEntryFields: [],
+    });
+  });
+
+  it('describes a dict by entry keys and first-entry field NAMES only', () => {
+    const d = describeEntitlementsDetail({
+      entitlements: {
+        CFQ7TTC0KHS0: {status: 'Expired', endDate: '2026-12-13'},
+      },
+      recurrences: [],
+    });
+    expect(d.wrapperKey).toBe('entitlements');
+    expect(d.valueType).toBe('dict');
+    expect(d.count).toBe(1);
+    expect(d.entryKeys).toEqual(['CFQ7TTC0KHS0']);
+    expect(d.firstEntryFields).toEqual(['status', 'endDate']);
+    // No field VALUES anywhere in the detail.
+    const asText = JSON.stringify(d);
+    expect(asText).not.toContain('Expired');
+    expect(asText).not.toContain('2026-12-13');
+  });
+
+  it('describes an array wrapper and a single-object wrapper', () => {
+    const arr = describeEntitlementsDetail({entitlements: [CAPTURED_ULTIMATE]});
+    expect(arr.valueType).toBe('array');
+    expect(arr.count).toBe(1);
+    expect(arr.firstEntryFields).toContain('productId');
+    const single = describeEntitlementsDetail({
+      entitlements: CAPTURED_ULTIMATE,
+    });
+    expect(single.valueType).toBe('object');
+    expect(single.count).toBe(1);
+  });
+
+  it('caps dict entry keys at 6 and skips non-catalog-shaped keys', () => {
+    const dict: {[k: string]: any} = {};
+    for (let i = 0; i < 8; i++) {
+      dict['PROD' + i] = {status: 'Expired'};
+    }
+    dict['a key with spaces and value XBL3.0'] = {status: 'Expired'};
+    const d = describeEntitlementsDetail({entitlements: dict});
+    expect(d.count).toBe(9);
+    expect(d.entryKeys).toHaveLength(6);
+    expect(JSON.stringify(d)).not.toContain('XBL3.0');
+    expect(JSON.stringify(d)).not.toContain('spaces');
+  });
+
+  it('describes scalar wrappers and garbage without throwing', () => {
+    expect(describeEntitlementsDetail({entitlements: 42}).valueType).toBe(
+      'scalar',
+    );
+    expect(describeEntitlementsDetail({}).wrapperKey).toBeNull();
+    expect(describeEntitlementsDetail(null).valueType).toBe('none');
+    expect(describeEntitlementsDetail('oops').valueType).toBe('scalar');
+    expect(describeEntitlementsDetail(42).count).toBeNull();
+    expect(describeEntitlementsDetail([CAPTURED_ULTIMATE]).valueType).toBe(
+      'array',
     );
   });
 });

@@ -35,6 +35,13 @@ type Props = {
 // door rejected the xboxlive.com web token with 401 on device);
 // the diagnostics name the token per attempt (tok:mp / tok:web)
 // and carry a MINT line when the mint itself failed.
+//
+// v6.3.16: the transport was proven on device (attempt A answered
+// HTTP 200) and the fix is in the parser; the diagnostics also
+// render the response's entitlements detail (ent <wrapper>:<type>,
+// entry keys = public productIds, first entry's field NAMES —
+// never values) so any remaining surprise is visible in one
+// screenshot.
 const PlanBanner: React.FC<Props> = ({webToken}) => {
   const {t} = useTranslation();
   // The shared Authentication instance (redux, set at sign-in):
@@ -150,6 +157,35 @@ const PlanBanner: React.FC<Props> = ({webToken}) => {
             }
             if (d.count !== null && d.count !== undefined) {
               line += ', ' + d.count + ' entitlements';
+            }
+            // v6.3.16: the entitlements detail — which wrapper
+            // field carried the list, whether it was an array or
+            // a productId dict, the dict's entry keys (public
+            // catalog ids) and the first entry's field NAMES.
+            if (d.entDetail) {
+              line +=
+                ', ent ' +
+                (d.entDetail.wrapperKey || 'bare') +
+                ':' +
+                d.entDetail.valueType;
+              if (
+                d.entDetail.count !== null &&
+                d.entDetail.count !== undefined
+              ) {
+                line += ' n=' + d.entDetail.count;
+              }
+              if (d.entDetail.entryKeys && d.entDetail.entryKeys.length > 0) {
+                line += ', entKeys [' + d.entDetail.entryKeys.join(', ') + ']';
+              }
+              if (
+                d.entDetail.firstEntryFields &&
+                d.entDetail.firstEntryFields.length > 0
+              ) {
+                line +=
+                  ', entFields [' +
+                  d.entDetail.firstEntryFields.join(', ') +
+                  ']';
+              }
             }
             if (d.message) {
               line += ', ' + d.message;
