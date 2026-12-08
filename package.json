@@ -80,6 +80,8 @@
     "react-native-paper/use-latest-callback": "npm:0.2.3",
     "@react-native-community/cli-config-android/fast-xml-parser": "npm:5.12.1",
     "@react-native-community/cli-platform-apple/fast-xml-parser": "npm:5.12.1",
-    "@typescript-eslint/typescript-estree/minimatch": "npm:11.0.8"
+    "@typescript-eslint/typescript-estree/minimatch": "npm:11.0.8",
+    "cacache/glob": "npm:14.0.6",
+    "node-gyp/glob": "npm:14.0.6"
   }
 }
