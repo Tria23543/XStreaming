@@ -61,6 +61,8 @@ const Dpad: React.FC<Props> = ({
       </View>
       <TouchableOpacity
         style={[styles.button, styles.dpadLeft]}
+        accessibilityRole="button"
+        accessibilityLabel="DPadLeft"
         onPressIn={() => {
           handlePressIn('DPadLeft');
         }}
@@ -70,6 +72,8 @@ const Dpad: React.FC<Props> = ({
       />
       <TouchableOpacity
         style={[styles.button, styles.dpadTop]}
+        accessibilityRole="button"
+        accessibilityLabel="DPadUp"
         onPressIn={() => {
           handlePressIn('DPadUp');
         }}
@@ -79,6 +83,8 @@ const Dpad: React.FC<Props> = ({
       />
       <TouchableOpacity
         style={[styles.button, styles.dpadRight]}
+        accessibilityRole="button"
+        accessibilityLabel="DPadRight"
         onPressIn={() => {
           handlePressIn('DPadRight');
         }}
@@ -88,6 +94,8 @@ const Dpad: React.FC<Props> = ({
       />
       <TouchableOpacity
         style={[styles.button, styles.dpadBottom]}
+        accessibilityRole="button"
+        accessibilityLabel="DPadDown"
         onPressIn={() => {
           handlePressIn('DPadDown');
         }}

@@ -40,6 +40,8 @@ function FeedbackScreen() {
           <Image
             source={require('../assets/feedback/wx_sponsor.png')}
             style={{width: '100%', height: 400}}
+            resizeMode="contain"
+            accessibilityLabel={t('Support the author')}
           />
         </View>
       </View>

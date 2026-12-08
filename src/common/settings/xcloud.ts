@@ -2,7 +2,9 @@ import i18next from '../../i18n';
 
 const {t} = i18next;
 
-const xcloud = [
+// P4-16: per-render factory — built with t() at call time, not
+// frozen at import time, so a language change applies on re-render.
+const buildMetas = () => [
   {
     name: 'force_region_ip',
     type: 'radio',
@@ -31,4 +33,4 @@ const xcloud = [
   },
 ];
 
-export default xcloud;
+export default buildMetas;

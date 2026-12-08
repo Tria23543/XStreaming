@@ -204,7 +204,7 @@ function VirtualGamepadSettingsScreen({navigation}) {
 
       <View style={styles.buttonWrap}>
         <Button mode="contained" style={styles.button} onPress={handleSave}>
-          {t('Select')}
+          {t('Save')}
         </Button>
         {value !== '' && (
           <Button mode="outlined" style={styles.button} onPress={handleEdit}>

@@ -53,7 +53,10 @@ const defaultSettings: Settings = {
   audio_bitrate_mode: 'auto',
   audio_bitrate: 20,
   preferred_game_language: 'en-US',
-  force_region_ip: '168.126.63.1',
+  // P2-07: the region spoof is opt-in only — the default is now ''
+  // (no spoofed IP). Existing stored settings are unaffected: a
+  // stored value always wins over this default on merge.
+  force_region_ip: '',
   signaling_home: '',
   signaling_cloud: '',
   codec: '',
@@ -80,15 +83,109 @@ const defaultSettings: Settings = {
   theme: 'dark',
 };
 
+// P3-09: parsed-settings cache, keyed by the raw stored string. The
+// old getSettings() re-parsed the JSON on every call — including
+// during renders — so this module remembers the last raw string and
+// its parsed result and hands the SAME object back while the stored
+// string is unchanged. Callers must treat the result as read-only
+// (the long-standing rule for this store); saveSettings invalidates
+// the cache, and the no-stored-value path still returns a fresh
+// defaults copy every time.
+let lastRaw: string | null | undefined;
+let lastParsed: Settings | null = null;
+
 export const saveSettings = (settings: Settings) => {
   log.info('SaveSettings:', settings);
   const totalSettings = Object.assign({}, defaultSettings, settings);
-  // AsyncStorage.setItem(STORE_KEY, JSON.stringify(totalSettings));
-  storage.set(STORE_KEY, JSON.stringify(totalSettings));
+  // P5-16: a stringify/storage failure must not crash the caller.
+  try {
+    storage.set(STORE_KEY, JSON.stringify(totalSettings));
+  } catch (e) {
+    log.info('saveSettings failed:', (e && (e as any).message) || e);
+  }
+  // Invalidate the parsed cache: the next getSettings() re-reads.
+  lastRaw = undefined;
+  lastParsed = null;
+  // P3-09: App.tsx subscribes to this dedicated theme key only, so a
+  // settings save that does not change the theme no longer re-renders
+  // the whole app. Written whenever saveSettings runs with a theme.
+  try {
+    if (typeof totalSettings.theme === 'string') {
+      storage.set('user.theme', totalSettings.theme);
+    }
+  } catch (e) {
+    log.info('saveSettings theme key failed:', (e && (e as any).message) || e);
+  }
+};
+
+// P5-03: per-field type sanitisation. A stored field is accepted only
+// when its type matches the default's type; anything else falls back
+// to the default for that field alone (one corrupt field must not
+// break the whole settings object — or the token layer reading it).
+const sanitiseField = (value: any, fallback: any): any => {
+  if (typeof fallback === 'string') {
+    return typeof value === 'string' ? value : fallback;
+  }
+  if (typeof fallback === 'boolean') {
+    return typeof value === 'boolean' ? value : fallback;
+  }
+  if (typeof fallback === 'number') {
+    // The bitrate fields are typed number|string: accept a finite
+    // number or a numeric string for any number-defaulted field.
+    if (typeof value === 'number' && Number.isFinite(value)) {
+      return value;
+    }
+    if (
+      typeof value === 'string' &&
+      value.trim() !== '' &&
+      Number.isFinite(Number(value))
+    ) {
+      return value;
+    }
+    return fallback;
+  }
+  return fallback;
+};
+
+const sanitiseSettings = (stored: any): Settings => {
+  const result: any = {...defaultSettings};
+  (Object.keys(defaultSettings) as (keyof Settings)[]).forEach(key => {
+    if (key === 'display_options') {
+      return;
+    }
+    if (stored && Object.prototype.hasOwnProperty.call(stored, key)) {
+      result[key] = sanitiseField(stored[key], (defaultSettings as any)[key]);
+    }
+  });
+  // display_options is held to the same per-field rule.
+  const storedOptions =
+    stored &&
+    stored.display_options &&
+    typeof stored.display_options === 'object' &&
+    !Array.isArray(stored.display_options)
+      ? stored.display_options
+      : {};
+  const mergedOptions: any = {...defaultSettings.display_options};
+  (Object.keys(defaultSettings.display_options) as (keyof DisplayOptions)[]).forEach(
+    key => {
+      if (Object.prototype.hasOwnProperty.call(storedOptions, key)) {
+        mergedOptions[key] = sanitiseField(
+          storedOptions[key],
+          (defaultSettings.display_options as any)[key],
+        );
+      }
+    },
+  );
+  result.display_options = mergedOptions;
+  return result as Settings;
 };
 
 export const getSettings = (): Settings => {
   let settings = storage.getString(STORE_KEY);
+  // P3-09 cache hit: same raw string -> same parsed object.
+  if (settings && lastParsed && lastRaw === settings) {
+    return lastParsed;
+  }
   if (!settings) {
     // A copy, never the shared object itself (the nested
     // display_options copied too): a caller mutating the returned
@@ -114,21 +211,12 @@ export const getSettings = (): Settings => {
         display_options: {...defaultSettings.display_options},
       };
     }
-    const merged = Object.assign({}, defaultSettings, _settings);
-    // Object.assign is shallow: a partial stored display_options
-    // (older version, partial save) would replace the whole object
-    // and hand every reader undefined fields. Merge it over the
-    // defaults instead. A non-object display_options (a stored
-    // string would spread its indices) counts as absent.
-    const storedOptions = _settings.display_options;
-    merged.display_options = {
-      ...defaultSettings.display_options,
-      ...(storedOptions &&
-      typeof storedOptions === 'object' &&
-      !Array.isArray(storedOptions)
-        ? storedOptions
-        : {}),
-    };
+    // P5-03: merge through the per-field sanitiser instead of a raw
+    // Object.assign, so a wrongly-typed stored field falls back to
+    // its default instead of poisoning every reader.
+    const merged = sanitiseSettings(_settings);
+    lastRaw = settings;
+    lastParsed = merged;
     return merged;
   } catch {
     return {

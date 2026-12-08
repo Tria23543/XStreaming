@@ -22,7 +22,10 @@ const GamepadButton: React.FC<Props> = ({
   style,
 }) => {
   return (
-    <View style={style}>
+    <View
+      style={style}
+      accessibilityRole="button"
+      accessibilityLabel={name}>
       <SvgXml xml={icons[name]} width={width * scale} height={height * scale} />
     </View>
   );

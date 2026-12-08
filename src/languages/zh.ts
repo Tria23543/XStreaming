@@ -265,5 +265,25 @@ export default {
       '你也可以通过 GitHub Sponsors 支持 XStreaming：',
     'The stream page failed to load. Please go back and try again.':
       '串流页面加载失败，请返回后重试。',
+    // v6.3.17 additions (P4-03/P4-05/P4-13/P4-15): kept in all
+    // three language files — key parity is a verified invariant.
+    'genre:Action': '动作',
+    'genre:Adventure': '冒险',
+    'genre:Shooter': '射击',
+    'genre:RPG': '角色扮演',
+    'genre:Racing': '竞速',
+    'genre:Sports': '体育',
+    'genre:Fighting': '格斗',
+    'genre:Strategy': '策略',
+    'genre:Simulation': '模拟',
+    'genre:Puzzle': '解谜',
+    'genre:Platformer': '平台',
+    'genre:Horror': '恐怖',
+    'genre:Indie': '独立',
+    'genre:Family': '家庭',
+    'genre:Open World': '开放世界',
+    ExitWithoutSaving: '不保存退出',
+    'Press Back or tap the menu button to save your layout': '按返回键或点击菜单按钮保存你的布局',
+    'Failed to load. Please check your connection and try again.': '加载失败，请检查网络连接后重试。',
   },
 };

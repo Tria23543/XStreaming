@@ -15,6 +15,7 @@ import {
   RadioButton,
   Text,
   Divider,
+  IconButton,
 } from 'react-native-paper';
 import {useTranslation} from 'react-i18next';
 import Draggable from 'react-native-draggable';
@@ -162,7 +163,9 @@ function CustomGamepadScreen({navigation, route}) {
     if (!ready || !title) {
       return;
     }
-    const userSettings = getUserSettings();
+    // Copy before mutating: getSettings() may hand back the shared
+    // cached object (P3-09), which must stay read-only for callers.
+    const userSettings = {...getUserSettings()};
     if (userSettings.custom_virtual_gamepad === title) {
       userSettings.custom_virtual_gamepad = '';
       saveUserSettings(userSettings);
@@ -190,6 +193,10 @@ function CustomGamepadScreen({navigation, route}) {
                 • {t('Click on an element to set its size and display')}
               </Text>
               <Text>• {t('Drag elements to adjust their position')}</Text>
+              <Text>
+                •{' '}
+                {t('Press Back or tap the menu button to save your layout')}
+              </Text>
             </Card.Content>
           </Card>
         </Modal>
@@ -200,6 +207,18 @@ function CustomGamepadScreen({navigation, route}) {
   return (
     <SafeAreaView style={styles.container}>
       {renderWarningModal()}
+
+      {/* P4-03: a visible on-screen affordance for the action modal —
+          previously it could only be opened with the hardware/gesture
+          Back action, which many users never discover. */}
+      <IconButton
+        icon="menu"
+        mode="contained"
+        size={28}
+        accessibilityLabel={t('Save')}
+        onPress={() => setActionShowModal(true)}
+        style={styles.menuButton}
+      />
 
       <Portal>
         <Modal
@@ -248,7 +267,7 @@ function CustomGamepadScreen({navigation, route}) {
                   />
                 )}
                 <List.Item
-                  title={t('Exit')}
+                  title={t('ExitWithoutSaving')}
                   background={background}
                   onPress={() => navigation.navigate('VirtualGamepadSettings')}
                 />
@@ -387,6 +406,12 @@ const styles = StyleSheet.create({
   },
   divider: {
     marginTop: 10,
+  },
+  menuButton: {
+    position: 'absolute',
+    top: 10,
+    right: 10,
+    zIndex: 10,
   },
 });
 

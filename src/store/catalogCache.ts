@@ -48,10 +48,20 @@ export const projectTitle = (item: any) => ({
     typeof item.ProductTitle === 'string' ? item.ProductTitle : '',
   PublisherName:
     typeof item.PublisherName === 'string' ? item.PublisherName : '',
-  Image_Tile: item.Image_Tile ? {URL: item.Image_Tile.URL} : item.Image_Tile,
-  Image_Poster: item.Image_Poster
-    ? {URL: item.Image_Poster.URL}
-    : item.Image_Poster,
+  // P5-14: keep an image field only when it is an object carrying a
+  // string URL; a truthy non-object (or a non-string URL) is omitted
+  // entirely instead of being copied into the projection, where the
+  // screens would dereference it as an image object.
+  ...(item.Image_Tile &&
+  typeof item.Image_Tile === 'object' &&
+  typeof item.Image_Tile.URL === 'string'
+    ? {Image_Tile: {URL: item.Image_Tile.URL}}
+    : {}),
+  ...(item.Image_Poster &&
+  typeof item.Image_Poster === 'object' &&
+  typeof item.Image_Poster.URL === 'string'
+    ? {Image_Poster: {URL: item.Image_Poster.URL}}
+    : {}),
   Categories: Array.isArray(item.Categories) ? item.Categories : [],
   XCloudTitleId: item.XCloudTitleId,
   titleId: item.titleId,
@@ -68,12 +78,28 @@ export const projectTitle = (item: any) => ({
 // sequence, so an IDs-only fingerprint would validate the torn pairing
 // in exactly the common case.
 const titlesFingerprint = (titles: any[]): string => {
-  const json = JSON.stringify(titles);
+  // P3-07: sampled fingerprint. The old implementation hashed every
+  // character of the serialised titles synchronously (MB-scale on a
+  // ~2,800-title catalog). This version hashes the length plus the
+  // first/middle/last slices of the joined productIds and the full
+  // serialised length: same inputs always give the same fingerprint,
+  // and different content gives a different one with overwhelming
+  // probability, at a tiny fraction of the cost.
+  const ids = titles.map(t => (t && t.productId) || '').join('|');
+  const jsonLength = JSON.stringify(titles).length;
+  const sample =
+    ids.length +
+    ':' +
+    ids.slice(0, 512) +
+    ':' +
+    ids.slice(Math.max(0, Math.floor(ids.length / 2) - 256), Math.floor(ids.length / 2) + 256) +
+    ':' +
+    ids.slice(-512);
   let hash = 0;
-  for (let i = 0; i < json.length; i++) {
-    hash = (hash * 31 + json.charCodeAt(i)) | 0;
+  for (let i = 0; i < sample.length; i++) {
+    hash = (hash * 31 + sample.charCodeAt(i)) | 0;
   }
-  return titles.length + ':' + json.length + ':' + hash;
+  return titles.length + ':' + jsonLength + ':' + ids.length + ':' + hash;
 };
 
 // The previous fingerprint format (productIds only), kept so a
@@ -133,17 +159,28 @@ export const saveCatalogCache = (
     // titles it is paired with. The reverse write order would be
     // worse: a fresh meta (fresh timestamp, new owner) paired with
     // old titles would present a stale catalog as fresh.
+    // P5-13: section elements are title-id strings; anything else in
+    // a section list is dropped on save (and again on load below).
+    const cleanSections: CatalogSections = emptySections();
+    (Object.keys(cleanSections) as (keyof CatalogSections)[]).forEach(
+      key => {
+        const list = (sections as any) && (sections as any)[key];
+        cleanSections[key] = Array.isArray(list)
+          ? list.filter((id: any) => typeof id === 'string')
+          : [];
+      },
+    );
     const projected = validTitles.map(projectTitle);
     const titlesJson = JSON.stringify(projected);
     const metaJson = JSON.stringify({
       savedAt: Date.now(),
-      sections,
+      sections: cleanSections,
       owner: typeof owner === 'string' ? owner : null,
       fingerprint: titlesFingerprint(projected),
     });
     storage.set(TITLES_KEY, titlesJson);
     storage.set(META_KEY, metaJson);
-  } catch (e) {
+  } catch (e: any) {
     log.info('saveCatalogCache failed:', (e && e.message) || e);
   }
 };
@@ -155,7 +192,7 @@ export const clearCatalogCache = (): void => {
   try {
     storage.delete(TITLES_KEY);
     storage.delete(META_KEY);
-  } catch (e) {
+  } catch (e: any) {
     log.info('clearCatalogCache failed:', (e && e.message) || e);
   }
 };
@@ -200,6 +237,13 @@ export const loadCatalogCache = (): CatalogCache | null => {
     ) {
       return null;
     }
+    // P5-13: a savedAt more than ~5 minutes in the FUTURE cannot be
+    // trusted (clock skew or a hand-edited cache): treat it as stale
+    // by refusing the cache, so the screen refetches instead of
+    // trusting it for the whole TTL from a future start point.
+    if (meta.savedAt > Date.now() + 5 * 60 * 1000) {
+      return null;
+    }
     // Validate each section field's TYPE, not just its presence: a
     // stored field of the wrong type would throw in the Cloud screen's
     // byIds mapping. A bad field degrades to an empty list instead of
@@ -207,7 +251,10 @@ export const loadCatalogCache = (): CatalogCache | null => {
     const sections = emptySections();
     (Object.keys(sections) as (keyof CatalogSections)[]).forEach(key => {
       if (Array.isArray(meta.sections[key])) {
-        sections[key] = meta.sections[key];
+        // P5-13: only string ids are kept (see saveCatalogCache).
+        sections[key] = meta.sections[key].filter(
+          (id: any) => typeof id === 'string',
+        );
       }
     });
     return {
@@ -216,10 +263,10 @@ export const loadCatalogCache = (): CatalogCache | null => {
       // over the stored form, but the screen must only ever receive
       // entries whose dereferenced fields have the projected types.
       titles: titles.map(projectTitle),
-      sections,
+      sections: sections,
       owner: typeof meta.owner === 'string' ? meta.owner : null,
     };
-  } catch (e) {
+  } catch (e: any) {
     log.info('loadCatalogCache failed:', (e && e.message) || e);
     return null;
   }

@@ -72,7 +72,10 @@ const TitleItem: React.FC<Props> = ({titleItem, onPress}) => {
   };
 
   return (
-    <Pressable onPress={handlePress}>
+    <Pressable
+      onPress={handlePress}
+      accessibilityRole="button"
+      accessibilityLabel={titleItem.ProductTitle}>
       <View style={styles.card}>
         {loading && imageUrl !== '' && (
           <ActivityIndicator
@@ -177,7 +180,7 @@ const styles = StyleSheet.create({
   },
   badgeText: {
     color: '#FFFFFF',
-    fontSize: 9,
+    fontSize: 11,
     fontWeight: 'bold',
   },
 });

@@ -23,6 +23,18 @@ const reducer = (state = initialState, action: any) => {
       return {...state, profile: action.payload};
     case 'SET_LOGIN':
       return {...state, isLogined: action.payload};
+    case 'RESET_SESSION':
+      // P1-04: logout must clear the in-memory session slices too,
+      // not just durable storage — otherwise the old session stays
+      // fully usable until the restart lands. Profile/redirect are
+      // left alone (they are not session credentials).
+      return {
+        ...state,
+        streamingTokens: initialState.streamingTokens,
+        webToken: initialState.webToken,
+        isLogined: initialState.isLogined,
+        authentication: initialState.authentication,
+      };
     default:
       return state;
   }

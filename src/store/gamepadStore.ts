@@ -17,7 +17,18 @@ const asSettingsObject = (value: any): any => {
 const defaultSettings: any = {};
 
 export const saveSettings = (name: string, params: any) => {
-  log.info('SaveSettings:', name, JSON.stringify(params));
+  // P5-16: validate params is a plain object before writing, and
+  // never let a stringify/storage failure crash the caller.
+  if (!params || typeof params !== 'object' || Array.isArray(params)) {
+    log.info('saveSettings refused: params is not a plain object');
+    return;
+  }
+  try {
+    log.info('SaveSettings:', name, JSON.stringify(params));
+  } catch (e) {
+    log.info('saveSettings failed:', (e && (e as any).message) || e);
+    return;
+  }
   let settings: any = storage.getString(STORE_KEY);
 
   if (!settings) {
@@ -45,7 +56,11 @@ export const saveSettings = (name: string, params: any) => {
     settings[name] = params;
   }
 
-  storage.set(STORE_KEY, JSON.stringify(settings));
+  try {
+    storage.set(STORE_KEY, JSON.stringify(settings));
+  } catch (e) {
+    log.info('saveSettings failed:', (e && (e as any).message) || e);
+  }
 };
 
 export const deleteSetting = (name: string) => {

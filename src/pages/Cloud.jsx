@@ -5,15 +5,16 @@ import {
   FlatList,
   Dimensions,
   ActivityIndicator,
-  ScrollView,
   TextInput,
   Alert,
   RefreshControl,
   Pressable,
+  InteractionManager,
 } from 'react-native';
 import {Text, Appbar, FAB, Button, useTheme} from 'react-native-paper';
 import NetInfo from '@react-native-community/netinfo';
 import {useSelector} from 'react-redux';
+import {useIsFocused} from '@react-navigation/native';
 import TitleItem, {getTitleBadge} from '../components/TitleItem';
 import FastImage from 'react-native-fast-image';
 import XcloudApi from '../xCloud';
@@ -59,6 +60,69 @@ const catalogOwnerOf = token => {
   }
 };
 
+// P4-15 helper: localise a catalog genre/category string, falling
+// back to the raw string when i18next returns the key itself (no
+// translation for that category).
+const genreLabel = (t, cat) => {
+  const key = 'genre:' + cat;
+  const translated = t(key);
+  return translated === key ? cat : translated;
+};
+
+// P3-04: one memoised home-section row for the virtualised home
+// list. The horizontal inner list is unchanged; memoising the row
+// means a re-render of the screen does not rebuild every section.
+const SectionRow = React.memo(
+  ({title, data, hydrated, showAllLabel, onShowAll, onPressItem}) => {
+    if (!data || data.length === 0) {
+      return null;
+    }
+    return (
+      <View style={styles.section}>
+        <View style={styles.sectionHeader}>
+          <Text
+            variant="titleLarge"
+            style={styles.sectionTitle}
+            numberOfLines={1}
+            ellipsizeMode="tail">
+            {title}
+          </Text>
+          {hydrated && (
+            <Text variant="titleLarge" style={styles.sectionCount}>
+              {'(' + data.length + ')'}
+            </Text>
+          )}
+          <Text
+            style={styles.showAll}
+            onPress={onShowAll}
+            accessibilityRole="button"
+            hitSlop={{top: 10, bottom: 10, left: 10, right: 10}}>
+            {showAllLabel}
+          </Text>
+        </View>
+        <FlatList
+          horizontal
+          data={data.slice(0, 10)}
+          initialNumToRender={4}
+          maxToRenderPerBatch={4}
+          windowSize={3}
+          keyExtractor={(item, index) =>
+            (item.productId || item.ProductTitle || 'title') + '-' + index
+          }
+          showsHorizontalScrollIndicator={false}
+          renderItem={({item}) => {
+            return (
+              <View style={styles.rowItem}>
+                <TitleItem titleItem={item} onPress={onPressItem} />
+              </View>
+            );
+          }}
+        />
+      </View>
+    );
+  },
+);
+
 function CloudScreen({navigation}) {
   const {t} = useTranslation();
   const theme = useTheme();
@@ -88,6 +152,11 @@ function CloudScreen({navigation}) {
   const [RecentTitles, setRecentNewTitles] = React.useState([]);
   const [orgTitles, setOrgTitles] = React.useState([]);
   const [keyword, setKeyword] = React.useState('');
+  // P3-05: the input controls the raw keyword above; the catalogue
+  // filter keys off this applied keyword, which only updates 200 ms
+  // after the last keystroke (see the debounce effect below).
+  const [appliedKeyword, setAppliedKeyword] = React.useState('');
+  const isFocused = useIsFocused();
   const flatListRef = React.useRef(null);
   const fetchInFlight = React.useRef(false);
   const cacheApplied = React.useRef(false);
@@ -109,6 +178,11 @@ function CloudScreen({navigation}) {
   // token re-mint replaces the token OBJECT and must not condemn
   // its own account's catalog.
   const appliedOwnerRef = React.useRef(null);
+  // P1-01: provenance of a CACHE-SERVED catalog — the owner stamped
+  // on the cache when it was served ('unknown' when the cache or the
+  // web token carried no owner). The retry-exhausted drop branch
+  // compares it against the current fetch's owner.
+  const cacheServedOwnerRef = React.useRef(null);
   // False only once the screen has unmounted: a superseded fetch
   // hands its refetch to the newest effect run, but must not start
   // work for a screen that no longer exists.
@@ -159,6 +233,24 @@ function CloudScreen({navigation}) {
     return () => clearTimeout(waitTimer);
   }, [xCloudToken, waitCycle]);
 
+  // P3-05: debounce the search keyword — 200 ms after the last
+  // keystroke the applied keyword (and page reset) catches up.
+  React.useEffect(() => {
+    const timer = setTimeout(() => {
+      setAppliedKeyword(keyword);
+      setCurrentPage(1);
+    }, 200);
+    return () => clearTimeout(timer);
+  }, [keyword]);
+
+  // P1-11: a token change invalidates the cache-applied flags — the
+  // new token's first effect run must re-evaluate the cache instead
+  // of trusting the previous token's applied/saved stamps.
+  React.useEffect(() => {
+    cacheApplied.current = false;
+    cacheSavedAt.current = 0;
+  }, [xCloudToken]);
+
   // Ask the shared sign-in flow to mint the streaming token again and
   // restart the grace wait. The flow is single-flight and resets
   // cleanly after a failure, so calling this repeatedly is safe. This
@@ -182,13 +274,19 @@ function CloudScreen({navigation}) {
   // (Wi-Fi/VPN/interface changes) would otherwise keep pushing the
   // wait back and the Retry button might never appear.
   React.useEffect(() => {
+    // P3-17: focus-gated like Friends.jsx — Cloud stays mounted
+    // under the other tabs, and a connectivity event there must not
+    // run this tab's auth check for a screen nobody is looking at.
+    if (!isFocused) {
+      return undefined;
+    }
     const unsubscribe = NetInfo.addEventListener(state => {
       if (state.isConnected !== false && !xCloudToken) {
         doAuthCheck();
       }
     });
     return () => unsubscribe();
-  }, [xCloudToken, doAuthCheck]);
+  }, [xCloudToken, doAuthCheck, isFocused]);
 
   // Put a complete catalog (cached or freshly fetched) on screen: build
   // the product map, the owned-games list and every curated section from
@@ -310,6 +408,11 @@ function CloudScreen({navigation}) {
 
   React.useEffect(() => {
     let cancelled = false;
+    // P5-19: cancel the in-flight catalogue requests when this
+    // effect run is superseded (token change / unmount) instead of
+    // letting a stale fetch race the new one. The signal is passed
+    // as the trailing argument of the xCloud catalogue entry points.
+    const abortController = new AbortController();
     const handleFetchError = e => {
       log.error('Fetch games failed:', (e && e.message) || e);
       setLoading(false);
@@ -422,9 +525,21 @@ function CloudScreen({navigation}) {
                   fetchGamesRef.current(true);
                 }
               }, 5000);
-            } else if (fetchAppliedCatalogIsForeign(xCloudToken)) {
+            } else if (
+              fetchAppliedCatalogIsForeign(xCloudToken) ||
+              // P1-01 addition: the catalog on screen came from the
+              // CACHE and its served owner differs from the current
+              // fetch's owner — or the served owner was unknown and
+              // this token's fetch has now exhausted its retries.
+              (cacheServedOwnerRef.current &&
+                (cacheServedOwnerRef.current === 'unknown' ||
+                  (catalogOwnerOf(webTokenRef.current) &&
+                    cacheServedOwnerRef.current !==
+                      catalogOwnerOf(webTokenRef.current))))
+            ) {
               appliedTokenRef.current = null;
               appliedOwnerRef.current = null;
+              cacheServedOwnerRef.current = null;
               applyCatalog([], emptySections());
             }
           }
@@ -432,7 +547,7 @@ function CloudScreen({navigation}) {
       };
 
       _xCloudApi
-        .getTitles()
+        .getTitles(abortController.signal)
         .then(res => {
           if (!res.results) {
             // getTitles() resolves [] on failure, which has no .results:
@@ -459,13 +574,21 @@ function CloudScreen({navigation}) {
               return null;
             });
           const auxPromise = Promise.all([
-            auxOrNull(_xCloudApi.getSiglTitles(SIGL_POPULAR).then(idList)),
-            auxOrNull(_xCloudApi.getSiglTitles(SIGL_LEAVING).then(idList)),
-            auxOrNull(_xCloudApi.getSiglTitles(SIGL_MKB).then(idList)),
-            auxOrNull(_xCloudApi.getSiglTitles(SIGL_TOUCH).then(idList)),
-            auxOrNull(_xCloudApi.getNewTitles().then(idList)),
             auxOrNull(
-              _xCloudApi.getRecentTitles().then(recentRes => {
+              _xCloudApi.getSiglTitles(SIGL_POPULAR, abortController.signal).then(idList),
+            ),
+            auxOrNull(
+              _xCloudApi.getSiglTitles(SIGL_LEAVING, abortController.signal).then(idList),
+            ),
+            auxOrNull(
+              _xCloudApi.getSiglTitles(SIGL_MKB, abortController.signal).then(idList),
+            ),
+            auxOrNull(
+              _xCloudApi.getSiglTitles(SIGL_TOUCH, abortController.signal).then(idList),
+            ),
+            auxOrNull(_xCloudApi.getNewTitles(abortController.signal).then(idList)),
+            auxOrNull(
+              _xCloudApi.getRecentTitles(abortController.signal).then(recentRes => {
                 const results = (recentRes && recentRes.results) || [];
                 return results
                   .map(item => item.details && item.details.productId)
@@ -499,7 +622,7 @@ function CloudScreen({navigation}) {
                     .map(projectTitle),
                 );
               }
-            })
+            }, abortController.signal)
             .then(async _titles => {
               // The token changed while this fetch ran (e.g. a
               // different account signed in): these results belong to
@@ -589,8 +712,12 @@ function CloudScreen({navigation}) {
               };
               lastFetchToken.current = xCloudToken;
               appliedTokenRef.current = xCloudToken;
-              appliedOwnerRef.current =
-                catalogOwnerOf(webTokenRef.current);
+              // Capture the owner NOW, at fetch completion: the
+              // deferred cache save below must stamp the account
+              // that fetched this catalog, not whichever account
+              // happens to be current when the callback runs.
+              const fetchOwner = catalogOwnerOf(webTokenRef.current);
+              appliedOwnerRef.current = fetchOwner;
               catalogRetryCountRef.current = 0;
               // A retry timer armed by an earlier failure must not
               // fire now that a fetch has succeeded: it would
@@ -601,11 +728,14 @@ function CloudScreen({navigation}) {
                 catalogRetryTimerRef.current = null;
               }
               applyCatalog(_titles, sections);
-              saveCatalogCache(
-                _titles,
-                sections,
-                catalogOwnerOf(webTokenRef.current),
-              );
+              // P3-07: defer the (MB-scale) cache write until
+              // interactions settle, so it does not jank the screen
+              // that just rendered the fresh catalog.
+              InteractionManager.runAfterInteractions(() => {
+                saveCatalogCache(_titles, sections, fetchOwner);
+              });
+              // A fresh fetch supersedes any cache-serve provenance.
+              cacheServedOwnerRef.current = null;
               cacheSavedAt.current = Date.now();
               cacheApplied.current = true;
               finish();
@@ -632,6 +762,9 @@ function CloudScreen({navigation}) {
           // follows re-stamps it with its true owner.
           const owner = catalogOwnerOf(webTokenRef.current);
           if (!cache.owner || !owner || cache.owner === owner) {
+            // P1-01: record who this served catalog belongs to
+            // (or 'unknown') for the retry-exhausted drop branch.
+            cacheServedOwnerRef.current = cache.owner || 'unknown';
             applyCatalog(cache.titles, cache.sections);
             // Provenance unknown for fail()'s foreign-catalog drop:
             // a cache display must never be dropped by it.
@@ -672,6 +805,8 @@ function CloudScreen({navigation}) {
 
     return () => {
       cancelled = true;
+      // P5-19: abort this run's in-flight catalogue requests.
+      abortController.abort();
       subscription?.remove();
       // The next run starts with a fresh retry budget: without this,
       // an account that burned its retries would leave the NEXT
@@ -807,12 +942,13 @@ function CloudScreen({navigation}) {
         break;
     }
 
-    if (keyword.length > 0) {
+    // P3-05: filter on the DEBOUNCED keyword, not the raw input.
+    if (appliedKeyword.length > 0) {
       list = list.filter(title => {
         return (
           (title.ProductTitle || '')
             .toUpperCase()
-            .indexOf(keyword.toUpperCase()) > -1
+            .indexOf(appliedKeyword.toUpperCase()) > -1
         );
       });
     }
@@ -830,85 +966,137 @@ function CloudScreen({navigation}) {
     mkbTitles,
     touchTitles,
     genreMap,
-    keyword,
+    appliedKeyword,
     t,
   ]);
 
-  const totalPages = Math.max(1, Math.ceil(visibleTitles.length / 20));
+  // P3-06: the grid list is windowed by FlatList itself now (full
+  // data + getItemLayout below), so the old growing-slice pagination
+  // machinery (totalPages / loadMoreData / showTitles) is gone.
 
-  const loadMoreData = () => {
-    if (currentPage < totalPages) {
-      setCurrentPage(currentPage + 1);
-    }
-  };
+  const handleSelectCategories = React.useCallback(
+    val => {
+      setCurrent(val);
+      setCustomSection(null);
+      setView('grid');
+      setCurrentPage(1);
+      scrollToTop();
+    },
+    // scrollToTop reads only the stable flatListRef.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [],
+  );
 
-  const handleSelectCategories = val => {
-    setCurrent(val);
-    setCustomSection(null);
-    setView('grid');
-    setCurrentPage(1);
-    scrollToTop();
-  };
+  const handleShowSection = React.useCallback(
+    (sectionTitle, source) => {
+      setCustomSection({title: sectionTitle, source});
+      setCurrent(99);
+      setView('grid');
+      setCurrentPage(1);
+      scrollToTop();
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [],
+  );
 
-  const handleShowSection = (sectionTitle, source) => {
-    setCustomSection({title: sectionTitle, source});
-    setCurrent(99);
-    setView('grid');
-    setCurrentPage(1);
-    scrollToTop();
-  };
+  // P3-04: the home sections as list data for the virtualised home
+  // FlatList, built in a memo so section rows keep stable identities.
+  const homeSections = React.useMemo(
+    () => [
+      {
+        key: 'recent',
+        title: t('Jump back in'),
+        data: RecentTitles,
+        onShowAll: () => handleSelectCategories(0),
+      },
+      {
+        key: 'included',
+        title: t('Included in your subscription'),
+        data: includedTitles,
+        onShowAll: () =>
+          handleShowSection(t('Included in your subscription'), 'included'),
+      },
+      {
+        key: 'popular',
+        title: t('Most popular'),
+        data: popularTitles,
+        onShowAll: () => handleShowSection(t('Most popular'), 'popular'),
+      },
+      {
+        key: 'new',
+        title: t('Recently added'),
+        data: newTitles,
+        onShowAll: () => handleSelectCategories(1),
+      },
+      {
+        key: 'leaving',
+        title: t('Leaving soon'),
+        data: leavingTitles,
+        onShowAll: () => handleShowSection(t('Leaving soon'), 'leaving'),
+      },
+      {
+        key: 'own',
+        title: t('Stream your own game'),
+        data: orgTitles,
+        onShowAll: () => handleSelectCategories(2),
+      },
+      {
+        key: 'mkb',
+        title: t('Mouse and keyboard'),
+        data: mkbTitles,
+        onShowAll: () => handleShowSection(t('Mouse and keyboard'), 'mkb'),
+      },
+      {
+        key: 'touch',
+        title: t('Touch controls'),
+        data: touchTitles,
+        onShowAll: () => handleShowSection(t('Touch controls'), 'touch'),
+      },
+      ...genreSections.map(cat => ({
+        key: 'genre:' + cat,
+        // P4-15: genre section headers are localised like the tags.
+        title: genreLabel(t, cat),
+        data: genreMap[cat],
+        onShowAll: () => handleShowSection(genreLabel(t, cat), 'genre:' + cat),
+      })),
+      {
+        key: 'all',
+        title: t('All games'),
+        data: titles,
+        onShowAll: () => handleSelectCategories(3),
+      },
+    ],
+    [
+      t,
+      RecentTitles,
+      includedTitles,
+      popularTitles,
+      newTitles,
+      leavingTitles,
+      orgTitles,
+      mkbTitles,
+      touchTitles,
+      genreSections,
+      genreMap,
+      titles,
+      handleSelectCategories,
+      handleShowSection,
+    ],
+  );
 
-  // Show 20 titles per page
-  const endIdx = currentPage * 20;
-  let showTitles = visibleTitles.slice(0, endIdx);
-
-  const renderSection = (sectionTitle, data, onShowAll) => {
-    if (!data || data.length === 0) {
-      return null;
-    }
-    return (
-      <View style={styles.section}>
-        <View style={styles.sectionHeader}>
-          <Text
-            variant="titleLarge"
-            style={styles.sectionTitle}
-            numberOfLines={1}
-            ellipsizeMode="tail">
-            {sectionTitle}
-          </Text>
-          {hydrated && (
-            <Text variant="titleLarge" style={styles.sectionCount}>
-              {'(' + data.length + ')'}
-            </Text>
-          )}
-          <Text
-            style={styles.showAll}
-            onPress={onShowAll}
-            accessibilityRole="button">
-            {t('Show all')}
-          </Text>
-        </View>
-        <FlatList
-          horizontal
-          data={data.slice(0, 10)}
-          initialNumToRender={4}
-          maxToRenderPerBatch={4}
-          windowSize={3}
-          keyExtractor={(item, index) =>
-            (item.productId || item.ProductTitle || 'title') + '-' + index
-          }
-          showsHorizontalScrollIndicator={false}
-          renderItem={({item}) => {
-            return (
-              <View style={styles.rowItem}>
-                <TitleItem titleItem={item} onPress={handleViewDetail} />
-              </View>
-            );
-          }}
-        />
-      </View>
-    );
-  };
+  const renderHomeSection = React.useCallback(
+    ({item}) => (
+      <SectionRow
+        title={item.title}
+        data={item.data}
+        hydrated={hydrated}
+        showAllLabel={t('Show all')}
+        onShowAll={item.onShowAll}
+        onPressItem={handleViewDetail}
+      />
+    ),
+    [hydrated, t, handleViewDetail],
+  );
 
   const refreshControl = (
     <RefreshControl
@@ -917,6 +1105,72 @@ function CloudScreen({navigation}) {
       tintColor="#107C10"
       colors={['#107C10']}
     />
+  );
+
+  // P3-17: memoised FAB actions (a fresh array each render
+  // re-rendered the whole FAB.Group).
+  const fabActions = React.useMemo(
+    () => [
+      {
+        icon: 'gamepad-variant',
+        label: t('Recently'),
+        onPress: () => handleSelectCategories(0),
+      },
+      {
+        icon: 'new-box',
+        label: t('Newest'),
+        onPress: () => handleSelectCategories(1),
+      },
+      {
+        icon: 'account-arrow-down',
+        label: t('Own'),
+        onPress: () => handleSelectCategories(2),
+      },
+      {
+        icon: 'apps-box',
+        label: t('All'),
+        onPress: () => handleSelectCategories(3),
+      },
+    ],
+    [t, handleSelectCategories],
+  );
+
+  // P3-04: everything that sat above the first home section, in the
+  // same order — Search first, then the PlanBanner (its approved
+  // placement: under Search, above "Jump back in").
+  const homeHeader = (
+    <>
+      <View style={styles.searchBar}>
+        <TextInput
+          style={[styles.searchInput, {color: theme.colors.onSurface}]}
+          placeholder={t('Search')}
+          placeholderTextColor={theme.colors.onSurfaceVariant}
+          value={keyword}
+          onChangeText={text => {
+            setKeyword(text);
+            setCurrentPage(1);
+            if (text.length > 0) {
+              setCurrent(3);
+              setCustomSection(null);
+              setView('grid');
+            }
+          }}
+        />
+        {keyword.length > 0 && (
+          <Text
+            style={[styles.clearSearch, {color: theme.colors.onSurface}]}
+            accessibilityRole="button"
+            hitSlop={{top: 10, bottom: 10, left: 10, right: 10}}
+            onPress={() => {
+              setKeyword('');
+              setCurrentPage(1);
+            }}>
+            ✕
+          </Text>
+        )}
+      </View>
+      <PlanBanner webToken={webToken} />
+    </>
   );
 
   return (
@@ -959,88 +1213,26 @@ function CloudScreen({navigation}) {
             </Appbar.Header>
 
             {view === 'home' ? (
-              <ScrollView refreshControl={refreshControl}>
-                <View style={styles.searchBar}>
-                  <TextInput
-                    style={[
-                      styles.searchInput,
-                      {color: theme.colors.onSurface},
-                    ]}
-                    placeholder={t('Search')}
-                    placeholderTextColor={theme.colors.onSurfaceVariant}
-                    value={keyword}
-                    onChangeText={text => {
-                      setKeyword(text);
-                      setCurrentPage(1);
-                      if (text.length > 0) {
-                        setCurrent(3);
-                        setCustomSection(null);
-                        setView('grid');
-                      }
-                    }}
-                  />
-                  {keyword.length > 0 && (
-                    <Text
-                      style={[
-                        styles.clearSearch,
-                        {color: theme.colors.onSurface},
-                      ]}
+              <FlatList
+                data={homeSections}
+                keyExtractor={item => item.key}
+                renderItem={renderHomeSection}
+                ListHeaderComponent={homeHeader}
+                ListFooterComponent={
+                  !loading && titles.length === 0 ? (
+                    <Pressable
+                      onPress={onRefresh}
                       accessibilityRole="button"
-                      onPress={() => {
-                        setKeyword('');
-                        setCurrentPage(1);
-                      }}>
-                      ✕
-                    </Text>
-                  )}
-                </View>
-                <PlanBanner webToken={webToken} />
-                {renderSection(t('Jump back in'), RecentTitles, () =>
-                  handleSelectCategories(0),
-                )}
-                {renderSection(
-                  t('Included in your subscription'),
-                  includedTitles,
-                  () =>
-                    handleShowSection(
-                      t('Included in your subscription'),
-                      'included',
-                    ),
-                )}
-                {renderSection(t('Most popular'), popularTitles, () =>
-                  handleShowSection(t('Most popular'), 'popular'),
-                )}
-                {renderSection(t('Recently added'), newTitles, () =>
-                  handleSelectCategories(1),
-                )}
-                {renderSection(t('Leaving soon'), leavingTitles, () =>
-                  handleShowSection(t('Leaving soon'), 'leaving'),
-                )}
-                {renderSection(t('Stream your own game'), orgTitles, () =>
-                  handleSelectCategories(2),
-                )}
-                {renderSection(t('Mouse and keyboard'), mkbTitles, () =>
-                  handleShowSection(t('Mouse and keyboard'), 'mkb'),
-                )}
-                {renderSection(t('Touch controls'), touchTitles, () =>
-                  handleShowSection(t('Touch controls'), 'touch'),
-                )}
-                {genreSections.map(cat => (
-                  <React.Fragment key={cat}>
-                    {renderSection(cat, genreMap[cat], () =>
-                      handleShowSection(cat, 'genre:' + cat),
-                    )}
-                  </React.Fragment>
-                ))}
-                {renderSection(t('All games'), titles, () =>
-                  handleSelectCategories(3),
-                )}
-                {!loading && titles.length === 0 && (
-                  <Pressable onPress={onRefresh}>
-                    <Empty />
-                  </Pressable>
-                )}
-              </ScrollView>
+                      accessibilityLabel={t('Retry')}>
+                      <Empty />
+                    </Pressable>
+                  ) : null
+                }
+                initialNumToRender={3}
+                maxToRenderPerBatch={3}
+                windowSize={5}
+                refreshControl={refreshControl}
+              />
             ) : (
               <>
             <View style={styles.searchBar}>
@@ -1071,6 +1263,7 @@ function CloudScreen({navigation}) {
                     {color: theme.colors.onSurface},
                   ]}
                   accessibilityRole="button"
+                  hitSlop={{top: 10, bottom: 10, left: 10, right: 10}}
                   onPress={() => {
                     setKeyword('');
                     setCurrentPage(1);
@@ -1080,25 +1273,33 @@ function CloudScreen({navigation}) {
               )}
             </View>
 
-            {!loading && !showTitles.length && (
-              <Pressable onPress={onRefresh}>
+            {!loading && !visibleTitles.length && (
+              <Pressable
+                onPress={onRefresh}
+                accessibilityRole="button"
+                accessibilityLabel={t('Retry')}>
                 <Empty />
               </Pressable>
             )}
 
-            {showTitles.length > 0 && (
+            {visibleTitles.length > 0 && (
               <>
                 <FlatList
                   ref={flatListRef}
-                  data={showTitles}
+                  data={visibleTitles}
                   numColumns={numColumns}
                   key={numColumns}
-                  keyExtractor={(item, index) =>
-                    (item.productId || 'title') + '-' + index
-                  }
-                  initialNumToRender={10}
-                  maxToRenderPerBatch={10}
-                  windowSize={5}
+                  keyExtractor={item => item.productId}
+                  initialNumToRender={12}
+                  maxToRenderPerBatch={12}
+                  windowSize={7}
+                  getItemLayout={(data, index) => ({
+                    // Fixed tile height: card margins (20) + image
+                    // (150) + description block (~54).
+                    length: 224,
+                    offset: 224 * Math.floor(index / numColumns),
+                    index,
+                  })}
                   removeClippedSubviews={true}
                   refreshControl={refreshControl}
                   contentContainerStyle={styles.listContainer}
@@ -1115,8 +1316,6 @@ function CloudScreen({navigation}) {
                       </View>
                     );
                   }}
-                  onEndReached={loadMoreData}
-                  onEndReachedThreshold={0.1}
                 />
               </>
             )}
@@ -1129,28 +1328,7 @@ function CloudScreen({navigation}) {
               open={fabOpen}
             visible
             icon={fabOpen ? 'filter' : 'filter-outline'}
-            actions={[
-              {
-                icon: 'gamepad-variant',
-                label: t('Recently'),
-                onPress: () => handleSelectCategories(0),
-              },
-              {
-                icon: 'new-box',
-                label: t('Newest'),
-                onPress: () => handleSelectCategories(1),
-              },
-              {
-                icon: 'account-arrow-down',
-                label: t('Own'),
-                onPress: () => handleSelectCategories(2),
-              },
-              {
-                icon: 'apps-box',
-                label: t('All'),
-                onPress: () => handleSelectCategories(3),
-              },
-            ]}
+            actions={fabActions}
             onStateChange={({open}) => setFabOpen(open)}
             />
           )}

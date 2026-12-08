@@ -1,6 +1,6 @@
 import React from 'react';
 import {StyleSheet, View, ScrollView} from 'react-native';
-import {Button} from 'react-native-paper';
+import {Button, Snackbar} from 'react-native-paper';
 import {getSettings, saveSettings} from '../store/settingStore';
 import {useTranslation} from 'react-i18next';
 import Display from '../components/Display';
@@ -10,6 +10,8 @@ function DisplaySettings({navigation}) {
 
   const [settings, setSettings] = React.useState({});
   const [options, setOptions] = React.useState({});
+  // P4-12: Save/Reset confirmation, matching SettingDetail's pattern.
+  const [savedVisible, setSavedVisible] = React.useState(false);
 
   React.useEffect(() => {
     const _settings = getSettings();
@@ -39,16 +41,24 @@ function DisplaySettings({navigation}) {
       ...options,
     };
     saveSettings({...settings, display_options: effectiveOptions});
-    navigation.goBack();
+    setSettings({...settings, display_options: effectiveOptions});
+    // P4-12: confirm instead of silently going back.
+    setSavedVisible(true);
   };
 
   const handleReset = () => {
-    setOptions({
+    // P4-12: Reset persists immediately (it used to only move the
+    // sliders, silently, and was lost unless Save was pressed after).
+    const defaults = {
       sharpness: 5,
       saturation: 100,
       contrast: 100,
       brightness: 100,
-    });
+    };
+    setOptions(defaults);
+    saveSettings({...settings, display_options: defaults});
+    setSettings({...settings, display_options: defaults});
+    setSavedVisible(true);
   };
 
   return (
@@ -71,6 +81,13 @@ function DisplaySettings({navigation}) {
           {t('Back')}
         </Button>
       </View>
+
+      <Snackbar
+        visible={savedVisible}
+        onDismiss={() => setSavedVisible(false)}
+        duration={1500}>
+        {t('Saved')}
+      </Snackbar>
     </View>
   );
 }

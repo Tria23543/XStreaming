@@ -125,13 +125,14 @@ function HomeTabs() {
 function App() {
   const {t} = useTranslation();
   const colorScheme = useColorScheme();
-  // Subscribe to the stored settings: getSettings() alone is a
-  // one-time read, so without this the app never noticed a changed
-  // theme until a full cold start (inside a container, maybe never).
-  // Any settings save now re-renders the app and the theme applies
-  // immediately.
-  const [_settingsJson] = useMMKVString('user.settings', storage);
-  const settings = getSettings();
+  // P3-09: subscribe ONLY to the dedicated theme key. saveSettings
+  // writes 'user.theme' whenever the theme changes, so the app
+  // re-renders (and the theme applies immediately) on a theme change
+  // — but no longer on every settings save. One-time fallback: when
+  // the key is absent (no save since this build), read the theme
+  // from the full settings once.
+  const [themeKey] = useMMKVString('user.theme', storage);
+  const settings = {theme: themeKey !== undefined && themeKey !== null && themeKey !== '' ? themeKey : getSettings().theme};
 
   let paperTheme = paperDarkTheme;
   let navigationTheme = CombinedDarkTheme;

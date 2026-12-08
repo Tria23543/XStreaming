@@ -6,7 +6,7 @@ import {
   Dimensions,
   RefreshControl,
 } from 'react-native';
-import {SegmentedButtons} from 'react-native-paper';
+import {SegmentedButtons, Text, Button} from 'react-native-paper';
 import Spinner from 'react-native-loading-spinner-overlay';
 import {useTranslation} from 'react-i18next';
 import {useSelector} from 'react-redux';
@@ -24,6 +24,8 @@ function ArchivementDetail({navigation, route}) {
   const [refreshing, setRefreshing] = React.useState(false);
   const [numColumns, setNumColumns] = React.useState(2);
   const [archivements, setArchivements] = React.useState([]);
+  // P4-05: fetch failure is distinct from the genuine NoData state.
+  const [fetchError, setFetchError] = React.useState(false);
 
   const webToken = useSelector(state => state.webToken);
   // Guards every async completion on this screen (effect fetch and
@@ -49,10 +51,14 @@ function ArchivementDetail({navigation, route}) {
         .then(data => {
           if (!cancelled) {
             setArchivements(data);
+            setFetchError(false);
           }
         })
         .catch(e => {
           log.error('GetAchivementDetail error:', e?.message || e);
+          if (!cancelled) {
+            setFetchError(true);
+          }
         })
         .finally(() => {
           if (!cancelled) {
@@ -88,10 +94,14 @@ function ArchivementDetail({navigation, route}) {
         // refresh was started for.
         if (mountedRef.current && currentTitleRef.current === titleId) {
           setArchivements(results);
+          setFetchError(false);
         }
       }
     } catch (e) {
       log.error('GetAchivementDetail refresh error:', e?.message || e);
+      if (mountedRef.current) {
+        setFetchError(true);
+      }
     } finally {
       if (mountedRef.current) {
         setRefreshing(false);
@@ -146,7 +156,28 @@ function ArchivementDetail({navigation, route}) {
         keyExtractor={(item, index) =>
           item && item.id ? String(item.id) : String(index)
         }
-        ListEmptyComponent={!loading ? <Empty /> : null}
+        ListEmptyComponent={
+          !loading ? (
+            fetchError ? (
+              <View>
+                <Empty />
+                <Text style={styles.errorText}>
+                  {t(
+                    'Failed to load. Please check your connection and try again.',
+                  )}
+                </Text>
+                <Button mode="contained" onPress={onRefresh}>
+                  {t('Retry')}
+                </Button>
+              </View>
+            ) : (
+              <Empty />
+            )
+          ) : null
+        }
+        initialNumToRender={8}
+        maxToRenderPerBatch={8}
+        windowSize={5}
         refreshControl={
           <RefreshControl refreshing={refreshing} onRefresh={onRefresh} />
         }
@@ -177,6 +208,11 @@ const styles = StyleSheet.create({
   listItemV: {
     width: '25%',
     justifyContent: 'center',
+  },
+  errorText: {
+    textAlign: 'center',
+    marginTop: 12,
+    marginBottom: 12,
   },
 });
 
