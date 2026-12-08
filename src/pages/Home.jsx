@@ -135,7 +135,14 @@ function HomeScreen({navigation, route}) {
 
   React.useEffect(() => {
     log.info('Page loaded.');
-    SplashScreen.hide();
+    // v6.3.20: the splash module is legacy shareware-era code; if its
+    // native side is ever unavailable, hiding the (already dismissed)
+    // launch screen must not take the first screen down with it.
+    try {
+      SplashScreen.hide();
+    } catch (e) {
+      log.warn('SplashScreen.hide failed:', (e && e.message) || e);
+    }
 
     const updateLayout = () => {
       const {width, height} = Dimensions.get('window');

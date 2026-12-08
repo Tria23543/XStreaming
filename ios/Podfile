@@ -1,3 +1,17 @@
+# v6.3.20: pin this app to the Legacy Architecture. RN 0.81 enables
+# the New Architecture BY DEFAULT (NewArchitectureHelper.new_arch_enabled
+# returns true unless RCT_NEW_ARCH_ENABLED == '0'), so v6.3.19 — built
+# with no opt-out set — silently shipped a Fabric/bridgeless binary
+# (RCTNewArchEnabled=true in its Info.plist) and never renders on
+# device: permanent black screen, launch screen dismissed, no first
+# frame. This app's native project and several shipped dependencies
+# (react-native-splash-screen, @react-native-cookies/cookies,
+# react-native-orientation-locker, react-native-restart) are
+# legacy-only with no codegen/TurboModule specs. RN 0.81.6 fully
+# supports this opt-out; RN 0.82 removing the Legacy Architecture is
+# the separate New-Architecture migration project, not this fix.
+ENV['RCT_NEW_ARCH_ENABLED'] = '0'
+
 # Resolve react_native_pods.rb with node to allow for hoisting
 require Pod::Executable.execute_command('node', ['-p',
   'require.resolve(
