@@ -27,7 +27,11 @@ const log = debugFactory('xal/securestore.js');
 const SERVICE = 'xstreaming.tokenstore';
 const USERNAME = 'xstreaming';
 
-function keychainOptions() {
+export interface SecureResult {
+  ok: boolean;
+}
+
+function keychainOptions(): Keychain.Options {
   return {
     service: SERVICE,
     accessible:
@@ -42,7 +46,7 @@ function keychainOptions() {
 // giving up: a transient keychain error at launch would otherwise
 // present a signed-in user as signed out for that whole launch,
 // even though the stored copy is intact.
-export async function secureGet() {
+export async function secureGet(): Promise<string | null> {
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       const result = await Keychain.getGenericPassword(keychainOptions());
@@ -50,7 +54,7 @@ export async function secureGet() {
         return result.password;
       }
       return null;
-    } catch (e) {
+    } catch (e: any) {
       log.error('[secureGet] keychain read failed:', e?.message || e);
     }
   }
@@ -59,7 +63,7 @@ export async function secureGet() {
 
 // Returns {ok: true} only when the library accepted the write. The
 // value is never included in any log line.
-export async function secureSet(value) {
+export async function secureSet(value: string): Promise<SecureResult> {
   try {
     const result = await Keychain.setGenericPassword(
       USERNAME,
@@ -70,17 +74,17 @@ export async function secureSet(value) {
     // write was refused; anything else that resolves counts as
     // accepted, a rejection is caught below.
     return {ok: result !== false};
-  } catch (e) {
+  } catch (e: any) {
     log.error('[secureSet] keychain write failed:', e?.message || e);
     return {ok: false};
   }
 }
 
-export async function secureDelete() {
+export async function secureDelete(): Promise<SecureResult> {
   try {
     await Keychain.resetGenericPassword(keychainOptions());
     return {ok: true};
-  } catch (e) {
+  } catch (e: any) {
     log.error('[secureDelete] keychain delete failed:', e?.message || e);
     return {ok: false};
   }

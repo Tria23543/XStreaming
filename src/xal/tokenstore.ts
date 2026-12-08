@@ -9,9 +9,13 @@ const log = debugFactory('xal/tokenstore.js');
 const STORE_KEY = 'user.tokenstore';
 
 export default class TokenStore {
-  _userToken;
-  _sisuToken;
-  _tokenUpdateTime;
+  _userToken: UserToken | undefined;
+  _sisuToken: SisuToken | undefined;
+  // Starts at 0 (the "no completed refresh yet" value loadJson also
+  // falls back to): the pre-conversion class field read as undefined
+  // until the first load, but every caller loads first, and loadJson
+  // always assigns — so 0 is the only value ever observed.
+  _tokenUpdateTime: number = 0;
   // Bumped by clear() and load(): an async flow that captured the
   // revision before an await can tell that the store it meant to
   // write to has been emptied or replaced meanwhile, and must not
@@ -24,17 +28,17 @@ export default class TokenStore {
   // or a write to it fails — a login must never be lost just because
   // the secure store misbehaved. Starts at 'keychain': loadAsync()
   // confirms or corrects it, and save() flips it on any failure.
-  _persistenceMode = 'keychain';
+  _persistenceMode: 'keychain' | 'mmkv' = 'keychain';
   // Set once loadAsync() has completed. The sync load() must never
   // re-read MMKV after that: the keychain is authoritative then, and
   // an MMKV reload would wipe the keychain-loaded in-memory tokens.
   _loadedAsync = false;
 
-  getRevision() {
+  getRevision(): number {
     return this._revision;
   }
 
-  getPersistenceMode() {
+  getPersistenceMode(): 'keychain' | 'mmkv' {
     return this._persistenceMode;
   }
 
@@ -43,7 +47,7 @@ export default class TokenStore {
   // that captured the old revision must no longer persist into it.
   // (Not folded into save(): refreshTokens saves twice and would
   // invalidate its own second save.)
-  invalidate() {
+  invalidate(): void {
     this._revision += 1;
   }
 
@@ -52,7 +56,7 @@ export default class TokenStore {
   // legacy default store older versions wrote to. Returns the raw
   // string or null. No migration copy is made here — loadAsync()
   // decides where the value ends up living.
-  _readMmkvValue() {
+  _readMmkvValue(): string | null {
     try {
       const tokens = tokenStorage.getString(STORE_KEY);
       if (tokens) {
@@ -72,7 +76,7 @@ export default class TokenStore {
   // cannot be determined. Used to decide which of two persisted
   // copies is the live one (see loadAsync): every save() stamps the
   // current time, so the newer stamp is the newer token set.
-  _updateTimeOf(json) {
+  _updateTimeOf(json: string): number {
     try {
       const data = JSON.parse(json);
       return data && typeof data.tokenUpdateTime === 'number'
@@ -83,7 +87,7 @@ export default class TokenStore {
     }
   }
 
-  _deleteMmkvCopies() {
+  _deleteMmkvCopies(): void {
     try {
       tokenStorage.delete(STORE_KEY);
     } catch {}
@@ -102,7 +106,7 @@ export default class TokenStore {
   // On any keychain failure the MMKV value stays exactly where it
   // was and the store runs in 'mmkv' mode, so a broken secure store
   // can never cost the user their login.
-  async loadAsync() {
+  async loadAsync(): Promise<boolean> {
     this._revision += 1;
 
     // (a) Keychain first: it is authoritative once populated —
@@ -165,7 +169,7 @@ export default class TokenStore {
     return true;
   }
 
-  load() {
+  load(): boolean {
     // Once loadAsync() has run, the keychain is authoritative and
     // the in-memory tokens already reflect it: a sync reload must
     // never wipe that state by re-reading (possibly empty) MMKV.
@@ -193,8 +197,8 @@ export default class TokenStore {
     return true;
   }
 
-  loadJson(json) {
-    let jsonData = {};
+  loadJson(json: string): boolean {
+    let jsonData: any = {};
     try {
       jsonData = JSON.parse(json);
     } catch (e) {
@@ -241,7 +245,7 @@ export default class TokenStore {
     return true;
   }
 
-  setUserToken(userToken) {
+  setUserToken(userToken: UserToken): void {
     const expireDate = new Date();
     // Coerce before adding: a string expires_in ("3600") would
     // concatenate instead (30 + "3600" -> "303600"), landing the stored
@@ -267,23 +271,23 @@ export default class TokenStore {
     });
   }
 
-  getUserToken() {
+  getUserToken(): UserToken | undefined {
     return this._userToken;
   }
 
-  setSisuToken(sisuToken) {
+  setSisuToken(sisuToken: SisuToken): void {
     this._sisuToken = new SisuToken(sisuToken.data);
   }
 
-  clearSisuToken() {
+  clearSisuToken(): void {
     this._sisuToken = undefined;
   }
 
-  getSisuToken() {
+  getSisuToken(): SisuToken | undefined {
     return this._sisuToken;
   }
 
-  getTokenUpdateTime() {
+  getTokenUpdateTime(): number {
     return this._tokenUpdateTime;
   }
 
@@ -293,7 +297,7 @@ export default class TokenStore {
   // token must never be lost — Microsoft has already invalidated
   // the old one by the time a save happens. Never throws; returns
   // whether the value landed somewhere durable.
-  async _writePersisted(data) {
+  async _writePersisted(data: string): Promise<boolean> {
     let fellBackToMmkv = false;
     if (this._persistenceMode === 'keychain') {
       const result = await secureSet(data);
@@ -319,7 +323,7 @@ export default class TokenStore {
         await secureDelete();
       }
       return true;
-    } catch (e) {
+    } catch (e: any) {
       // Message only, never the data or the whole error object.
       log.error('[save] MMKV write failed:', e?.message || e);
       return false;
@@ -331,7 +335,7 @@ export default class TokenStore {
   // so an exception escaping from here would abort the flow and
   // strand the new token in memory only, with the now-dead old
   // token still on disk.
-  async save(options) {
+  async save(options?: {advanceUpdateTime?: boolean}): Promise<void> {
     try {
       // The intermediate save in a token refresh passes
       // {advanceUpdateTime: false}: it persists a PARTIAL refresh, and
@@ -347,16 +351,16 @@ export default class TokenStore {
       });
 
       await this._writePersisted(data);
-    } catch (e) {
+    } catch (e: any) {
       log.error('[save] failed:', e?.message || e);
     }
   }
 
-  clear() {
+  clear(): Promise<{ok: boolean}> {
     this._revision += 1;
     try {
       tokenStorage.delete(STORE_KEY);
-    } catch (e) {
+    } catch (e: any) {
       log.error('[clear] MMKV delete failed:', e?.message || e);
     }
     // Also remove any legacy plaintext copy, or it would be re-migrated
@@ -381,7 +385,7 @@ export default class TokenStore {
   // so the persisted login survives for the next launch while this
   // session stops acting on it (used by Authentication.clearSession
   // on logout, where durable storage is cleared separately).
-  clearInMemory() {
+  clearInMemory(): void {
     this._revision += 1;
     this._userToken = undefined;
     this._sisuToken = undefined;
@@ -390,7 +394,7 @@ export default class TokenStore {
 
   // Same never-throw treatment as save() (audit P5-08), persisted
   // through the same write path without advancing the update time.
-  async clearTokenUpdateTime() {
+  async clearTokenUpdateTime(): Promise<void> {
     try {
       this._tokenUpdateTime = 0;
       const data = JSON.stringify({
@@ -400,12 +404,12 @@ export default class TokenStore {
       });
 
       await this._writePersisted(data);
-    } catch (e) {
+    } catch (e: any) {
       log.error('[clearTokenUpdateTime] failed:', e?.message || e);
     }
   }
 
-  hasValidAuthTokens() {
+  hasValidAuthTokens(): boolean {
     if (this._userToken) {
       if (!this._userToken.isValid()) {
         return false;
