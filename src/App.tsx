@@ -66,8 +66,24 @@ const paperDarkTheme = {
   colors: customDarkTheme.colors,
 };
 
-const CombinedDefaultTheme = merge(paperLightTheme, LightTheme);
-const CombinedDarkTheme = merge(paperDarkTheme, DarkTheme);
+// React Navigation 7: navigation themes now carry `fonts`
+// ({regular, medium, bold, heavy}), which @react-navigation/native's
+// Theme type requires. Paper's adaptNavigationTheme spreads the
+// navigation theme through (so LightTheme/DarkTheme hold the v7 fonts
+// at runtime), but its published types predate the field, so the
+// deepmerge result is typed with Paper's MD3Typescale fonts only.
+// Restore the navigation fonts explicitly from the v7 base themes —
+// at runtime these are exactly the values the merge already produced
+// for the navigation-consumed keys (the adapted themes only override
+// colors), so behaviour is unchanged.
+const CombinedDefaultTheme = {
+  ...merge(paperLightTheme, LightTheme),
+  fonts: NavigationDefaultTheme.fonts,
+};
+const CombinedDarkTheme = {
+  ...merge(paperDarkTheme, DarkTheme),
+  fonts: NavigationDarkTheme.fonts,
+};
 
 const TabIcon = (route: any, params: any) => {
   const {focused, color, size} = params;

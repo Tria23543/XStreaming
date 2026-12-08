@@ -384,3 +384,111 @@ describe('App root render (smoke)', () => {
     });
   });
 });
+
+// v6.3.24: @react-navigation 6 -> 7 migration proof. The migration
+// (native 7.5.3 / bottom-tabs 7.22.1 / stack 7.12.3 / core 7.25.1)
+// must leave navigation BEHAVIOUR identical: same route structure,
+// same initial routes, tab switching and stack push/pop working
+// through the real navigators, and the NavigationContainer theme
+// carrying the v7-required fonts (App.tsx restores them from the
+// v7 base themes after the Paper deepmerge — see the comment there).
+describe('Navigation behaviour (@react-navigation 7)', () => {
+  it('keeps the route structure and drives tab + stack navigation', async () => {
+    let renderer: TestRenderer.ReactTestRenderer | undefined;
+    await act(async () => {
+      renderer = TestRenderer.create(<App />);
+    });
+    await act(async () => {
+      await new Promise(resolve => setTimeout(resolve, 50));
+    });
+    const root = renderer!.root;
+
+    // The theme handed to NavigationContainer is a valid v7 theme:
+    // fonts.regular/medium/bold/heavy present with real values.
+    const {NavigationContainer} = require('@react-navigation/native');
+    const container = root.findByType(NavigationContainer);
+    const theme = container.props.theme;
+    expect(theme).toBeDefined();
+    expect(theme.dark).toBe(true);
+    expect(theme.colors.primary).toBeTruthy();
+    for (const k of ['regular', 'medium', 'bold', 'heavy']) {
+      expect(theme.fonts[k]).toBeDefined();
+      expect(typeof theme.fonts[k].fontFamily).toBe('string');
+    }
+
+    // Home screen instance -> its (tab) navigation object.
+    const HomeScreen = require('../src/pages/Home').default;
+    const home = root.findByType(HomeScreen);
+    const tabNav = home.props.navigation;
+    expect(tabNav).toBeDefined();
+
+    const tabState = () => tabNav.getState();
+    expect(tabState().type).toBe('tab');
+    expect(tabState().routeNames).toEqual(['Home', 'Cloud', 'Settings']);
+    expect(tabState().index).toBe(0);
+    expect(tabState().routes[tabState().index].name).toBe('Home');
+
+    // Tab switch: Home -> Cloud -> Settings -> Home.
+    await act(async () => {
+      tabNav.navigate('Cloud');
+    });
+    expect(tabState().index).toBe(1);
+    expect(tabState().routes[tabState().index].name).toBe('Cloud');
+    const CloudScreen = require('../src/pages/Cloud').default;
+    expect(root.findAllByType(CloudScreen).length).toBeGreaterThan(0);
+
+    await act(async () => {
+      tabNav.navigate('Settings');
+    });
+    expect(tabState().index).toBe(2);
+    expect(tabState().routes[tabState().index].name).toBe('Settings');
+
+    await act(async () => {
+      tabNav.navigate('Home');
+    });
+    expect(tabState().index).toBe(0);
+
+    // Root stack via the parent navigation: initial route Main,
+    // push Login, pop back.
+    const stackNav = tabNav.getParent();
+    expect(stackNav).toBeDefined();
+    const stackState = () => stackNav.getState();
+    expect(stackState().type).toBe('stack');
+    expect(stackState().routes.map((r: any) => r.name)).toEqual(['Main']);
+    expect(stackState().routeNames).toEqual(
+      expect.arrayContaining([
+        'Main',
+        'Login',
+        'Stream',
+        'Friends',
+        'Achievements',
+        'About',
+        'Feedback',
+        'SettingDetail',
+        'TitleDetail',
+        'AchievementDetail',
+      ]),
+    );
+
+    await act(async () => {
+      stackNav.navigate('Login');
+    });
+    expect(stackState().routes.map((r: any) => r.name)).toEqual([
+      'Main',
+      'Login',
+    ]);
+    expect(stackState().index).toBe(1);
+    const LoginScreen = require('../src/pages/Login').default;
+    expect(root.findAllByType(LoginScreen).length).toBeGreaterThan(0);
+
+    await act(async () => {
+      stackNav.goBack();
+    });
+    expect(stackState().routes.map((r: any) => r.name)).toEqual(['Main']);
+    expect(stackState().index).toBe(0);
+
+    await act(async () => {
+      renderer!.unmount();
+    });
+  });
+});
