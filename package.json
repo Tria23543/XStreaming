@@ -1,6 +1,6 @@
 {
   "name": "xstreaming",
-  "version": "6.3.19",
+  "version": "6.3.20",
   "private": true,
   "scripts": {
     "ios": "react-native run-ios",
