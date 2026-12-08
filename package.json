@@ -1,6 +1,6 @@
 {
   "name": "xstreaming",
-  "version": "6.3.20",
+  "version": "6.3.21",
   "private": true,
   "scripts": {
     "ios": "react-native run-ios",
@@ -76,6 +76,7 @@
   "resolutions": {
     "tmp": "npm:0.2.7",
     "tar": "npm:8.0.2",
-    "socks/ip-address": "npm:10.7.7"
+    "socks/ip-address": "npm:10.7.7",
+    "react-native-paper/use-latest-callback": "npm:0.2.3"
   }
 }
