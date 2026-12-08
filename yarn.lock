@@ -1525,7 +1525,7 @@ __metadata:
 "@babel/runtime@npm:^7.0.0, @babel/runtime@npm:^7.20.0, @babel/runtime@npm:^7.23.2, @babel/runtime@npm:^7.23.9, @babel/runtime@npm:^7.8.4":
   version: 7.29.17
   resolution: "@babel/runtime@npm:7.29.17"
-  checksum: 10c0/69a5f544b63de5bbe3f37f132cd3914022d759a1ff74902db6abaa6995ca7a63a89515f796268127644b7d489e7d0d77580aefee5e57e8d699607b527fef4d36
+  checksum: 10c0/c56bdfd05d0316cc801f289dcae66d610e27993c5fc79f37e94d2a99c3b43312473fdc7e9f595b6e1201eb5d7398c8c614bd3bb7ff8c696ab0b5c7ecbeebcab2
   languageName: node
   linkType: hard
 
