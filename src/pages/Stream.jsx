@@ -34,102 +34,25 @@ import VirtualGamepad from '../components/VirtualGamepad';
 import CustomVirtualGamepad from '../components/CustomVirtualGamepad';
 import PerfPanel from '../components/PerfPanel';
 import Display from '../components/Display';
-import {GAMEPAD_MAPING} from '../common';
+import {
+  gpState,
+  getPressedButtons,
+  setGpState,
+  resetButtonState,
+} from '../common/gamepadState';
 import {useSafeAreaInsets} from 'react-native-safe-area-context';
 
 const log = debugFactory('StreamScreen');
 
 const CONNECTED = 'connected';
 
-const gpState = {
-  A: 0,
-  B: 0,
-  X: 0,
-  Y: 0,
-  LeftShoulder: 0,
-  RightShoulder: 0,
-  LeftTrigger: 0,
-  RightTrigger: 0,
-  View: 0,
-  Menu: 0,
-  LeftThumb: 0,
-  RightThumb: 0,
-  DPadUp: 0,
-  DPadDown: 0,
-  DPadLeft: 0,
-  DPadRight: 0,
-  Nexus: 0,
-
-  LeftThumbXAxis: 0.0,
-  LeftThumbYAxis: 0.0,
-  RightThumbXAxis: 0.0,
-  RightThumbYAxis: 0.0,
-};
-
+// The gamepad state singleton and its button helpers live in
+// common/gamepadState (extracted, audit P6-12): the native event
+// listener below, the on-screen handlers, and the send-on-change
+// bridge all share that one object.
 const {GamepadManager} = NativeModules;
 
 const eventEmitter = new NativeEventEmitter(GamepadManager);
-
-const getPressedButtons = combinedValue => {
-  const pressedButtons = [];
-  for (const [button, value] of Object.entries(GAMEPAD_MAPING)) {
-    // eslint-disable-next-line no-bitwise
-    if ((combinedValue & value) === value) {
-      pressedButtons.push(button);
-    }
-  }
-  return pressedButtons;
-};
-
-const setGpState = combinedKeys => {
-  const keys = [
-    'A',
-    'B',
-    'X',
-    'Y',
-    'LeftShoulder',
-    'RightShoulder',
-    'View',
-    'Menu',
-    'LeftThumb',
-    'RightThumb',
-    'DPadUp',
-    'DPadDown',
-    'DPadLeft',
-    'DPadRight',
-    'Nexus',
-  ];
-  keys.forEach(k => {
-    if (combinedKeys.includes(k)) {
-      gpState[k] = 1;
-    } else {
-      gpState[k] = 0;
-    }
-  });
-};
-
-const resetButtonState = () => {
-  const keys = [
-    'A',
-    'B',
-    'X',
-    'Y',
-    'LeftShoulder',
-    'RightShoulder',
-    'View',
-    'Menu',
-    'LeftThumb',
-    'RightThumb',
-    'DPadUp',
-    'DPadDown',
-    'DPadLeft',
-    'DPadRight',
-    'Nexus',
-  ];
-  keys.forEach(k => {
-    gpState[k] = 0;
-  });
-};
 
 function StreamScreen({navigation, route}) {
   const {t} = useTranslation();

@@ -33,6 +33,30 @@ export type CatalogCache = {
   owner: string | null;
 };
 
+// A stable per-account identity for the catalog cache, taken from the
+// web token's claims (user hash, falling back to gamertag). The cached
+// entitlement flags belong to one account; the cache records who
+// fetched it so a different account is never served the previous
+// account's library as its own. (Moved here from Cloud.jsx, audit
+// P6-12: it is the cache's own identity rule, and living here makes
+// it unit-testable with the rest of the cache contract.)
+export const catalogOwnerOf = (token: any): string | null => {
+  try {
+    // The token handed in is the XSTS web token: its claims sit at
+    // data.DisplayClaims (the same place WebApi.getClaims reads).
+    // Reading the Sisu shape (data.AuthorizationToken...) here made
+    // this return null for every real token.
+    const xui =
+      token &&
+      token.data &&
+      token.data.DisplayClaims &&
+      token.data.DisplayClaims.xui;
+    return (xui && xui[0] && (xui[0].uhs || xui[0].gtg)) || null;
+  } catch (e) {
+    return null;
+  }
+};
+
 // Only the fields the Cloud screen, TitleItem and TitleDetail actually
 // read are kept, which holds the cache to roughly a megabyte. `details`
 // is kept whole: the badge logic (programs / hasEntitlement /

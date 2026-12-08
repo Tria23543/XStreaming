@@ -26,7 +26,10 @@ import {
   emptySections,
   CATALOG_TTL_MS,
   projectTitle,
+  catalogOwnerOf,
 } from '../store/catalogCache';
+import CloudSectionRow from '../components/CloudSectionRow';
+import {genreLabel} from '../utils/catalog';
 import {debugFactory} from '../utils/debug';
 import {getLastAuthError} from '../utils/authError';
 import {useTranslation} from 'react-i18next';
@@ -38,90 +41,10 @@ const SIGL_LEAVING = '393f05bf-e596-4ef6-9487-6d4fa0eab987';
 const SIGL_MKB = '8fa264dd-124f-4af3-97e8-596fcdf4b486';
 const SIGL_TOUCH = '9c86f07a-f3e8-45ad-82a0-a1f759597059';
 
-// A stable per-account identity for the catalog cache, taken from the
-// web token's claims (user hash, falling back to gamertag). The cached
-// entitlement flags belong to one account; the cache records who
-// fetched it so a different account is never served the previous
-// account's library as its own.
-const catalogOwnerOf = token => {
-  try {
-    // The token handed in is the XSTS web token: its claims sit at
-    // data.DisplayClaims (the same place WebApi.getClaims reads).
-    // Reading the Sisu shape (data.AuthorizationToken...) here made
-    // this return null for every real token.
-    const xui =
-      token &&
-      token.data &&
-      token.data.DisplayClaims &&
-      token.data.DisplayClaims.xui;
-    return (xui && xui[0] && (xui[0].uhs || xui[0].gtg)) || null;
-  } catch (e) {
-    return null;
-  }
-};
-
-// P4-15 helper: localise a catalog genre/category string, falling
-// back to the raw string when i18next returns the key itself (no
-// translation for that category).
-const genreLabel = (t, cat) => {
-  const key = 'genre:' + cat;
-  const translated = t(key);
-  return translated === key ? cat : translated;
-};
-
-// P3-04: one memoised home-section row for the virtualised home
-// list. The horizontal inner list is unchanged; memoising the row
-// means a re-render of the screen does not rebuild every section.
-const SectionRow = React.memo(
-  ({title, data, hydrated, showAllLabel, onShowAll, onPressItem}) => {
-    if (!data || data.length === 0) {
-      return null;
-    }
-    return (
-      <View style={styles.section}>
-        <View style={styles.sectionHeader}>
-          <Text
-            variant="titleLarge"
-            style={styles.sectionTitle}
-            numberOfLines={1}
-            ellipsizeMode="tail">
-            {title}
-          </Text>
-          {hydrated && (
-            <Text variant="titleLarge" style={styles.sectionCount}>
-              {'(' + data.length + ')'}
-            </Text>
-          )}
-          <Text
-            style={styles.showAll}
-            onPress={onShowAll}
-            accessibilityRole="button"
-            hitSlop={{top: 10, bottom: 10, left: 10, right: 10}}>
-            {showAllLabel}
-          </Text>
-        </View>
-        <FlatList
-          horizontal
-          data={data.slice(0, 10)}
-          initialNumToRender={4}
-          maxToRenderPerBatch={4}
-          windowSize={3}
-          keyExtractor={(item, index) =>
-            (item.productId || item.ProductTitle || 'title') + '-' + index
-          }
-          showsHorizontalScrollIndicator={false}
-          renderItem={({item}) => {
-            return (
-              <View style={styles.rowItem}>
-                <TitleItem titleItem={item} onPress={onPressItem} />
-              </View>
-            );
-          }}
-        />
-      </View>
-    );
-  },
-);
+// catalogOwnerOf now lives in store/catalogCache (it is the cache's
+// identity rule), genreLabel in utils/catalog, and the memoised
+// home-section row in components/CloudSectionRow — all extracted
+// under audit P6-12; this file imports them below.
 
 function CloudScreen({navigation}) {
   const {t} = useTranslation();
@@ -1086,7 +1009,7 @@ function CloudScreen({navigation}) {
 
   const renderHomeSection = React.useCallback(
     ({item}) => (
-      <SectionRow
+      <CloudSectionRow
         title={item.title}
         data={item.data}
         hydrated={hydrated}
@@ -1427,46 +1350,10 @@ const styles = StyleSheet.create({
     paddingLeft: 10,
     paddingRight: 2,
   },
-  section: {
-    marginTop: 8,
-    marginBottom: 8,
-  },
-  sectionHeader: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    paddingLeft: 14,
-    paddingRight: 14,
-    paddingTop: 10,
-    paddingBottom: 4,
-  },
-  sectionTitle: {
-    fontWeight: 'bold',
-    // Take the available width and ellipsize, so a long title can no
-    // longer push "Show all" off the right edge of the screen.
-    flex: 1,
-    marginRight: 8,
-  },
-  sectionCount: {
-    fontWeight: 'bold',
-    // The count is its own element that never shrinks: when it was
-    // appended to the title string, a long title ("Included in your
-    // subscription") ellipsized the count itself away.
-    flexShrink: 0,
-    marginRight: 8,
-  },
   appbarCount: {
     fontWeight: 'bold',
     flexShrink: 0,
     marginRight: 12,
-  },
-  showAll: {
-    color: '#52B043',
-    fontWeight: 'bold',
-    flexShrink: 0,
-  },
-  rowItem: {
-    width: 175,
   },
 });
 
