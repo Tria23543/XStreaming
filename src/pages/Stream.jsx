@@ -35,6 +35,7 @@ import CustomVirtualGamepad from '../components/CustomVirtualGamepad';
 import PerfPanel from '../components/PerfPanel';
 import Display from '../components/Display';
 import {GAMEPAD_MAPING} from '../common';
+import {useSafeAreaInsets} from 'react-native-safe-area-context';
 
 const log = debugFactory('StreamScreen');
 
@@ -209,6 +210,55 @@ function StreamScreen({navigation, route}) {
 
   const controllerEventListener = React.useRef(undefined);
   const timer = React.useRef(undefined);
+  // P3-01: the last gamepad snapshot actually sent to the WebView.
+  // Both bridge kernels (native and web) share the sender below,
+  // which posts ONLY when a field changed, checked on a 16 ms
+  // interval (~60 Hz cap) instead of the old unconditional 4 ms
+  // (250 Hz) postMessage storm. Because the compare runs on the
+  // interval, a change is never dropped — it is sent on the first
+  // tick that sees it, at most 16 ms later.
+  const lastSentGpRef = React.useRef(null);
+  const startGamepadBridge = () => {
+    lastSentGpRef.current = null;
+    return setInterval(() => {
+      const snapshot = lastSentGpRef.current;
+      let changed = !snapshot;
+      if (!changed) {
+        for (const key of Object.keys(gpState)) {
+          if (gpState[key] !== snapshot[key]) {
+            changed = true;
+            break;
+          }
+        }
+      }
+      if (changed) {
+        const next = {...gpState};
+        lastSentGpRef.current = next;
+        postData2Webview('gamepad', next);
+      }
+    }, 16);
+  };
+  // P3-13: Nexus press timeouts, tracked so unmount can cancel them
+  // (they used to be bare setTimeout calls into module-level gpState).
+  const nexusTimersRef = React.useRef([]);
+  const scheduleNexusReset = ms => {
+    const id = setTimeout(() => {
+      gpState.Nexus = 0;
+      nexusTimersRef.current = nexusTimersRef.current.filter(t => t !== id);
+    }, ms);
+    nexusTimersRef.current.push(id);
+  };
+  // P3-10: latest performance stats live in a ref; state (which
+  // PerfPanel renders from) is mirrored at most every 500 ms so a
+  // stats message no longer reconciles the whole screen tree.
+  const performanceRef = React.useRef({});
+  const lastPerfMirrorRef = React.useRef(0);
+  // Same idea for connection state: repeated identical messages
+  // must not re-render; only a real transition updates state.
+  const connectStateRef = React.useRef('');
+  // P4-17: keep the quick-menu button out of the home-indicator /
+  // gesture corner on notched devices.
+  const insets = useSafeAreaInsets();
 
   React.useEffect(() => {
     const _settings = getSettings();
@@ -275,9 +325,9 @@ function StreamScreen({navigation, route}) {
         },
       );
 
-      timer.current = setInterval(() => {
-        postData2Webview('gamepad', gpState);
-      }, 4);
+      // P3-01: send-on-change bridge at a 16 ms cap (see
+      // startGamepadBridge), not an unconditional 4 ms interval.
+      timer.current = startGamepadBridge();
     }
 
     if (route.params?.sessionId) {
@@ -363,6 +413,15 @@ function StreamScreen({navigation, route}) {
         clearTimeout(restartTimer.current);
         restartTimer.current = null;
       }
+      // P3-13: the delayed button releases and Nexus resets are
+      // timers too — without this they fired briefly after unmount
+      // into module-level gpState.
+      Object.values(pressOutTimers.current || {}).forEach(id =>
+        clearTimeout(id),
+      );
+      pressOutTimers.current = {};
+      nexusTimersRef.current.forEach(id => clearTimeout(id));
+      nexusTimersRef.current = [];
       // Leaving without Disconnect must not orphan the session
       // server-side (the console slot stays busy until Microsoft's
       // timeout reaps it): stop the stream on the APIs this effect
@@ -386,6 +445,12 @@ function StreamScreen({navigation, route}) {
         exitFallbackTimer.current = null;
       }
     };
+    // startGamepadBridge is deliberately not a dependency: it only
+    // reads module-level gpState and posts through webviewRef, so
+    // the interval it returns must be created once per session
+    // setup, not restarted whenever the function identity changes
+    // (it is re-created on every render).
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     route.params?.sessionId,
     route.params?.streamType,
@@ -407,6 +472,27 @@ function StreamScreen({navigation, route}) {
   });
 
   const webviewRef = React.useRef(null);
+  // P3-10: stable WebView props. The injected object is memoised on
+  // [settings, streamType] so unrelated re-renders keep its identity
+  // (a fresh object per render makes the WebView treat it as new
+  // injected props), and onMessage is one stable callback that
+  // forwards to the latest handleWebviewMessage through a ref, so
+  // the handler can keep reading current state without the WebView
+  // prop changing identity every render.
+  const streamTypeParam = route.params?.streamType;
+  const injectedJavaScriptObject = React.useMemo(
+    () => ({
+      settings,
+      streamType: streamTypeParam,
+    }),
+    [settings, streamTypeParam],
+  );
+  const webviewMessageHandlerRef = React.useRef(null);
+  const handleWebviewMessageStable = React.useCallback(event => {
+    if (webviewMessageHandlerRef.current) {
+      webviewMessageHandlerRef.current(event);
+    }
+  }, []);
   const exitFallbackTimer = React.useRef(null);
   const finishExitTimer = React.useRef(null);
   const timeoutExitFallbackTimer = React.useRef(null);
@@ -651,10 +737,12 @@ function StreamScreen({navigation, route}) {
               text: t('Confirm'),
               style: 'default',
               onPress: () => {
-                if (isExiting) {
-                  return;
-                }
-                navigation.navigate('Home');
+                // P1-13: route through handleExit() (idempotent,
+                // stops the session, navigates with needRefresh)
+                // instead of a plain navigation that captured this
+                // render's stale isExiting and left the session
+                // unstopped.
+                handleExit();
               },
             },
           ]);
@@ -666,7 +754,12 @@ function StreamScreen({navigation, route}) {
       streamApi
         .sendSDPOffer(message)
         .then(sdpResponse => {
-          log.info('sdpResponse.exchangeResponse:', sdpResponse);
+          // P2-03: status only — the full SDP answer carries
+          // IP-bearing candidates and must not reach release logs.
+          log.info(
+            'sdpResponse received, exchangeResponse present:',
+            !!(sdpResponse && sdpResponse.exchangeResponse),
+          );
           const sdpDetails = JSON.parse(sdpResponse.exchangeResponse);
           postData2Webview('sendSDPOfferEnd', sdpDetails);
         })
@@ -692,7 +785,12 @@ function StreamScreen({navigation, route}) {
       streamApi
         .sendICECandidates(message)
         .then(candidates => {
-          log.info('Client - ICE Candidates:', JSON.stringify(candidates));
+          // P2-03: count only — ICE candidates carry local/public
+          // IPs and must not reach release logs.
+          log.info(
+            'Client - ICE Candidates count:',
+            Array.isArray(candidates) ? candidates.length : 0,
+          );
           postData2Webview('sendIceEnd', candidates);
         })
         .catch(e => {
@@ -716,12 +814,15 @@ function StreamScreen({navigation, route}) {
       streamApi
         .sendKeepalive()
         .then(result => {
-          log.info('StartStream keepalive:', JSON.stringify(result));
+          // P2-03: status only, no stringified payload.
+          log.info('StartStream keepalive done');
         })
         .catch(error => {
+          // P2-03: message only (the auth layer's rule) — never
+          // JSON.stringify a whole error object into the log.
           log.error(
-            'Failed to send keepalive. Error details:\n',
-            JSON.stringify(error),
+            'Failed to send keepalive. Error:',
+            (error && error.message) || String(error),
           );
         });
     }
@@ -782,6 +883,17 @@ function StreamScreen({navigation, route}) {
       );
     }
     if (type === 'deviceVibration') {
+      // P4-06: 'deviceVibration' is the phone-vibrate path, which
+      // is the 'Device' vibration_mode (see
+      // src/common/settings/gamepad.ts). Honour the enable switch
+      // and the mode RN-side instead of vibrating unconditionally
+      // and hoping the stream page picked the right message type.
+      if (settings.vibration === false) {
+        return;
+      }
+      if (settings.vibration_mode && settings.vibration_mode !== 'Device') {
+        return;
+      }
       const {rumbleData} = message || {};
       if (!rumbleData) {
         return;
@@ -793,6 +905,16 @@ function StreamScreen({navigation, route}) {
       }
     }
     if (type === 'nativeVibration') {
+      // P4-06: 'nativeVibration' is the native-gamepad rumble path,
+      // which is the 'Native' vibration_mode. Same gates as the
+      // device path above; rumble_intensity handling below is
+      // unchanged.
+      if (settings.vibration === false) {
+        return;
+      }
+      if (settings.vibration_mode && settings.vibration_mode !== 'Native') {
+        return;
+      }
       const {rumbleData} = message || {};
       if (!rumbleData) {
         return;
@@ -842,7 +964,11 @@ function StreamScreen({navigation, route}) {
       );
     }
     if (type === 'performance') {
-      const oldPerf = performance;
+      // P3-10: the latest stats live in the ref (the '--' carry-over
+      // below reads it, not state); state is mirrored at most every
+      // 500 ms so PerfPanel updates without reconciling the whole
+      // screen on every stats message.
+      const oldPerf = performanceRef.current;
       const perf = message;
       if (!perf || typeof perf !== 'object') {
         return;
@@ -864,10 +990,20 @@ function StreamScreen({navigation, route}) {
           perf.decode = oldPerf.decode;
         }
       }
-      setPerformance(perf);
+      performanceRef.current = perf;
+      const now = Date.now();
+      if (now - lastPerfMirrorRef.current >= 500) {
+        lastPerfMirrorRef.current = now;
+        setPerformance(perf);
+      }
     }
     if (type === 'connectionstate') {
-      setConnectState(message);
+      // P3-10: only a real transition updates state; a repeated
+      // identical connection message must not re-render the screen.
+      if (connectStateRef.current !== message) {
+        connectStateRef.current = message;
+        setConnectState(message);
+      }
       if (message === CONNECTED) {
         if (!connectedToastRef.current) {
           connectedToastRef.current = true;
@@ -905,6 +1041,10 @@ function StreamScreen({navigation, route}) {
       handleTimeoutExit();
     }
   };
+
+  // P3-10: publish the latest handler for the stable onMessage
+  // callback above (updated every render, identity never changes).
+  webviewMessageHandlerRef.current = handleWebviewMessage;
 
   const handleToggleWebviewPerformance = next => {
     // Take the target value explicitly: callers set state and toggle in the
@@ -944,15 +1084,21 @@ function StreamScreen({navigation, route}) {
   // zeroing — the old untracked timer fired anyway and released a
   // button the user was already holding again.
   const pressOutTimers = React.useRef({});
-  const handleButtonPressIn = name => {
+  // P3-02: these three handlers are wrapped in useCallback with
+  // empty deps — verified: they only mutate the module-level
+  // gpState and the pressOutTimers ref, and read no component
+  // state. Stable identities keep the (memoised) gamepad renderers
+  // and their gesture objects from being rebuilt on every Stream
+  // render.
+  const handleButtonPressIn = React.useCallback(name => {
     if (pressOutTimers.current[name]) {
       clearTimeout(pressOutTimers.current[name]);
       delete pressOutTimers.current[name];
     }
     gpState[name] = 1;
-  };
+  }, []);
 
-  const handleButtonPressOut = name => {
+  const handleButtonPressOut = React.useCallback(name => {
     if (pressOutTimers.current[name]) {
       clearTimeout(pressOutTimers.current[name]);
     }
@@ -960,10 +1106,10 @@ function StreamScreen({navigation, route}) {
       delete pressOutTimers.current[name];
       gpState[name] = 0;
     }, 50);
-  };
+  }, []);
 
   // Virtual gamepad move joystick
-  const handleStickMove = (id, data) => {
+  const handleStickMove = React.useCallback((id, data) => {
     // console.log('handleStickMove:', id, data);
     let leveledX = data.dist.x;
     let leveledY = data.dist.y;
@@ -984,7 +1130,7 @@ function StreamScreen({navigation, route}) {
       gpState.LeftThumbXAxis = Number(leveledX);
       gpState.LeftThumbYAxis = Number(-leveledY);
     }
-  };
+  }, []);
 
   const requestVirtualGamepad = () => {
     // Close
@@ -996,9 +1142,9 @@ function StreamScreen({navigation, route}) {
     } else {
       setShowVirtualGamepad(true);
       if (settings.gamepad_kernal !== 'Native') {
-        timer.current = setInterval(() => {
-          postData2Webview('gamepad', gpState);
-        }, 4);
+        // P3-01: same shared send-on-change bridge as the native
+        // kernel (16 ms cap), not a second unconditional interval.
+        timer.current = startGamepadBridge();
       }
     }
   };
@@ -1034,7 +1180,14 @@ function StreamScreen({navigation, route}) {
     foreground: true,
   };
 
-  const handleDisplayOptionsChange = React.useCallback(
+  // P3-11: display changes are split in two. Preview (fired on
+  // every slider drag tick) only posts to the WebView so the
+  // picture updates live — no MMKV write, no settings state churn.
+  // Commit (fired when the drag ends) persists as well.
+  const handleDisplayOptionsPreview = React.useCallback(options => {
+    postData2Webview('refreshVideo', options);
+  }, []);
+  const handleDisplayOptionsCommit = React.useCallback(
     options => {
       postData2Webview('refreshVideo', options);
       const next = {...settings, display_options: options};
@@ -1074,7 +1227,7 @@ function StreamScreen({navigation, route}) {
   return (
     <>
       {showPerformance && settings.gamepad_kernal === 'Native' && (
-        <PerfPanel performance={performance} />
+        <PerfPanel performance={performance} visible={showPerformance} />
       )}
 
       {renderVirtualGamepad()}
@@ -1090,7 +1243,8 @@ function StreamScreen({navigation, route}) {
             <Card.Content>
               <Display
                 options={settings.display_options}
-                onChange={handleDisplayOptionsChange}
+                onPreview={handleDisplayOptionsPreview}
+                onCommit={handleDisplayOptionsCommit}
               />
             </Card.Content>
           </Card>
@@ -1197,6 +1351,53 @@ function StreamScreen({navigation, route}) {
                     />
                   )}
 
+                  {/* P4-11: the ratio formats Settings offers (see
+                      src/common/settings/display.ts) were missing
+                      here, so a format chosen in Settings could not
+                      be re-selected in-stream. These write the same
+                      video_format values through handleSetAspect;
+                      'contain' keeps the picture undistorted while
+                      the stream page applies the ratio itself. */}
+                  {connectState === CONNECTED && (
+                    <List.Item
+                      title={t('Aspect ratio') + ': 16:10'}
+                      background={background}
+                      onPress={() => {
+                        handleSetAspect('16:10', 'contain');
+                      }}
+                    />
+                  )}
+
+                  {connectState === CONNECTED && (
+                    <List.Item
+                      title={t('Aspect ratio') + ': 18:9'}
+                      background={background}
+                      onPress={() => {
+                        handleSetAspect('18:9', 'contain');
+                      }}
+                    />
+                  )}
+
+                  {connectState === CONNECTED && (
+                    <List.Item
+                      title={t('Aspect ratio') + ': 21:9'}
+                      background={background}
+                      onPress={() => {
+                        handleSetAspect('21:9', 'contain');
+                      }}
+                    />
+                  )}
+
+                  {connectState === CONNECTED && (
+                    <List.Item
+                      title={t('Aspect ratio') + ': 4:3'}
+                      background={background}
+                      onPress={() => {
+                        handleSetAspect('4:3', 'contain');
+                      }}
+                    />
+                  )}
+
                   {connectState === CONNECTED && (
                     <List.Item
                       title={t('Resolution: 720P (next stream)')}
@@ -1255,9 +1456,9 @@ function StreamScreen({navigation, route}) {
                       background={background}
                       onPress={() => {
                         gpState.Nexus = 1;
-                        setTimeout(() => {
-                          gpState.Nexus = 0;
-                        }, 120);
+                        // P3-13: tracked in nexusTimersRef so the
+                        // unmount cleanup can cancel it.
+                        scheduleNexusReset(120);
                         handleCloseModal();
                       }}
                     />
@@ -1269,9 +1470,8 @@ function StreamScreen({navigation, route}) {
                         background={background}
                         onPress={() => {
                           gpState.Nexus = 1;
-                          setTimeout(() => {
-                            gpState.Nexus = 0;
-                          }, 1000);
+                          // P3-13: tracked, as above.
+                          scheduleNexusReset(1000);
                           handleCloseModal();
                         }}
                       />
@@ -1319,7 +1519,13 @@ function StreamScreen({navigation, route}) {
         </Modal>
       </Portal>
 
-      <View style={styles.quickMenu}>
+      {/* P4-17: offset by the safe-area insets so the button stays
+          out of the home-indicator / gesture corner. */}
+      <View
+        style={[
+          styles.quickMenu,
+          {right: 5 + insets.right, bottom: 5 + insets.bottom},
+        ]}>
         <IconButton
           icon="menu"
           size={28}
@@ -1354,13 +1560,8 @@ function StreamScreen({navigation, route}) {
             allowsFullscreenVideo={true}
             allowsInlineMediaPlayback={true}
             androidLayerType={'hardware'}
-            injectedJavaScriptObject={{
-              settings,
-              streamType: route.params?.streamType,
-            }}
-            onMessage={event => {
-              handleWebviewMessage(event);
-            }}
+            injectedJavaScriptObject={injectedJavaScriptObject}
+            onMessage={handleWebviewMessageStable}
             onError={syntheticEvent => {
               const {nativeEvent} = syntheticEvent;
               console.warn('WebView error: ', nativeEvent);

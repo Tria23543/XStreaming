@@ -338,4 +338,7 @@ const styles = StyleSheet.create({
   },
 });
 
-export default VirtualGamepad;
+// P3-02: memoised — with Stream's handlers now stable
+// (useCallback), React.memo keeps a Stream re-render from
+// reconciling every button/stick and rebuilding their gestures.
+export default React.memo(VirtualGamepad);

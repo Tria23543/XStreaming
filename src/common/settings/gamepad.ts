@@ -2,7 +2,9 @@ import i18next from '../../i18n';
 
 const {t} = i18next;
 
-const gamepad = [
+// P4-16: per-render factory — built with t() at call time, not
+// frozen at import time, so a language change applies on re-render.
+const buildMetas = () => [
   {
     name: 'gamepad_kernal',
     type: 'radio',
@@ -95,4 +97,4 @@ ${t("Device: Use Phone/Pad's vibrate")}`,
   },
 ];
 
-export default gamepad;
+export default buildMetas;

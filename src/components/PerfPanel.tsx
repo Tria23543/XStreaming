@@ -8,9 +8,13 @@ const {BatteryModule} = NativeModules;
 
 type Props = {
   performance: any;
+  // P3-16: whether the overlay is actually on screen. The battery
+  // poll only runs while visible — a hidden panel must not keep a
+  // 2-minute interval (and its state updates) alive.
+  visible?: boolean;
 };
 
-const PerfPanel: React.FC<Props> = ({performance = {}}) => {
+const PerfPanel: React.FC<Props> = ({performance = {}, visible = true}) => {
   const {t} = useTranslation();
   const settings = getSettings();
   const [battery, setBattery] = React.useState(-1);
@@ -19,6 +23,10 @@ const PerfPanel: React.FC<Props> = ({performance = {}}) => {
   const isHorizon = settings.performance_style;
 
   React.useEffect(() => {
+    // P3-16: no polling at all while the panel is not visible.
+    if (!visible) {
+      return;
+    }
     let mounted = true;
     const getBattery = () => {
       if (!BatteryModule?.getBatteryLevel) {
@@ -51,7 +59,7 @@ const PerfPanel: React.FC<Props> = ({performance = {}}) => {
       mounted = false;
       batteryInterval.current && clearInterval(batteryInterval.current);
     };
-  }, []);
+  }, [visible]);
 
   const renderBattery = (level: number) => {
     if (level < 0) {
@@ -165,4 +173,7 @@ const styles = StyleSheet.create({
   },
 });
 
-export default PerfPanel;
+// P3-16: memoised — Stream mirrors performance state at most
+// every 500 ms (P3-10), and memo keeps any other Stream re-render
+// from rebuilding this panel's stat blocks.
+export default React.memo(PerfPanel);

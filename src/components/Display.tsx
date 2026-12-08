@@ -6,7 +6,14 @@ import {useTranslation} from 'react-i18next';
 
 type Props = {
   options: any;
-  onChange: (value: any) => {};
+  // Legacy single-callback form (DisplaySettings page): used for
+  // both preview and commit when the split callbacks are absent.
+  onChange?: (value: any) => {};
+  // P3-11 split form (Stream): onPreview fires on every drag tick
+  // and must be side-effect-light (visual/postMessage only, NO
+  // persistence); onCommit fires when the drag ends and persists.
+  onPreview?: (value: any) => {};
+  onCommit?: (value: any) => {};
 };
 const defaultValue = {
   sharpness: 5,
@@ -15,7 +22,7 @@ const defaultValue = {
   brightness: 100,
 };
 
-const Display: React.FC<Props> = ({options, onChange}) => {
+const Display: React.FC<Props> = ({options, onChange, onPreview, onCommit}) => {
   const {t} = useTranslation();
   const [innerOptions, setInnerOptions] = React.useState<any>(defaultValue);
 
@@ -50,10 +57,27 @@ const Display: React.FC<Props> = ({options, onChange}) => {
 
   // Always build a new object: mutating state in place and passing the
   // same reference to onChange lets callers persist a stale snapshot.
+  // P3-11: a drag tick is a PREVIEW — local state (kept here so the
+  // thumb stays smooth) plus the preview callback only. Persistence
+  // happens in handleCommit, on sliding-complete / discrete steps.
   const handleValChange = (key: string, value: string | number) => {
     const next = {...innerOptions, [key]: value};
     setInnerOptions(next);
-    onChange && onChange(next);
+    if (onPreview) {
+      onPreview(next);
+    } else if (onChange) {
+      onChange(next);
+    }
+  };
+
+  const handleCommit = (key: string, value: string | number) => {
+    const next = {...innerOptions, [key]: value};
+    setInnerOptions(next);
+    if (onCommit) {
+      onCommit(next);
+    } else if (onChange) {
+      onChange(next);
+    }
   };
 
   const step = (key: string, delta: number, min: number, max: number) => {
@@ -69,7 +93,9 @@ const Display: React.FC<Props> = ({options, onChange}) => {
       next = current < max ? max : current;
     }
     if (next !== current) {
-      handleValChange(key, next);
+      // A step tap is a finished, discrete change — commit it
+      // (persist) rather than leaving it as an unpersisted preview.
+      handleCommit(key, next);
     }
   };
 
@@ -107,6 +133,9 @@ const Display: React.FC<Props> = ({options, onChange}) => {
           onValueChange={val => {
             handleValChange('sharpness', val);
           }}
+          onSlidingComplete={val => {
+            handleCommit('sharpness', val);
+          }}
           lowerLimit={0}
           minimumTrackTintColor="#107C10"
           maximumTrackTintColor="grey"
@@ -140,6 +169,9 @@ const Display: React.FC<Props> = ({options, onChange}) => {
           step={10}
           onValueChange={val => {
             handleValChange('saturation', val);
+          }}
+          onSlidingComplete={val => {
+            handleCommit('saturation', val);
           }}
           lowerLimit={50}
           minimumTrackTintColor="#107C10"
@@ -175,6 +207,9 @@ const Display: React.FC<Props> = ({options, onChange}) => {
           onValueChange={val => {
             handleValChange('contrast', val);
           }}
+          onSlidingComplete={val => {
+            handleCommit('contrast', val);
+          }}
           lowerLimit={50}
           minimumTrackTintColor="#107C10"
           maximumTrackTintColor="grey"
@@ -208,6 +243,9 @@ const Display: React.FC<Props> = ({options, onChange}) => {
           step={10}
           onValueChange={val => {
             handleValChange('brightness', val);
+          }}
+          onSlidingComplete={val => {
+            handleCommit('brightness', val);
           }}
           lowerLimit={50}
           minimumTrackTintColor="#107C10"

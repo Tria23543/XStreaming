@@ -20,6 +20,12 @@ export default class XcloudApi {
     this.type = type; // home | cloud
     this.authentication = authentication;
     this.isStoped = false;
+    // P3-14: the pending poll timers of waitState/checkIceResponse,
+    // stored on the instance so stopStream() can cancel them — a
+    // stopped session must not fire one more state/ICE GET from a
+    // timer that was armed before the stop.
+    this._waitStateTimer = null;
+    this._iceTimer = null;
   }
 
   startSession(consoleId, resolution) {
@@ -204,7 +210,9 @@ export default class XcloudApi {
                   'Streaming failed: timed out waiting for the session to become ready',
                 );
               } else {
-                setTimeout(() => {
+                // P3-14: timer id stored so stopStream can cancel.
+                this._waitStateTimer = setTimeout(() => {
+                  this._waitStateTimer = null;
                   // Continue
                   this.waitState(attempts + 1)
                     .then(state => {
@@ -217,6 +225,19 @@ export default class XcloudApi {
               }
               break;
             case 'ReadyToConnect':
+              // P1-12: this branch dereferences this.authentication
+              // below. Cloud constructs an XcloudApi with no
+              // authentication, so state the requirement and reject
+              // (which rejects startSession) instead of throwing
+              // inside a timer with no path that settles the caller.
+              if (!this.authentication || !this.authentication._xal) {
+                reject(
+                  new Error(
+                    'Streaming failed: authentication is required to complete the ReadyToConnect handshake',
+                  ),
+                );
+                break;
+              }
               if (this.isStoped) {
                 reject('');
                 break;
@@ -234,7 +255,9 @@ export default class XcloudApi {
               // the provisioning branch uses: recursing immediately
               // would fire up to 180 back-to-back MSAL refresh-token
               // exchanges as fast as the network allows.
-              setTimeout(() => {
+              // P3-14: timer id stored so stopStream can cancel.
+              this._waitStateTimer = setTimeout(() => {
+                this._waitStateTimer = null;
                 this.authentication._xal
                   .getMsalToken(this.authentication._tokenStore)
                   .then(msalToken => {
@@ -407,7 +430,14 @@ export default class XcloudApi {
         })
         .then(iceResponse => {
           const iceResult = iceResponse.data;
-          log.info('[checkIceResponse] res:', iceResult);
+          // P2-03: ICE candidates carry IP addresses — log only
+          // whether any arrived, never the payload itself.
+          log.info(
+            '[checkIceResponse] candidates present:',
+            iceResult !== '' &&
+              iceResult !== null &&
+              iceResult !== undefined,
+          );
 
           if (iceResult === '') {
             if (this.isStoped) {
@@ -425,7 +455,9 @@ export default class XcloudApi {
               );
               return;
             }
-            setTimeout(() => {
+            // P3-14: timer id stored so stopStream can cancel.
+            this._iceTimer = setTimeout(() => {
+              this._iceTimer = null;
               // Continue check
               this.checkIceResponse(attempts + 1)
                 .then(state => {
@@ -665,6 +697,16 @@ export default class XcloudApi {
   stopStream() {
     return new Promise((resolve, reject) => {
       this.isStoped = true;
+      // P3-14: cancel any pending waitState/checkIceResponse poll
+      // so a stopped session fires no further state/ICE GET.
+      if (this._waitStateTimer) {
+        clearTimeout(this._waitStateTimer);
+        this._waitStateTimer = null;
+      }
+      if (this._iceTimer) {
+        clearTimeout(this._iceTimer);
+        this._iceTimer = null;
+      }
       if (!this.sessionId) {
         resolve();
         return;
@@ -729,12 +771,19 @@ export default class XcloudApi {
     });
   }
 
-  getGamePassProducts(titles, onProgress) {
+  // P5-19: the optional trailing `signal` (AbortSignal) lets the
+  // caller (Cloud's effect AbortController) stop the remaining
+  // chunk work on unmount/token change. It is checked between
+  // batches; on abort the promise resolves quietly with whatever
+  // was hydrated so far — Cloud's existing discard logic decides
+  // whether that (stale) result is applied, exactly as it does for
+  // a completed-but-superseded fetch.
+  getGamePassProducts(titles, onProgress, signal) {
     return new Promise((resolve, reject) => {
       const productIdQueue = [];
       const v2TitleMap = {};
       if (!Array.isArray(titles)) {
-        log.info('[getGamePassProducts] error titles is not a array:', titles);
+        log.info('[getGamePassProducts] error titles is not a array');
         resolve([]);
         return;
       }
@@ -745,92 +794,119 @@ export default class XcloudApi {
         }
       });
 
-      // Get officialTitles
-      this.getOfficialTitles().then(async officialTitles => {
-        // Fix: v2/titles API can not get full games
-        const safeOfficialTitles = Array.isArray(officialTitles)
-          ? officialTitles
-          : [];
-        const mergeProductIds = [
-          ...new Set([...productIdQueue, ...safeOfficialTitles]),
-        ];
-        // Hydrate in chunks of 200, fetched in parallel batches of 4,
-        // reporting progress after each batch so the library screen can
-        // fill in progressively. A chunk that fails is retried once; a
-        // chunk that fails twice is skipped and hydration continues with
-        // the rest instead of failing the whole library.
-        const mergedById = {};
-        const CHUNK_SIZE = 200;
-        const BATCH_SIZE = 4;
-        const chunks = [];
-        for (let i = 0; i < mergeProductIds.length; i += CHUNK_SIZE) {
-          chunks.push(mergeProductIds.slice(i, i + CHUNK_SIZE));
-        }
-        const fetchChunk = async chunk => {
-          let lastError = null;
-          for (let attempt = 0; attempt < 2; attempt++) {
-            try {
-              const res = await http.post(
-                'https://catalog.gamepass.com/v3/products?market=US&language=en-US&hydration=RemoteLowJade0',
-                {
-                  Products: chunk,
+      // P3-12.5: official titles are only a merge supplement, so
+      // hydration no longer WAITS for them. The official-titles
+      // fetch starts now, in parallel, and hydration of the v2
+      // titles begins immediately; the official ids are merged in
+      // when they arrive (after the primary hydration — see the
+      // merge step below), instead of gating the whole catalogue
+      // behind a remote jsdelivr fetch with a 30 s timeout.
+      const officialTitlesPromise = this.getOfficialTitles();
+
+      // Hydrate in chunks of 200, fetched in parallel batches of 4,
+      // reporting progress after each batch so the library screen can
+      // fill in progressively. A chunk that fails is retried once; a
+      // chunk that fails twice is skipped and hydration continues with
+      // the rest instead of failing the whole library.
+      const mergedById = {};
+      const CHUNK_SIZE = 200;
+      const BATCH_SIZE = 4;
+      const fetchChunk = async chunk => {
+        let lastError = null;
+        for (let attempt = 0; attempt < 2; attempt++) {
+          try {
+            const res = await http.post(
+              'https://catalog.gamepass.com/v3/products?market=US&language=en-US&hydration=RemoteLowJade0',
+              {
+                Products: chunk,
+              },
+              {
+                headers: {
+                  Accept: 'application/json',
+                  'Content-Type': 'application/json',
+                  'ms-cv': 0,
+                  'calling-app-name': 'Xbox Cloud Gaming Web',
+                  'calling-app-version': '24.17.63',
                 },
-                {
-                  headers: {
-                    Accept: 'application/json',
-                    'Content-Type': 'application/json',
-                    'ms-cv': 0,
-                    'calling-app-name': 'Xbox Cloud Gaming Web',
-                    'calling-app-version': '24.17.63',
-                  },
-                },
-              );
-              return res;
-            } catch (e) {
-              lastError = e;
-            }
-          }
-          throw lastError;
-        };
-        try {
-          for (let b = 0; b < chunks.length; b += BATCH_SIZE) {
-            const batch = chunks.slice(b, b + BATCH_SIZE);
-            const results = await Promise.all(
-              batch.map(chunk =>
-                fetchChunk(chunk).catch(e => {
-                  log.info(
-                    'getGamePassProducts chunk failed twice, skipping:',
-                    (e && e.message) || e,
-                  );
-                  return null;
-                }),
-              ),
+              },
             );
-            for (const res of results) {
-              if (res && res.data && res.data.Products) {
-                const products = res.data.Products;
-                for (const key in products) {
-                  if (v2TitleMap[key]) {
-                    mergedById[key] = {
-                      productId: key,
-                      ...products[key],
-                      ...v2TitleMap[key],
-                    };
-                  } else {
-                    mergedById[key] = {
-                      productId: key,
-                      ...products[key],
-                    };
-                  }
+            return res;
+          } catch (e) {
+            lastError = e;
+          }
+        }
+        throw lastError;
+      };
+      const hydrateIds = async (ids, reportProgress) => {
+        const chunks = [];
+        for (let i = 0; i < ids.length; i += CHUNK_SIZE) {
+          chunks.push(ids.slice(i, i + CHUNK_SIZE));
+        }
+        for (let b = 0; b < chunks.length; b += BATCH_SIZE) {
+          // P5-19: stop quietly between batches once aborted.
+          if (signal && signal.aborted) {
+            return false;
+          }
+          const batch = chunks.slice(b, b + BATCH_SIZE);
+          const results = await Promise.all(
+            batch.map(chunk =>
+              fetchChunk(chunk).catch(e => {
+                log.info(
+                  'getGamePassProducts chunk failed twice, skipping:',
+                  (e && e.message) || e,
+                );
+                return null;
+              }),
+            ),
+          );
+          for (const res of results) {
+            if (res && res.data && res.data.Products) {
+              const products = res.data.Products;
+              for (const key in products) {
+                if (v2TitleMap[key]) {
+                  mergedById[key] = {
+                    productId: key,
+                    ...products[key],
+                    ...v2TitleMap[key],
+                  };
+                } else {
+                  mergedById[key] = {
+                    productId: key,
+                    ...products[key],
+                  };
                 }
               }
             }
-            if (onProgress) {
-              const partial = Object.values(mergedById);
-              partial.sort((a, b) =>
-                (a.ProductTitle || '').localeCompare(b.ProductTitle || ''),
-              );
-              onProgress(partial);
+          }
+          if (reportProgress && onProgress) {
+            // P3-07: progressive batches are delivered UNSORTED —
+            // the one and only sort happens at the end, instead of
+            // a full sort (and the re-renders it caused) per batch.
+            onProgress(Object.values(mergedById));
+          }
+        }
+        return true;
+      };
+
+      (async () => {
+        try {
+          // Primary hydration first (the first-paint path): it does
+          // not wait for the official titles at all.
+          const completed = await hydrateIds(productIdQueue, true);
+          if (completed && !(signal && signal.aborted)) {
+            // Merge-on-arrival for the official supplement: the
+            // fetch has been running in parallel since the top of
+            // this method, so by now it has normally resolved; only
+            // ids the v2 list did not already cover are hydrated.
+            const officialTitles = await officialTitlesPromise;
+            const safeOfficialTitles = Array.isArray(officialTitles)
+              ? officialTitles
+              : [];
+            const extraIds = safeOfficialTitles.filter(
+              id => !mergedById[id] && !v2TitleMap[id],
+            );
+            if (extraIds.length > 0) {
+              await hydrateIds(extraIds, false);
             }
           }
         } catch (e) {
@@ -838,24 +914,36 @@ export default class XcloudApi {
           reject(e);
           return;
         }
+        // P3-07: the single, final sort.
         const mergedTitles = Object.values(mergedById);
         mergedTitles.sort((a, b) =>
           (a.ProductTitle || '').localeCompare(b.ProductTitle || ''),
         );
         resolve(mergedTitles);
-      });
+      })();
     });
   }
 
   // Get all games of XGPU
-  getTitles() {
+  // P5-19: optional trailing `signal` (AbortSignal) from the
+  // caller's effect; it is passed through to axios so an aborted
+  // fetch stops at the network layer, and an already-aborted
+  // signal resolves [] — this method's existing failure shape,
+  // which Cloud already treats as a load failure and discards /
+  // retries through its normal paths.
+  getTitles(signal) {
     return new Promise((resolve, reject) => {
+      if (signal && signal.aborted) {
+        resolve([]);
+        return;
+      }
       http
         .get(`${this.host}/v2/titles`, {
           headers: {
             'Content-Type': 'application/json',
             Authorization: 'Bearer ' + this.gsToken,
           },
+          signal: signal || undefined,
         })
         .then(res => {
           resolve(res.data);
@@ -868,11 +956,13 @@ export default class XcloudApi {
   }
 
   // Get recently add games of XGPU
-  getNewTitles() {
+  // P5-19: optional `signal` (AbortSignal), as in getTitles.
+  getNewTitles(signal) {
     return new Promise((resolve, reject) => {
       http
         .get(
           'https://catalog.gamepass.com/sigls/v2?id=f13cf6b4-57e6-4459-89df-6aec18cf0538&market=US&language=en-US',
+          {signal: signal || undefined},
         )
         .then(res => {
           resolve(res.data);
@@ -888,13 +978,15 @@ export default class XcloudApi {
 
   // Get a curated catalog gallery list (same gallery system xbox.com/play
   // uses for Popular, Leaving soon, Mouse and keyboard, ...)
-  getSiglTitles(siglId) {
+  // P5-19: optional trailing `signal` (AbortSignal), as in getTitles.
+  getSiglTitles(siglId, signal) {
     return new Promise((resolve, reject) => {
       http
         .get(
           'https://catalog.gamepass.com/sigls/v2?id=' +
             siglId +
             '&market=US&language=en-US',
+          {signal: signal || undefined},
         )
         .then(res => {
           resolve(res.data);
@@ -909,7 +1001,8 @@ export default class XcloudApi {
   }
 
   // Get recently play games of user
-  getRecentTitles() {
+  // P5-19: optional `signal` (AbortSignal), as in getTitles.
+  getRecentTitles(signal) {
     return new Promise((resolve, reject) => {
       http
         .get(`${this.host}/v2/titles/mru?mr=25`, {
@@ -917,6 +1010,7 @@ export default class XcloudApi {
             'Content-Type': 'application/json',
             Authorization: 'Bearer ' + this.gsToken,
           },
+          signal: signal || undefined,
         })
         .then(res => {
           // log.info('getRecentTitles res:', res.data);
