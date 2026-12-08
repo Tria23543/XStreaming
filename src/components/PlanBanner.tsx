@@ -1,10 +1,14 @@
 import React from 'react';
 import {StyleSheet, View, Pressable, Alert} from 'react-native';
-import {Text} from 'react-native-paper';
+import {Text, useTheme} from 'react-native-paper';
 import {useTranslation} from 'react-i18next';
 import {useSelector} from 'react-redux';
 import WebApi, {PlanAttemptDiagnostic} from '../web';
 import {PlanResult} from '../subscription/plan';
+import {
+  getCachedPlan,
+  getOrFetchPlan,
+} from '../subscription/planCache';
 import {debugFactory} from '../utils/debug';
 
 const log = debugFactory('PlanBanner');
@@ -17,6 +21,14 @@ type Props = {
   webToken: any;
 };
 
+// The uhs of a web token — the account identity the shared plan
+// cache is keyed by, extracted exactly the way WebApi reads it
+// (DisplayClaims.xui[0].uhs). Null when the token is not ready.
+function tokenUhs(token: any): string | null {
+  const uhs = token?.data?.DisplayClaims?.xui?.[0]?.uhs;
+  return typeof uhs === 'string' && uhs.length > 0 ? uhs : null;
+}
+
 // The approved Game Pass plan banner: green when a plan is active
 // ("Game Pass Ultimate • Active" / "Ends 13 Dec 2026 • 6 days
 // left"), red when a successfully parsed entitlements response shows
@@ -26,9 +38,7 @@ type Props = {
 //
 // v6.3.12 behaviour change: when the check itself fails ('unknown'),
 // a small neutral grey banner now shows instead of nothing —
-// "Game Pass plan" / "Couldn't check • Tap to retry". Tapping it
-// opens the attempt diagnostics (variant, status, response shape —
-// never tokens, headers or response values) with a Retry button.
+// "Game Pass plan" / "Couldn't check • Tap to retry".
 //
 // v6.3.15: the check authorizes with a marketplace-RP XSTS token
 // minted through the shared Authentication instance (emerald's
@@ -42,8 +52,22 @@ type Props = {
 // entry keys = public productIds, first entry's field NAMES —
 // never values) so any remaining surprise is visible in one
 // screenshot.
+//
+// v6.3.17 (audit P1-02 + P3-12.3, P4-07, P4-02): the fetch is owned
+// by the shared planCache, keyed by the token's uhs with a 1-hour
+// TTL and single-flight across instances — the Cloud and Settings
+// banners share one check instead of duplicating the mint + emerald
+// attempts, and a cached result renders immediately with no
+// flicker. Tapping the 'unknown' banner now RETRIES directly (as
+// its label promises); the attempt diagnostics moved to long-press.
+// Colours come from the Paper theme (dark/light variants of the
+// same green/red/grey hues), and the tappable banner carries a
+// button role and label for screen readers. The diagnostics text is
+// scrubbed at storage time in the web layer (P2-05), so the Alert
+// below only ever renders safe text.
 const PlanBanner: React.FC<Props> = ({webToken}) => {
   const {t} = useTranslation();
+  const theme = useTheme();
   // The shared Authentication instance (redux, set at sign-in):
   // it owns the Xal machinery that mints the marketplace token
   // the entitlements check needs (v6.3.15). Read fresh on every
@@ -61,8 +85,12 @@ const PlanBanner: React.FC<Props> = ({webToken}) => {
   const fetchTokenRef = React.useRef<any>(null);
 
   const runFetch = React.useCallback(
-    (token: any) => {
-      if (fetchInFlightRef.current && fetchTokenRef.current === token) {
+    (token: any, force: boolean = false) => {
+      if (!force && fetchInFlightRef.current && fetchTokenRef.current === token) {
+        return;
+      }
+      const uhs = tokenUhs(token);
+      if (!uhs) {
         return;
       }
       fetchInFlightRef.current = true;
@@ -76,9 +104,19 @@ const PlanBanner: React.FC<Props> = ({webToken}) => {
         typeof authentication.getMarketplaceToken === 'function'
           ? () => authentication.getMarketplaceToken()
           : undefined;
-      const webApi = new WebApi(token, marketplaceTokenProvider);
-      webApi
-        .getSubscriptionPlanWithDiagnostics()
+      // Single-flight across banner instances lives in planCache:
+      // if the other mounted banner is already fetching for this
+      // uhs, this call joins its promise instead of fetching again.
+      // A forced retry bypasses the cache and any in-flight fetch
+      // and refreshes the cache with its result.
+      getOrFetchPlan(
+        uhs,
+        () => {
+          const webApi = new WebApi(token, marketplaceTokenProvider);
+          return webApi.getSubscriptionPlanWithDiagnostics();
+        },
+        {force},
+      )
         .then(outcome => {
           if (fetchTokenRef.current === token) {
             setPlan(outcome.result);
@@ -111,6 +149,19 @@ const PlanBanner: React.FC<Props> = ({webToken}) => {
       setDiagnostics([]);
       return undefined;
     }
+    // Shared-cache hit (P1-02 + P3-12.3): a result for THIS
+    // account's uhs renders immediately — no fetch, and crucially
+    // no setPlan(null) flicker while a same-account token object
+    // is swapped in by a re-check.
+    const uhs = tokenUhs(webToken);
+    if (uhs) {
+      const cached = getCachedPlan(uhs);
+      if (cached) {
+        setPlan(cached.result);
+        setDiagnostics(cached.diagnostics || []);
+        return undefined;
+      }
+    }
     // A new token means any plan on screen belongs to the previous
     // account: clear it before fetching the new account's.
     setPlan(null);
@@ -119,7 +170,19 @@ const PlanBanner: React.FC<Props> = ({webToken}) => {
     return undefined;
   }, [webToken, runFetch]);
 
-  const handleUnknownPress = React.useCallback(() => {
+  // Tap on the 'unknown' banner = retry, directly (P4-07): a
+  // forced refetch that bypasses and refreshes the shared cache,
+  // with the banner's existing loading state while it runs.
+  const handleRetry = React.useCallback(() => {
+    if (webToken && webToken.data && webToken.data.Token) {
+      runFetch(webToken, true);
+    }
+  }, [webToken, runFetch]);
+
+  // The attempt diagnostics (variant, status, response shape —
+  // never tokens, headers or response values) live behind a
+  // long-press now that tap means retry (P4-07).
+  const handleShowDiagnostics = React.useCallback(() => {
     const lines =
       diagnostics.length > 0
         ? diagnostics.map(d => {
@@ -203,30 +266,50 @@ const PlanBanner: React.FC<Props> = ({webToken}) => {
           })
         : ['No check attempts were recorded.'];
     Alert.alert(t('Game Pass plan'), lines.join('\n'), [
-      {
-        text: t('Retry'),
-        onPress: () => {
-          if (webToken && webToken.data && webToken.data.Token) {
-            runFetch(webToken);
-          }
-        },
-      },
       {text: t('Cancel'), style: 'cancel'},
     ]);
-  }, [diagnostics, t, webToken, runFetch]);
+  }, [diagnostics, t]);
 
   if (!plan) {
     return null;
   }
 
+  // Theme-aware variants of the established palette (P4-07): the
+  // dark theme keeps the original deep green/red/grey with white
+  // text; the light theme keeps the same hues as pale tints with
+  // dark text, instead of the old hardcoded dark colours in both.
+  const palette = theme.dark
+    ? {
+        active: {backgroundColor: '#123d12', borderColor: '#2e7d2e'},
+        none: {backgroundColor: '#3a1d1d', borderColor: '#8a3a3a'},
+        unknown: {backgroundColor: '#2c2c30', borderColor: '#55555c'},
+        text: '#ffffff',
+      }
+    : {
+        active: {backgroundColor: '#dff0dd', borderColor: '#2e7d2e'},
+        none: {backgroundColor: '#f6e3e3', borderColor: '#8a3a3a'},
+        unknown: {backgroundColor: '#e9e9ed', borderColor: '#55555c'},
+        text: '#1c1c1f',
+      };
+
   if (plan.kind === 'unknown') {
     return (
-      <Pressable onPress={handleUnknownPress}>
-        <View style={[styles.banner, styles.bannerUnknown]}>
-          <Text style={styles.title} numberOfLines={2}>
+      <Pressable
+        onPress={handleRetry}
+        onLongPress={handleShowDiagnostics}
+        accessibilityRole="button"
+        accessibilityLabel={
+          t('Game Pass plan') +
+          '. ' +
+          t("Couldn't check") +
+          '. ' +
+          t('Tap to retry')
+        }>
+        <View style={[styles.banner, palette.unknown]}>
+          <Text style={[styles.title, {color: palette.text}]} numberOfLines={2}>
             {t('Game Pass plan')}
           </Text>
-          <Text style={styles.sub} numberOfLines={2}>
+          <Text style={[styles.sub, {color: palette.text}]} numberOfLines={2}>
             {checking
               ? t('Loading...')
               : t("Couldn't check") + ' • ' + t('Tap to retry')}
@@ -251,12 +334,12 @@ const PlanBanner: React.FC<Props> = ({webToken}) => {
       }
     }
     return (
-      <View style={[styles.banner, styles.bannerActive]}>
-        <Text style={styles.title} numberOfLines={2}>
+      <View style={[styles.banner, palette.active]}>
+        <Text style={[styles.title, {color: palette.text}]} numberOfLines={2}>
           {plan.planName + ' • ' + t('Active')}
         </Text>
         {parts.length > 0 && (
-          <Text style={styles.sub} numberOfLines={2}>
+          <Text style={[styles.sub, {color: palette.text}]} numberOfLines={2}>
             {parts.join(' • ')}
           </Text>
         )}
@@ -266,11 +349,11 @@ const PlanBanner: React.FC<Props> = ({webToken}) => {
 
   // kind === 'none': a parsed response with no active known plan.
   return (
-    <View style={[styles.banner, styles.bannerNone]}>
-      <Text style={styles.title} numberOfLines={2}>
+    <View style={[styles.banner, palette.none]}>
+      <Text style={[styles.title, {color: palette.text}]} numberOfLines={2}>
         {t('No active Game Pass plan')}
       </Text>
-      <Text style={styles.sub} numberOfLines={2}>
+      <Text style={[styles.sub, {color: palette.text}]} numberOfLines={2}>
         {t('Not subscribed')}
         {plan.lastPlanName
           ? ' • ' + t('Last plan') + ': ' + plan.lastPlanName
@@ -290,25 +373,11 @@ const styles = StyleSheet.create({
     paddingHorizontal: 14,
     borderWidth: 1,
   },
-  bannerActive: {
-    backgroundColor: '#123d12',
-    borderColor: '#2e7d2e',
-  },
-  bannerNone: {
-    backgroundColor: '#3a1d1d',
-    borderColor: '#8a3a3a',
-  },
-  bannerUnknown: {
-    backgroundColor: '#2c2c30',
-    borderColor: '#55555c',
-  },
   title: {
-    color: '#ffffff',
     fontSize: 16,
     fontWeight: '700',
   },
   sub: {
-    color: '#ffffff',
     fontSize: 13,
     opacity: 0.9,
     marginTop: 3,

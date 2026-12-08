@@ -3,6 +3,7 @@ import XstsToken from '../tokens/xststoken';
 import Http from '../utils/http';
 import {getSettings} from '../store/settingStore';
 import {debugFactory} from '../utils/debug';
+import {scrubSensitiveText, containsSensitiveText} from '../utils/scrub';
 import {
   parseSubscriptionPlan,
   extractEntitlements,
@@ -35,7 +36,16 @@ export type PlanAttemptDiagnostic = {
   // varies exactly this, so each line names it. Null on the MINT
   // diagnostic line, which is not an emerald attempt.
   token: string | null;
-  outcome: 'parsed' | 'unparseable' | 'http-error' | 'network-error';
+  // 'parsed-diagnostic' (v6.3.17, P5-10): the {} control attempt (C)
+  // returned a parseable response. It is recorded for diagnostics
+  // ONLY — a control request must never decide the plan result, so
+  // its outcome is named separately from a real 'parsed'.
+  outcome:
+    | 'parsed'
+    | 'parsed-diagnostic'
+    | 'unparseable'
+    | 'http-error'
+    | 'network-error';
   status: number | null;
   message: string | null;
   topType: string;
@@ -57,6 +67,34 @@ export type SubscriptionPlanOutcome = {
 };
 
 const log = debugFactory('web/index.ts');
+
+// The Http wrapper's single contract (v6.3.17, P1-05/P5-02): HTTP
+// failures RESOLVE as {statuscode, headers, body, message} instead
+// of rejecting. The WebApi methods below predate that contract —
+// their callers expect non-2xx to arrive via .catch — so each one
+// runs its resolved value through this guard, which re-creates the
+// rejection (an Error carrying the status) for a statuscode object
+// and passes real data through untouched.
+function throwIfStatuscode(res: any): any {
+  if (
+    res &&
+    typeof res === 'object' &&
+    !Array.isArray(res) &&
+    (res as any).statuscode !== undefined
+  ) {
+    const err: any = new Error(
+      typeof (res as any).message === 'string'
+        ? (res as any).message
+        : 'HTTP ' + (res as any).statuscode,
+    );
+    err.statuscode = (res as any).statuscode;
+    err.status = (res as any).statuscode;
+    err.headers = (res as any).headers;
+    err.body = (res as any).body;
+    throw err;
+  }
+  return res;
+}
 
 // A Microsoft correlation vector (ms-cv) in the format emerald's
 // sibling endpoints send, e.g. "74MfNOYt08eu9y3zHzzlGm.10": a
@@ -160,36 +198,41 @@ export default class WebApi {
       linkedXboxId: consoleId,
     };
 
-    return new Promise((resolve, reject) => {
-      http
-        .post(
-          'xccs.xboxlive.com',
-          '/commands',
-          {
-            Authorization:
-              this.getAuthHeader(),
-            'Accept-Language': 'en-US',
-            skillplatform: 'RemoteManagement',
-            'x-xbl-contract-version': '4',
-            'x-xbl-client-name': 'XboxApp',
-            'x-xbl-client-type': 'UWA',
-            'x-xbl-client-version': '39.39.22001.0',
-          },
-          postParams,
-        )
-        .then((res: any) => {
-          log.info('[sendCommand] /commands/ response:', JSON.stringify(res));
-          if (res.result) {
-            resolve(res.result);
-          } else {
-            resolve([]);
-          }
-        })
-        .catch(e => {
-          log.error('[sendCommand] error:', e?.message || e);
-          reject(e);
-        });
-    });
+    // No hand-built Promise wrapper (audit P5-01): returning the
+    // http chain directly means a throw inside the success callback
+    // rejects the caller's promise instead of hanging it forever.
+    return http
+      .post(
+        'xccs.xboxlive.com',
+        '/commands',
+        {
+          Authorization:
+            this.getAuthHeader(),
+          'Accept-Language': 'en-US',
+          skillplatform: 'RemoteManagement',
+          'x-xbl-contract-version': '4',
+          'x-xbl-client-name': 'XboxApp',
+          'x-xbl-client-type': 'UWA',
+          'x-xbl-client-version': '39.39.22001.0',
+        },
+        postParams,
+      )
+      .then((res: any) => {
+        // Count only, never the full response (audit P2-03).
+        log.info(
+          '[sendCommand] /commands/ responded, hasResult:',
+          res && res.result ? 'yes' : 'no',
+        );
+        throwIfStatuscode(res);
+        if (res.result) {
+          return res.result;
+        }
+        return [];
+      })
+      .catch(e => {
+        log.error('[sendCommand] error:', e?.message || e);
+        throw e;
+      });
   }
 
   powerOn(consoleId: string) {
@@ -210,9 +253,11 @@ export default class WebApi {
 
   getConsoleStatus(consoleId: string) {
     const http = new Http();
-    return new Promise((resolve, reject) => {
-      http
-        .get('xccs.xboxlive.com', '/consoles/' + consoleId, {
+    return http
+      .get(
+        'xccs.xboxlive.com',
+        '/consoles/' + encodeURIComponent(consoleId),
+        {
           Authorization:
             this.getAuthHeader(),
           'Accept-Language': 'en-US',
@@ -221,94 +266,92 @@ export default class WebApi {
           'x-xbl-client-name': 'XboxApp',
           'x-xbl-client-type': 'UWA',
           'x-xbl-client-version': '39.39.22001.0',
-        })
-        .then((res: any) => {
-          log.info(
-            '[getConsoleStatus] /consoles/ response:',
-            JSON.stringify(res),
-          );
-          if (res.result) {
-            resolve(res.result);
-          } else {
-            resolve([]);
-          }
-        })
-        .catch(e => {
-          reject(e);
-        });
-    });
+        },
+      )
+      .then((res: any) => {
+        // Count/status only, never the full response (P2-03).
+        log.info(
+          '[getConsoleStatus] /consoles/ responded, hasResult:',
+          res && res.result ? 'yes' : 'no',
+        );
+        throwIfStatuscode(res);
+        if (res.result) {
+          return res.result;
+        }
+        return [];
+      });
   }
 
   getConsoles() {
     const http = new Http();
-    return new Promise((resolve, reject) => {
-      http
-        .get(
-          'xccs.xboxlive.com',
-          '/lists/devices?queryCurrentDevice=false&includeStorageDevices=true',
-          {
-            Authorization:
-              this.getAuthHeader(),
-            'Accept-Language': 'en-US',
-            'x-xbl-contract-version': '2',
-            'x-xbl-client-name': 'XboxApp',
-            'x-xbl-client-type': 'UWA',
-            'x-xbl-client-version': '39.39.22001.0',
-          },
-        )
-        .then((res: any) => {
-          log.info(
-            '[getConsoles] /lists/devices response:',
-            JSON.stringify(res),
-          );
-          if (res.result) {
-            resolve(res.result);
-          } else {
-            resolve([]);
-          }
-        })
-        .catch(e => {
-          reject(e);
-        });
-    });
+    return http
+      .get(
+        'xccs.xboxlive.com',
+        '/lists/devices?queryCurrentDevice=false&includeStorageDevices=true',
+        {
+          Authorization:
+            this.getAuthHeader(),
+          'Accept-Language': 'en-US',
+          'x-xbl-contract-version': '2',
+          'x-xbl-client-name': 'XboxApp',
+          'x-xbl-client-type': 'UWA',
+          'x-xbl-client-version': '39.39.22001.0',
+        },
+      )
+      .then((res: any) => {
+        // Count only, never the full response (P2-03): the result
+        // carries console ids and device details.
+        log.info(
+          '[getConsoles] /lists/devices responded, count:',
+          res && Array.isArray(res.result) ? res.result.length : 0,
+        );
+        throwIfStatuscode(res);
+        if (res.result) {
+          return res.result;
+        }
+        return [];
+      });
   }
 
   getUserProfile() {
     const http = new Http();
-    return new Promise((resolve, reject) => {
-      http
-        .get(
-          'profile.xboxlive.com',
-          '/users/me/profile/settings?settings=GameDisplayName,GameDisplayPicRaw,Gamerscore,Gamertag',
-          {
-            Authorization:
-              this.getAuthHeader(),
-            'Accept-Language': 'en-US',
-            'x-xbl-contract-version': '3',
-            'x-xbl-client-name': 'XboxApp',
-            'x-xbl-client-type': 'UWA',
-            'x-xbl-client-version': '39.39.22001.0',
-          },
-        )
-        .then((res: any) => {
-          log.info(
-            '[getUserProfile] /users/me/profile response:',
-            JSON.stringify(res),
-          );
-          if (res.profileUsers && res.profileUsers.length > 0) {
-            const infos: any = {};
-            res.profileUsers[0].settings.forEach((item: any) => {
-              infos[item.id] = item.value;
-            });
-            resolve(infos);
-          } else {
-            resolve({});
-          }
-        })
-        .catch(e => {
-          reject(e);
-        });
-    });
+    return http
+      .get(
+        'profile.xboxlive.com',
+        '/users/me/profile/settings?settings=GameDisplayName,GameDisplayPicRaw,Gamerscore,Gamertag',
+        {
+          Authorization:
+            this.getAuthHeader(),
+          'Accept-Language': 'en-US',
+          'x-xbl-contract-version': '3',
+          'x-xbl-client-name': 'XboxApp',
+          'x-xbl-client-type': 'UWA',
+          'x-xbl-client-version': '39.39.22001.0',
+        },
+      )
+      .then((res: any) => {
+        // Count only, never the full response (P2-03): it carries
+        // the gamertag, avatar URL and gamerscore.
+        log.info(
+          '[getUserProfile] /users/me/profile responded, users:',
+          res && Array.isArray(res.profileUsers)
+            ? res.profileUsers.length
+            : 0,
+        );
+        throwIfStatuscode(res);
+        // Guarded iteration (P5-01): a missing or non-array
+        // `settings` yields an empty profile, never a throw that
+        // (under the old hand-built wrapper) hung the caller.
+        const settings = res?.profileUsers?.[0]?.settings;
+        if (Array.isArray(settings)) {
+          const infos: any = {};
+          settings.forEach((item: any) => {
+            infos[item.id] = item.value;
+          });
+          return infos;
+        }
+        return {};
+      });
   }
 
   // The user's Game Pass plan, from Microsoft's emerald
@@ -358,6 +401,15 @@ export default class WebApi {
   // PARSER called it unparseable. The fix is in plan.ts (a named
   // wrapper's value now decides, empty included) plus the
   // entDetail diagnostic recorded per attempt below.
+  //
+  // v6.3.17 (audit P5-10): the attempt loop is no longer a retry
+  // loop. It advances to the next body variant ONLY after a
+  // parseable-but-unrecognised 200 or a 4xx other than 429; a 5xx,
+  // a 429 or a network error stops it with 'unknown'. Variant C
+  // (the {} control) is diagnostics-only: a parseable C is recorded
+  // as 'parsed-diagnostic' and never decides the result. The
+  // recipe order and the mp-first/web-fallback structure are
+  // exactly as proven in v6.3.15/16.
   async getSubscriptionPlanWithDiagnostics(): Promise<SubscriptionPlanOutcome> {
     const http = new Http();
     const host = 'emerald.xboxservices.com';
@@ -371,6 +423,32 @@ export default class WebApi {
     const correlationVector = makeCorrelationVector();
     const diagnostics: PlanAttemptDiagnostic[] = [];
 
+    // Attempt-loop control (audit P5-10, v6.3.17): the body
+    // variants are alternative REQUEST SHAPES, not retries. The
+    // loop may advance to the next variant only when the previous
+    // attempt reached the server and came back readable-but-not-
+    // decisive: a parseable-but-unrecognised 200, or a 4xx other
+    // than 429 (the request itself was refused — a different body
+    // shape may be accepted). A 5xx, a 429, or a network failure
+    // STOPS the loop: hammering an erroring/throttling emerald
+    // with more bodies helps nothing, and a later variant must
+    // never override a server failure.
+    const shouldStopAfter = (
+      outcome: PlanAttemptDiagnostic['outcome'],
+      status: number | null,
+    ): boolean => {
+      if (outcome === 'network-error') {
+        return true;
+      }
+      if (outcome === 'http-error') {
+        if (status === 429 || status === null || status >= 500) {
+          return true;
+        }
+        return !(status >= 400 && status < 500);
+      }
+      return false;
+    };
+
     const runAttempt = async (
       variant: string,
       tokenLabel: 'mp' | 'web',
@@ -379,6 +457,7 @@ export default class WebApi {
     ): Promise<{
       diagnostic: PlanAttemptDiagnostic;
       result: PlanResult | null;
+      stop: boolean;
     }> => {
       // psbox's header set for this door: Authorization,
       // Content-Type, X-MS-API-Version, MS-CV — nothing else.
@@ -392,9 +471,12 @@ export default class WebApi {
       try {
         res = await http.post(host, path, headers, body);
       } catch (e) {
-        // axios rejection: the HTTP status and the server's error
-        // body ride on e.response — v6.3.12 discarded both the body
-        // and (except in the message text) the status.
+        // A rejection WITH an HTTP status on it means the server
+        // answered and refused: that is an 'http-error', named as
+        // such (v6.3.17, P1-05 — with Http's one contract this
+        // shape now normally arrives RESOLVED, below; the salvage
+        // stays for transports that still reject). Only a
+        // rejection with NO response at all is a 'network-error'.
         let status: number | null = null;
         if (typeof (e as any)?.response?.status === 'number') {
           status = (e as any).response.status;
@@ -406,21 +488,27 @@ export default class WebApi {
         const rawMessage = (e as any)?.message;
         // Message only, never the error object: an axios error
         // carries its request config, whose headers here hold the
-        // auth header.
+        // auth header. The stored diagnostic message is scrubbed
+        // (P2-05): server/exception text is untrusted and this
+        // string is rendered in a screenshot-able Alert.
         log.error(
           '[getSubscriptionPlan] attempt ' + variant + ' failed:',
-          typeof rawMessage === 'string' ? rawMessage : 'unknown error',
+          typeof rawMessage === 'string'
+            ? scrubSensitiveText(rawMessage)
+            : 'unknown error',
         );
+        const outcome: PlanAttemptDiagnostic['outcome'] =
+          status !== null ? 'http-error' : 'network-error';
         return {
           diagnostic: {
             variant,
             version: 'hdr:1.0',
             token: tokenLabel,
-            outcome: 'network-error',
+            outcome,
             status,
             message:
               typeof rawMessage === 'string'
-                ? rawMessage.slice(0, 120)
+                ? scrubSensitiveText(rawMessage).slice(0, 120)
                 : 'request failed',
             topType: 'none',
             keys: [],
@@ -430,18 +518,24 @@ export default class WebApi {
             entDetail: describeEntitlementsDetail(errorData),
           },
           result: null,
+          stop: shouldStopAfter(outcome, status),
         };
       }
       const shape = describeResponseShape(res);
-      // The Http util resolves HTTP failures as a plain object with
-      // a `statuscode` field instead of rejecting: its `body` field
-      // is the server's error body.
+      // Http's one contract (P1-05/P5-02): an HTTP failure arrives
+      // RESOLVED as a plain object with a `statuscode` field; its
+      // `body` field is the server's error body. It is an
+      // 'http-error' — never a 'network-error'.
       if (
         res &&
         typeof res === 'object' &&
         !Array.isArray(res) &&
         (res as any).statuscode !== undefined
       ) {
+        const status =
+          typeof (res as any).statuscode === 'number'
+            ? (res as any).statuscode
+            : null;
         const errorBody = describeErrorBody((res as any).body);
         return {
           diagnostic: {
@@ -449,10 +543,7 @@ export default class WebApi {
             version: 'hdr:1.0',
             token: tokenLabel,
             outcome: 'http-error',
-            status:
-              typeof (res as any).statuscode === 'number'
-                ? (res as any).statuscode
-                : null,
+            status,
             message: null,
             topType: shape.topType,
             keys: shape.keys,
@@ -466,9 +557,41 @@ export default class WebApi {
             ),
           },
           result: null,
+          stop: shouldStopAfter('http-error', status),
         };
       }
-      if (extractEntitlements(res) !== null) {
+      // One extraction per attempt (P5-18): the extracted list is
+      // passed into the shape description, the entitlements detail
+      // and the parser, instead of each re-walking the payload.
+      const extracted = extractEntitlements(res);
+      const parsedShape = describeResponseShape(res, extracted);
+      const entDetail = describeEntitlementsDetail(res, extracted);
+      if (extracted !== null) {
+        // Variant C is the {} CONTROL (P5-10): its response is
+        // diagnostics-only. If it parses, that is recorded as
+        // 'parsed-diagnostic', but its plan is NEVER returned —
+        // a control request issued because the real queries were
+        // not decisive must not manufacture a result.
+        if (variant === 'C') {
+          return {
+            diagnostic: {
+              variant,
+              version: 'hdr:1.0',
+              token: tokenLabel,
+              outcome: 'parsed-diagnostic',
+              status: null,
+              message: null,
+              topType: parsedShape.topType,
+              keys: parsedShape.keys,
+              count: parsedShape.count,
+              errorSnippet: null,
+              errorKeys: [],
+              entDetail,
+            },
+            result: null,
+            stop: false,
+          };
+        }
         return {
           diagnostic: {
             variant,
@@ -477,14 +600,15 @@ export default class WebApi {
             outcome: 'parsed',
             status: null,
             message: null,
-            topType: shape.topType,
-            keys: shape.keys,
-            count: shape.count,
+            topType: parsedShape.topType,
+            keys: parsedShape.keys,
+            count: parsedShape.count,
             errorSnippet: null,
             errorKeys: [],
-            entDetail: describeEntitlementsDetail(res),
+            entDetail,
           },
-          result: parseSubscriptionPlan(res),
+          result: parseSubscriptionPlan(res, undefined, extracted),
+          stop: false,
         };
       }
       return {
@@ -495,14 +619,15 @@ export default class WebApi {
           outcome: 'unparseable',
           status: null,
           message: null,
-          topType: shape.topType,
-          keys: shape.keys,
+          topType: parsedShape.topType,
+          keys: parsedShape.keys,
           count: null,
           errorSnippet: null,
           errorKeys: [],
-          entDetail: describeEntitlementsDetail(res),
+          entDetail,
         },
         result: null,
+        stop: false,
       };
     };
 
@@ -561,8 +686,15 @@ export default class WebApi {
           typeof (e as any)?.message === 'string'
             ? (e as any).message
             : 'mint failed';
-        if (/xbl3\.0|authorization/i.test(message)) {
+        // Scrub unification (P2-05): the shared scrubber replaces
+        // the narrower local regex (which missed bare JWTs and
+        // Bearer fragments). Anything sensitive withholds the
+        // message whole, as before; a clean message is stored
+        // scrubbed.
+        if (containsSensitiveText(message)) {
           message = 'error details withheld';
+        } else {
+          message = scrubSensitiveText(message);
         }
         // Log the message only, never the error object: an axios
         // error carries its request config, and the mint request's
@@ -604,7 +736,7 @@ export default class WebApi {
         log.error(
           '[getSubscriptionPlan] web auth header unavailable:',
           typeof (e as any)?.message === 'string'
-            ? (e as any).message
+            ? scrubSensitiveText((e as any).message)
             : 'unknown error',
         );
       }
@@ -655,120 +787,119 @@ export default class WebApi {
       if (outcome.result !== null) {
         return {result: outcome.result, diagnostics};
       }
+      // P5-10: a 5xx, a 429 or a network failure ends the loop —
+      // the result stays 'unknown' with the diagnostics collected
+      // so far, and no later variant (least of all the {} control)
+      // may override a server failure.
+      if (outcome.stop) {
+        break;
+      }
     }
     return {result: {kind: 'unknown'}, diagnostics};
   }
 
-  async getSubscriptionPlan(): Promise<PlanResult> {
-    const outcome = await this.getSubscriptionPlanWithDiagnostics();
-    return outcome.result;
-  }
-
   getFriends() {
     const http = new Http();
-    return new Promise((resolve, reject) => {
-      const params = [
-        'preferredcolor',
-        'detail',
-        'multiplayersummary',
-        'presencedetail',
-      ];
-      http
-        .get(
-          'peoplehub.xboxlive.com',
-          '/users/me/people/social/decoration/' + params.join(','),
-          {
-            Authorization:
-              this.getAuthHeader(),
-            'Accept-Language': this.getPreferredLanguage(),
-            'x-xbl-contract-version': 3,
-            'x-xbl-client-name': 'XboxApp',
-            'x-xbl-client-type': 'UWA',
-            'x-xbl-client-version': '39.39.22001.0',
-          },
-        )
-        .then((res: any) => {
-          // log.info('[getFriends] response:', JSON.stringify(res));
-          if (res.people) {
-            resolve(res.people);
-          } else {
-            resolve([]);
-          }
-        })
-        .catch(e => {
-          log.error('[getFriends] error:', e?.message || e);
-          reject(e);
-        });
-    });
+    const params = [
+      'preferredcolor',
+      'detail',
+      'multiplayersummary',
+      'presencedetail',
+    ];
+    return http
+      .get(
+        'peoplehub.xboxlive.com',
+        '/users/me/people/social/decoration/' + params.join(','),
+        {
+          Authorization:
+            this.getAuthHeader(),
+          'Accept-Language': this.getPreferredLanguage(),
+          'x-xbl-contract-version': 3,
+          'x-xbl-client-name': 'XboxApp',
+          'x-xbl-client-type': 'UWA',
+          'x-xbl-client-version': '39.39.22001.0',
+        },
+      )
+      .then((res: any) => {
+        throwIfStatuscode(res);
+        if (res.people) {
+          return res.people;
+        }
+        return [];
+      })
+      .catch(e => {
+        log.error('[getFriends] error:', e?.message || e);
+        throw e;
+      });
   }
 
   getHistoryAchivements() {
     const http = new Http();
-    return new Promise((resolve, reject) => {
-      const claims = this.getClaims();
-      const uhs = claims.uhs;
-      const xid = claims.xid;
+    const claims = this.getClaims();
+    const uhs = claims.uhs;
+    const xid = claims.xid;
 
-      http
-        .get(
-          'achievements.xboxlive.com',
-          `/users/xuid(${xid})/history/titles?orderBy=unlockTime`,
-          {
-            Authorization: 'XBL3.0 x=' + uhs + ';' + this.webToken.data.Token,
-            'Accept-Language': this.getPreferredLanguage(),
-            'x-xbl-contract-version': 2,
-            'x-xbl-client-name': 'XboxApp',
-            'x-xbl-client-type': 'UWA',
-            'x-xbl-client-version': '39.39.22001.0',
-          },
-        )
-        .then((res: any) => {
-          // log.info('[getHistoryAchivements] getHistoryAchivements:', JSON.stringify(res));
-          if (res.titles) {
-            resolve(res.titles);
-          } else {
-            resolve([]);
-          }
-        })
-        .catch(e => {
-          log.error('[getHistoryAchivements] error:', e?.message || e);
-          reject(e);
-        });
-    });
+    return http
+      .get(
+        'achievements.xboxlive.com',
+        `/users/xuid(${encodeURIComponent(
+          String(xid),
+        )})/history/titles?orderBy=unlockTime`,
+        {
+          Authorization: 'XBL3.0 x=' + uhs + ';' + this.webToken.data.Token,
+          'Accept-Language': this.getPreferredLanguage(),
+          'x-xbl-contract-version': 2,
+          'x-xbl-client-name': 'XboxApp',
+          'x-xbl-client-type': 'UWA',
+          'x-xbl-client-version': '39.39.22001.0',
+        },
+      )
+      .then((res: any) => {
+        throwIfStatuscode(res);
+        if (res.titles) {
+          return res.titles;
+        }
+        return [];
+      })
+      .catch(e => {
+        log.error('[getHistoryAchivements] error:', e?.message || e);
+        throw e;
+      });
   }
 
   getAchivementDetail(titleId: string) {
     const http = new Http();
-    return new Promise((resolve, reject) => {
-      const claims = this.getClaims();
-      const uhs = claims.uhs;
-      const xid = claims.xid;
+    const claims = this.getClaims();
+    const uhs = claims.uhs;
+    const xid = claims.xid;
 
-      http
-        .get(
-          'achievements.xboxlive.com',
-          `/users/xuid(${xid})/achievements?titleId=${titleId}&maxItems=1000`,
-          {
-            Authorization: 'XBL3.0 x=' + uhs + ';' + this.webToken.data.Token,
-            'Accept-Language': this.getPreferredLanguage(),
-            'x-xbl-contract-version': 2,
-            'x-xbl-client-name': 'XboxApp',
-            'x-xbl-client-type': 'UWA',
-            'x-xbl-client-version': '39.39.22001.0',
-          },
-        )
-        .then((res: any) => {
-          // log.info('[getAchivementDetail] getAchivementDetail:', JSON.stringify(res));
-          if (res.achievements) {
-            resolve(res.achievements);
-          } else {
-            resolve([]);
-          }
-        })
-        .catch(e => {
-          log.error('[getAchivementDetail] error:', e?.message || e);
-          reject(e);
-        });
-    });
+    return http
+      .get(
+        'achievements.xboxlive.com',
+        `/users/xuid(${encodeURIComponent(
+          String(xid),
+        )})/achievements?titleId=${encodeURIComponent(
+          titleId,
+        )}&maxItems=1000`,
+        {
+          Authorization: 'XBL3.0 x=' + uhs + ';' + this.webToken.data.Token,
+          'Accept-Language': this.getPreferredLanguage(),
+          'x-xbl-contract-version': 2,
+          'x-xbl-client-name': 'XboxApp',
+          'x-xbl-client-type': 'UWA',
+          'x-xbl-client-version': '39.39.22001.0',
+        },
+      )
+      .then((res: any) => {
+        throwIfStatuscode(res);
+        if (res.achievements) {
+          return res.achievements;
+        }
+        return [];
+      })
+      .catch(e => {
+        log.error('[getAchivementDetail] error:', e?.message || e);
+        throw e;
+      });
   }
 }

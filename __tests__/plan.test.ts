@@ -1,5 +1,6 @@
 import {
   parseSubscriptionPlan,
+  parsePlanDate,
   extractEntitlements,
   describeResponseShape,
   describeEntitlementsDetail,
@@ -554,15 +555,32 @@ describe('describeErrorBody (diagnostics v2)', () => {
   it('drops auth-looking values whole and truncates long ones', () => {
     const dropped = describeErrorBody({message: 'hdr XBL3.0 x=zzz'});
     expect(dropped.snippet).toBeNull();
-    // v6.3.14: the per-field cap is 300 (was 120), so a 200-char
+    // v6.3.14: the per-field cap is 300 (was 120), so a ~200-char
     // value now survives whole...
-    const long = describeErrorBody({description: 'x'.repeat(200)});
+    // (v6.3.17: the long fixtures are spaced phrases, not a single
+    // repeated character — a 40+ char unbroken run is exactly what
+    // the shared scrubber treats as an opaque token and drops.)
+    const phrase = 'alpha beta gamma delta ';
+    const mid = phrase.repeat(9).trim();
+    const long = describeErrorBody({description: mid});
     expect(long.snippet).not.toBeNull();
-    expect(long.snippet).toContain('x'.repeat(200));
-    // ...and a 400-char value truncates at exactly 300.
-    const longer = describeErrorBody({description: 'x'.repeat(400)});
-    expect(longer.snippet).toContain('x'.repeat(300));
-    expect(longer.snippet).not.toContain('x'.repeat(301));
+    expect(long.snippet).toContain(mid);
+    // ...and a longer value truncates at exactly 300.
+    const longValue = phrase.repeat(20).trim();
+    const longer = describeErrorBody({description: longValue});
+    expect(longer.snippet).toContain(longValue.slice(0, 300));
+    expect(longer.snippet).not.toContain(longValue.slice(0, 301));
+  });
+
+  it('drops values carrying a bare JWT or a long opaque token (P2-05 scrub)', () => {
+    const jwt = describeErrorBody({
+      message: 'token eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.payloadpart failed',
+    });
+    expect(jwt.snippet).toBeNull();
+    const opaque = describeErrorBody({
+      message: 'key ' + 'Ab3dEf6hIjKlMnOpQrStUvWx'.repeat(2) + ' rejected',
+    });
+    expect(opaque.snippet).toBeNull();
   });
 
   it('keeps a full long server message visible past the old 120 cap', () => {
@@ -604,5 +622,109 @@ describe('extractErrorCode (v6.3.14 version sweep)', () => {
     expect(extractErrorCode(42)).toBeNull();
     expect(extractErrorCode({message: 'no code here'})).toBeNull();
     expect(extractErrorCode([{code: 'X'}])).toBeNull();
+  });
+});
+
+describe('v6.3.17 audit fixes (P1-08, P1-10, P5-18)', () => {
+  describe('P1-08: parsePlanDate rejects rolled-over calendar dates', () => {
+    it('returns null for Feb 31 (rolls to Mar 3 under Date.UTC)', () => {
+      expect(parsePlanDate('2026-02-31')).toBeNull();
+    });
+
+    it('returns null for month 13 (rolls to Jan 2027)', () => {
+      expect(parsePlanDate('2026-13-01')).toBeNull();
+    });
+
+    it('returns null for Feb 29 in a non-leap year and day 00/32', () => {
+      expect(parsePlanDate('2026-02-29')).toBeNull();
+      expect(parsePlanDate('2026-01-00')).toBeNull();
+      expect(parsePlanDate('2026-01-32')).toBeNull();
+    });
+
+    it('still parses real dates, including a leap-year Feb 29', () => {
+      const leap = parsePlanDate('2024-02-29');
+      expect(leap).not.toBeNull();
+      expect(leap && leap.getTime()).toBe(Date.UTC(2024, 1, 29));
+      const plain = parsePlanDate('2026-12-13');
+      expect(plain && plain.getTime()).toBe(Date.UTC(2026, 11, 13));
+    });
+
+    it('a rolled-over endDate no longer manufactures validity', () => {
+      // Feb 31 would previously roll to 3 Mar 2027 and keep the
+      // plan 'active' with a fabricated end label; now the date is
+      // simply unusable, like any other invalid date string.
+      const res = parseSubscriptionPlan(
+        [{productId: 'CFQ7TTC0KHS0', status: 'Active', endDate: '2027-02-31'}],
+        NOW,
+      );
+      expect(res.kind).toBe('active');
+      if (res.kind === 'active') {
+        expect(res.endDate).toBeNull();
+        expect(res.endLabel).toBeNull();
+      }
+    });
+  });
+
+  describe('P1-10: wrapper dict with keys but no object entries is unknown', () => {
+    it('extracts null for {entitlements: {CFQ7TTC0KHS0: "Active"}}', () => {
+      expect(
+        extractEntitlements({entitlements: {CFQ7TTC0KHS0: 'Active'}}),
+      ).toBeNull();
+    });
+
+    it('parses that shape as unknown, never as no-plan', () => {
+      expect(
+        parseSubscriptionPlan({entitlements: {CFQ7TTC0KHS0: 'Active'}}, NOW)
+          .kind,
+      ).toBe('unknown');
+    });
+
+    it('a truly empty dict still reads as no plan (device-proven regression)', () => {
+      expect(extractEntitlements({entitlements: {}, recurrences: []})).toEqual(
+        [],
+      );
+      expect(
+        parseSubscriptionPlan({entitlements: {}, recurrences: []}, NOW),
+      ).toEqual({kind: 'none', lastPlanName: null});
+    });
+
+    it('a mixed dict with at least one object entry still parses', () => {
+      const res = parseSubscriptionPlan(
+        {
+          entitlements: {
+            CFQ7TTC0KHS0: {status: 'Active', endDate: '2026-12-13'},
+            CFQ7TTC0P85B: 'Active',
+          },
+        },
+        NOW,
+      );
+      expect(res.kind).toBe('active');
+      if (res.kind === 'active') {
+        expect(res.planName).toBe('Game Pass Ultimate');
+      }
+    });
+  });
+
+  describe('P5-18: processed entitlement entries are capped at 1000', () => {
+    it('caps a bare array at 1000 entries', () => {
+      const big = Array.from({length: 1005}, (_v, i) => ({
+        productId: 'PROD' + i,
+        status: 'Active',
+        endDate: '2030-01-01',
+      }));
+      const list = extractEntitlements(big);
+      expect(list).not.toBeNull();
+      expect(list && list.length).toBe(1000);
+    });
+
+    it('caps a wrapper dict at 1000 entries', () => {
+      const dict: {[k: string]: any} = {};
+      for (let i = 0; i < 1005; i++) {
+        dict['PROD' + i] = {status: 'Expired', endDate: '2020-01-01'};
+      }
+      const list = extractEntitlements({entitlements: dict});
+      expect(list).not.toBeNull();
+      expect(list && list.length).toBe(1000);
+    });
   });
 });

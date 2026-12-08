@@ -28,6 +28,8 @@
 // wrapper-less payloads, where a random nested object must not be
 // misread as an entitlements dict.
 
+import {scrubSensitiveText, containsSensitiveText} from '../utils/scrub';
+
 export type PlanResult =
   | {
       kind: 'active';
@@ -134,14 +136,28 @@ export function parsePlanDate(value: any): Date | null {
   const trimmed = value.trim();
   const dateOnly = /^(\d{4})-(\d{2})-(\d{2})$/.exec(trimmed);
   if (dateOnly) {
-    const d = new Date(
-      Date.UTC(
-        Number(dateOnly[1]),
-        Number(dateOnly[2]) - 1,
-        Number(dateOnly[3]),
-      ),
-    );
-    return isNaN(d.getTime()) ? null : d;
+    const year = Number(dateOnly[1]);
+    const month = Number(dateOnly[2]);
+    const day = Number(dateOnly[3]);
+    const d = new Date(Date.UTC(year, month - 1, day));
+    if (isNaN(d.getTime())) {
+      return null;
+    }
+    // Round-trip validation (audit P1-08, v6.3.17): Date.UTC
+    // NORMALISES out-of-range components instead of failing —
+    // 2026-02-31 silently becomes 3 Mar, 2026-13-01 becomes
+    // 1 Jan 2027 — and a rolled-over end date can manufacture an
+    // 'active' result or extend validity past the real expiry.
+    // The constructed date must name exactly the components that
+    // were parsed, or the value is not a date we can trust.
+    if (
+      d.getUTCFullYear() !== year ||
+      d.getUTCMonth() !== month - 1 ||
+      d.getUTCDate() !== day
+    ) {
+      return null;
+    }
+    return d;
   }
   const d = new Date(trimmed);
   return isNaN(d.getTime()) ? null : d;
@@ -315,11 +331,17 @@ export function extractEntitlements(input: any): Entitlement[] | null {
   return entitlementsFromDict(input);
 }
 
+// Cap on processed entitlement entries (audit P5-18, v6.3.17): a
+// pathologically large emerald response must not make the parser
+// walk unbounded entries on the JS thread. Real accounts carry a
+// handful; 1,000 is far above legitimate and far below harmful.
+const MAX_ENTITLEMENT_ENTRIES = 1000;
+
 // Normalise a raw entitlement list. Entries without a usable
 // productId are skipped (they cannot be a plan record either way).
 function entitlementsFromList(list: any[]): Entitlement[] {
   const out: Entitlement[] = [];
-  for (const raw of list) {
+  for (const raw of list.slice(0, MAX_ENTITLEMENT_ENTRIES)) {
     if (!raw || typeof raw !== 'object') {
       continue;
     }
@@ -346,9 +368,10 @@ function entitlementsFromList(list: any[]): Entitlement[] {
 // it empty is a statement ("no entitlements"), not a shape we
 // failed to recognise. Entries for products we do not know are
 // normalised like any other and simply never match a plan.
-function entitlementsFromWrapperDict(obj: any): Entitlement[] {
+function entitlementsFromWrapperDict(obj: any): Entitlement[] | null {
+  const keys = Object.keys(obj);
   const raws: any[] = [];
-  Object.keys(obj).forEach(k => {
+  keys.slice(0, MAX_ENTITLEMENT_ENTRIES).forEach(k => {
     const value = obj[k];
     if (value && typeof value === 'object' && !Array.isArray(value)) {
       const ownId = pick(value, ID_KEYS);
@@ -359,6 +382,15 @@ function entitlementsFromWrapperDict(obj: any): Entitlement[] {
       );
     }
   });
+  // Contract fix (audit P1-10, v6.3.17): a dict with keys but ZERO
+  // object-valued entries — {CFQ7TTC0KHS0: 'Active'} — is a shape
+  // we never positively understood, so it returns null (→
+  // 'unknown'), not a confident empty list (→ 'none'). Only a
+  // TRULY empty dict is Microsoft's definitive "no entitlements"
+  // statement (the device-proven v6.3.16 case, unchanged).
+  if (keys.length > 0 && raws.length === 0) {
+    return null;
+  }
   return entitlementsFromList(raws);
 }
 
@@ -385,7 +417,9 @@ function entitlementsFromDict(obj: any): Entitlement[] | null {
     (pick(v, ID_KEYS) !== undefined ||
       pick(v, STATUS_KEYS) !== undefined ||
       pick(v, END_KEYS) !== undefined);
-  const objectKeys = keys.filter(k => looksEntitlement(obj[k]));
+  const objectKeys = keys
+    .slice(0, MAX_ENTITLEMENT_ENTRIES)
+    .filter(k => looksEntitlement(obj[k]));
   if (objectKeys.length === 0) {
     return null;
   }
@@ -409,12 +443,19 @@ export type ResponseShape = {
   count: number | null;
 };
 
-export function describeResponseShape(input: any): ResponseShape {
+// `preExtracted` (audit P5-18, v6.3.17): a caller that already ran
+// extractEntitlements on this input passes the result in, so one
+// response is extracted ONCE instead of once per consumer.
+export function describeResponseShape(
+  input: any,
+  preExtracted?: Entitlement[] | null,
+): ResponseShape {
   if (input === null) {
     return {topType: 'null', keys: [], count: null};
   }
   if (Array.isArray(input)) {
-    const extracted = extractEntitlements(input);
+    const extracted =
+      preExtracted !== undefined ? preExtracted : extractEntitlements(input);
     return {
       topType: 'array',
       keys: [],
@@ -422,7 +463,8 @@ export function describeResponseShape(input: any): ResponseShape {
     };
   }
   if (typeof input === 'object') {
-    const extracted = extractEntitlements(input);
+    const extracted =
+      preExtracted !== undefined ? preExtracted : extractEntitlements(input);
     return {
       topType: 'object',
       keys: Object.keys(input).slice(0, 20),
@@ -461,7 +503,27 @@ function fieldNamesOf(value: any): string[] {
     .map(k => k.slice(0, 40));
 }
 
-export function describeEntitlementsDetail(input: any): EntitlementsDetail {
+// `preExtracted`: see describeResponseShape — when a caller passes
+// its single extraction in, the detail's entry count comes from
+// that list instead of a second walk of the payload (P5-18).
+export function describeEntitlementsDetail(
+  input: any,
+  preExtracted?: Entitlement[] | null,
+): EntitlementsDetail {
+  const detail = describeEntitlementsDetailInner(input);
+  if (
+    preExtracted !== undefined &&
+    preExtracted !== null &&
+    (detail.valueType === 'array' ||
+      detail.valueType === 'dict' ||
+      detail.valueType === 'object')
+  ) {
+    return {...detail, count: preExtracted.length};
+  }
+  return detail;
+}
+
+function describeEntitlementsDetailInner(input: any): EntitlementsDetail {
   const none: EntitlementsDetail = {
     wrapperKey: null,
     valueType: 'none',
@@ -573,12 +635,18 @@ function snippetFieldValue(v: any): string | null {
   if (s.length === 0) {
     return null;
   }
-  // A value carrying an auth-looking string is dropped, never
-  // partially shown.
-  if (/xbl3\.0|authorization|bearer\s/i.test(s)) {
+  // Scrub unification (audit P2-05, v6.3.17): the shared scrubber
+  // decides what is sensitive — a bare JWT, a long opaque token, an
+  // XBL3.0 composite, an Authorization/Bearer fragment — replacing
+  // the narrower local regex this function used before (which let
+  // a bare JWT or token straight through). A value carrying
+  // anything sensitive is dropped whole, never partially shown;
+  // a clean value passes through the scrubber unchanged and keeps
+  // the 300-char cap.
+  if (containsSensitiveText(s)) {
     return null;
   }
-  return s.slice(0, 300);
+  return scrubSensitiveText(s).slice(0, 300);
 }
 
 export function describeErrorBody(body: any): ErrorBodyDescription {
@@ -681,9 +749,16 @@ function isActive(e: Entitlement, nowMs: number): boolean {
 }
 
 // Turn an emerald response into a plan result. `now` is injectable
-// so tests can pin the clock.
-export function parseSubscriptionPlan(input: any, now?: Date): PlanResult {
-  const entitlements = extractEntitlements(input);
+// so tests can pin the clock. `preExtracted` (P5-18): a caller that
+// already extracted this response passes its list in so the payload
+// is extracted once per attempt, not once per consumer.
+export function parseSubscriptionPlan(
+  input: any,
+  now?: Date,
+  preExtracted?: Entitlement[] | null,
+): PlanResult {
+  const entitlements =
+    preExtracted !== undefined ? preExtracted : extractEntitlements(input);
   if (entitlements === null) {
     return {kind: 'unknown'};
   }
