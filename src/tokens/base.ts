@@ -78,7 +78,9 @@ export default class Token {
       typeof this.data === 'object' &&
       'AuthorizationToken' in this.data
     ) {
-      return this.data.AuthorizationToken?.DisplayClaims?.xui?.[0]?.gtg || false;
+      return (
+        this.data.AuthorizationToken?.DisplayClaims?.xui?.[0]?.gtg || false
+      );
     }
 
     return false;

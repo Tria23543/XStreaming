@@ -1,4 +1,4 @@
-import { NativeModules } from 'react-native';
+import {NativeModules} from 'react-native';
 import axios from 'axios';
 
 // Every request this module makes carries a hard timeout.
@@ -25,14 +25,14 @@ export interface StreamingTokensResult {
   xHomeError?: string;
 }
 
-import { getSettings } from '../store/settingStore';
-import { debugFactory } from '../utils/debug';
+import {getSettings} from '../store/settingStore';
+import {debugFactory} from '../utils/debug';
 
 import 'react-native-url-polyfill/auto';
 
 const log = debugFactory('xal/index.js');
 
-const { XalManager } = NativeModules as unknown as { XalManager: any };
+const {XalManager} = NativeModules as unknown as {XalManager: any};
 
 // Response validation at the network boundary (audit P5-05). A 200
 // body that is missing the fields a token is made of (an error JSON,
@@ -63,7 +63,11 @@ function validateOAuthTokenData(
   what: string,
   requireRefreshToken: boolean,
 ): any {
-  if (!data || typeof data !== 'object' || !isNonEmptyString(data.access_token)) {
+  if (
+    !data ||
+    typeof data !== 'object' ||
+    !isNonEmptyString(data.access_token)
+  ) {
     throw invalidTokenError(what, 'access_token');
   }
   if (requireRefreshToken && !isNonEmptyString(data.refresh_token)) {
@@ -215,7 +219,9 @@ export default class Xal {
         })
         .then(res => {
           try {
-            resolve(new DeviceToken(validateJwtTokenData(res.data, 'DeviceToken')));
+            resolve(
+              new DeviceToken(validateJwtTokenData(res.data, 'DeviceToken')),
+            );
           } catch (validationError) {
             reject(validationError);
           }
@@ -381,10 +387,7 @@ export default class Xal {
   }
 
   // Code 换取 User Token
-  exchangeCodeForToken(
-    code: string,
-    codeVerifier: string,
-  ): Promise<UserToken> {
+  exchangeCodeForToken(code: string, codeVerifier: string): Promise<UserToken> {
     return new Promise((resolve, reject) => {
       const payload = {
         client_id: this._app.AppId,
@@ -521,7 +524,7 @@ export default class Xal {
           x: XalManager.getKeyX(),
           y: XalManager.getKeyY(),
         },
-        ...(SessionId ? { SessionId } : {}),
+        ...(SessionId ? {SessionId} : {}),
       };
 
       const body = JSON.stringify(payload);
@@ -551,9 +554,7 @@ export default class Xal {
     });
   }
 
-  async refreshTokens(
-    tokenStore: TokenStore,
-  ): Promise<{
+  async refreshTokens(tokenStore: TokenStore): Promise<{
     userToken: UserToken;
     deviceToken: DeviceToken;
     sisuToken: SisuToken;
@@ -588,10 +589,7 @@ export default class Xal {
         await tokenStore.save({advanceUpdateTime: false});
       }
       const deviceToken = await this.getDeviceTokenHack();
-      const sisuToken = await this.doSisuAuthorization(
-        userToken,
-        deviceToken,
-      );
+      const sisuToken = await this.doSisuAuthorization(userToken, deviceToken);
 
       if (tokenStore.getRevision() === revision) {
         // No second setUserToken: the intermediate save already
@@ -602,7 +600,7 @@ export default class Xal {
         tokenStore.setSisuToken(sisuToken);
         await tokenStore.save();
       }
-      return { userToken, deviceToken, sisuToken };
+      return {userToken, deviceToken, sisuToken};
     } catch (error: any) {
       log.error('[refreshTokens] error:', error?.message || error);
       throw error;
@@ -653,13 +651,17 @@ export default class Xal {
 
   async getMsalToken(tokenStore: TokenStore): Promise<MsalToken> {
     const userToken = tokenStore.getUserToken();
-    if (!userToken) throw new Error('User token missing');
+    if (!userToken) {
+      throw new Error('User token missing');
+    }
     return this.exchangeRefreshTokenForXcloudTransferToken(userToken);
   }
 
   async getWebToken(tokenStore: TokenStore): Promise<XstsToken> {
     const sisuToken = tokenStore.getSisuToken();
-    if (!sisuToken) throw new Error('Sisu token missing');
+    if (!sisuToken) {
+      throw new Error('Sisu token missing');
+    }
 
     // Cached-token fast path, as before.
     if (this._webToken && this._webToken.getSecondsValid() > 60) {
@@ -767,7 +769,7 @@ export default class Xal {
         .post(
           `https://${offering}.gssv-play-prod.xboxlive.com/v2/login/user`,
           body,
-          { headers },
+          {headers},
         )
         .then(res => {
           try {
@@ -784,7 +786,9 @@ export default class Xal {
     tokenStore: TokenStore,
   ): Promise<StreamingTokensResult> {
     const sisuToken = tokenStore.getSisuToken();
-    if (!sisuToken) throw new Error('Sisu token missing');
+    if (!sisuToken) {
+      throw new Error('Sisu token missing');
+    }
 
     // Both cached streaming tokens still valid: return them as they
     // are. Minting a fresh XSTS first (as this used to) bought
@@ -845,21 +849,18 @@ export default class Xal {
         // streaming will surface its own error if it is unusable)
         // and continue to the xcloud mint.
         xHomeError = error?.message || String(error);
-        log.error(
-          '[getStreamingToken] xhome error:',
-          error?.message || error,
-        );
+        log.error('[getStreamingToken] xhome error:', error?.message || error);
       }
     }
 
     if (!this._xcloudToken || this._xcloudToken.getSecondsValid() <= 60) {
       try {
-        this._xcloudToken = await this.getStreamToken(
-          xstsToken,
-          'xgpuweb',
-        );
+        this._xcloudToken = await this.getStreamToken(xstsToken, 'xgpuweb');
       } catch (error: any) {
-        log.error('[getStreamingToken] xgpuweb error:', error?.message || error);
+        log.error(
+          '[getStreamingToken] xgpuweb error:',
+          error?.message || error,
+        );
         try {
           this._xcloudToken = await this.getStreamToken(
             xstsToken,

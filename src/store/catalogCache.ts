@@ -68,8 +68,7 @@ export const projectTitle = (item: any) => ({
   // filter and a truthy non-array Categories throws in its genre
   // memo. Microsoft's API returns the right types, but a corrupt or
   // hand-edited entry must degrade, not crash the render.
-  ProductTitle:
-    typeof item.ProductTitle === 'string' ? item.ProductTitle : '',
+  ProductTitle: typeof item.ProductTitle === 'string' ? item.ProductTitle : '',
   PublisherName:
     typeof item.PublisherName === 'string' ? item.PublisherName : '',
   // P5-14: keep an image field only when it is an object carrying a
@@ -116,7 +115,10 @@ const titlesFingerprint = (titles: any[]): string => {
     ':' +
     ids.slice(0, 512) +
     ':' +
-    ids.slice(Math.max(0, Math.floor(ids.length / 2) - 256), Math.floor(ids.length / 2) + 256) +
+    ids.slice(
+      Math.max(0, Math.floor(ids.length / 2) - 256),
+      Math.floor(ids.length / 2) + 256,
+    ) +
     ':' +
     ids.slice(-512);
   let hash = 0;
@@ -163,9 +165,7 @@ export const saveCatalogCache = (
     // load, so such entries are dropped here instead of written.
     const validTitles = (Array.isArray(titles) ? titles : []).filter(
       item =>
-        item &&
-        typeof item === 'object' &&
-        typeof item.productId === 'string',
+        item && typeof item === 'object' && typeof item.productId === 'string',
     );
     if (validTitles.length === 0) {
       return;
@@ -186,14 +186,12 @@ export const saveCatalogCache = (
     // P5-13: section elements are title-id strings; anything else in
     // a section list is dropped on save (and again on load below).
     const cleanSections: CatalogSections = emptySections();
-    (Object.keys(cleanSections) as (keyof CatalogSections)[]).forEach(
-      key => {
-        const list = (sections as any) && (sections as any)[key];
-        cleanSections[key] = Array.isArray(list)
-          ? list.filter((id: any) => typeof id === 'string')
-          : [];
-      },
-    );
+    (Object.keys(cleanSections) as (keyof CatalogSections)[]).forEach(key => {
+      const list = (sections as any) && (sections as any)[key];
+      cleanSections[key] = Array.isArray(list)
+        ? list.filter((id: any) => typeof id === 'string')
+        : [];
+    });
     const projected = validTitles.map(projectTitle);
     const titlesJson = JSON.stringify(projected);
     const metaJson = JSON.stringify({

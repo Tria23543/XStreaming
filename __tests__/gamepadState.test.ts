@@ -29,6 +29,7 @@ beforeEach(() => {
 
 describe('getPressedButtons', () => {
   it('maps a combined bitmask to the pressed button names', () => {
+    // eslint-disable-next-line no-bitwise
     const combined = GAMEPAD_MAPING.A | GAMEPAD_MAPING.DPadUp;
     expect(getPressedButtons(combined).sort()).toEqual(['A', 'DPadUp']);
   });

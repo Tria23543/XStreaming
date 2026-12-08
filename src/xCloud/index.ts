@@ -273,8 +273,9 @@ export default class XcloudApi {
               // P3-14: timer id stored so stopStream can cancel.
               this._waitStateTimer = setTimeout(() => {
                 this._waitStateTimer = null;
-                this.authentication!._xal
-                  .getMsalToken(this.authentication!._tokenStore)
+                this.authentication!._xal.getMsalToken(
+                  this.authentication!._tokenStore,
+                )
                   .then(msalToken => {
                     this.sendMSALAuth(msalToken.data.lpt)
                       .then(() => {
@@ -449,9 +450,7 @@ export default class XcloudApi {
           // whether any arrived, never the payload itself.
           log.info(
             '[checkIceResponse] candidates present:',
-            iceResult !== '' &&
-              iceResult !== null &&
-              iceResult !== undefined,
+            iceResult !== '' && iceResult !== null && iceResult !== undefined,
           );
 
           if (iceResult === '') {
@@ -672,7 +671,7 @@ export default class XcloudApi {
             },
           },
         )
-        .then(res => {
+        .then(() => {
           resolve();
         })
         .catch(e => {
@@ -747,7 +746,7 @@ export default class XcloudApi {
   }
 
   getActiveSessions(): Promise<any> {
-    return new Promise((resolve, reject) => {
+    return new Promise((resolve, _reject) => {
       http
         .get(`${this.host}/v5/sessions/${this.type}/active`, {
           headers: {
@@ -775,12 +774,16 @@ export default class XcloudApi {
           timeout: 30000,
         })
         .then(res => {
-          if (res.status === 200 && res.data && Array.isArray(res.data.Products)) {
+          if (
+            res.status === 200 &&
+            res.data &&
+            Array.isArray(res.data.Products)
+          ) {
             officialTitles = res.data.Products;
           }
           resolve(officialTitles);
         })
-        .catch(e => {
+        .catch(() => {
           resolve([]);
         });
     });
@@ -954,7 +957,7 @@ export default class XcloudApi {
   // which Cloud already treats as a load failure and discards /
   // retries through its normal paths.
   getTitles(signal?: AbortSignal): Promise<any> {
-    return new Promise((resolve, reject) => {
+    return new Promise((resolve, _reject) => {
       if (signal && signal.aborted) {
         resolve([]);
         return;
