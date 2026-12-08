@@ -8135,13 +8135,13 @@ __metadata:
   languageName: node
   linkType: hard
 
-"react-native-safe-area-context@npm:^4.10.1":
-  version: 4.14.1
-  resolution: "react-native-safe-area-context@npm:4.14.1"
+"react-native-safe-area-context@npm:^5.5.2":
+  version: 5.11.1
+  resolution: "react-native-safe-area-context@npm:5.11.1"
   peerDependencies:
     react: "*"
     react-native: "*"
-  checksum: 10c0/c34c6fe9002a89c80ddb206fc68db99f1e432e19c7cf5aaa93b430584051b7e7caf889093224029437dc5b66fe434b09e9950d755aa40b58e1e3a1f976c2fec1
+  checksum: 10c0/f44fc57567ab47ac257aa1344ffca4aa001ba91db9542209bb36447eaa9694df6da41cd2b389786272cfa90dbb2a6aa83a969c5e3175e77e4125f3cadce90ec2
   languageName: node
   linkType: hard
 
@@ -9886,7 +9886,7 @@ __metadata:
     react-native-orientation-locker: "npm:^1.7.0"
     react-native-paper: "npm:^5.12.5"
     react-native-restart: "npm:^0.0.27"
-    react-native-safe-area-context: "npm:^4.10.1"
+    react-native-safe-area-context: "npm:^5.5.2"
     react-native-screens: "npm:^3.31.1"
     react-native-splash-screen: "npm:^3.3.0"
     react-native-ssl-public-key-pinning: "npm:^1.2.6"
