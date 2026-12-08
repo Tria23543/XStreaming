@@ -232,4 +232,6 @@ const styles = StyleSheet.create({
   },
 });
 
-export default CustomVirtualGamepad;
+// P3-02: memoised, like VirtualGamepad — stable handler props
+// from Stream mean a re-render no longer rebuilds every gesture.
+export default React.memo(CustomVirtualGamepad);

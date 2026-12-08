@@ -1,10 +1,12 @@
-import React, {useState, useCallback, useMemo} from 'react';
-import {View, StyleSheet} from 'react-native';
+import React, {useCallback, useMemo} from 'react';
+import {View, StyleSheet, Animated} from 'react-native';
 import * as utils from './utils';
 import {
   Gesture,
   GestureDetector,
+  GestureStateChangeEvent,
   GestureTouchEvent,
+  PanGestureHandlerEventPayload,
 } from 'react-native-gesture-handler';
 import {IReactNativeJoystickProps} from './types';
 
@@ -20,8 +22,17 @@ export const ReactNativeJoystick = ({
   const wrapperRadius = radius;
   const nippleRadius = wrapperRadius / 2;
 
-  const [x, setX] = useState(wrapperRadius - nippleRadius);
-  const [y, setY] = useState(wrapperRadius - nippleRadius);
+  // P3-03: the knob position is an Animated.ValueXY held in a ref,
+  // NOT React state. emitTouch updates it with setValue(), which
+  // moves the knob through its transform without a setState — the
+  // stick subtree no longer re-renders on every touch-move.
+  const knobPositionRef = React.useRef(
+    new Animated.ValueXY({
+      x: wrapperRadius - nippleRadius,
+      y: wrapperRadius - nippleRadius,
+    }),
+  );
+  const knobPosition = knobPositionRef.current;
 
   // Whether this stick has reported an axis for the current gesture:
   // onFinalize (which drives handleTouchEnd) also fires when a
@@ -103,8 +114,9 @@ export const ReactNativeJoystick = ({
         };
       }
 
-      setX(coordinates.x);
-      setY(coordinates.y);
+      // P3-03: setValue on the Animated value — no re-render; the
+      // payload callback below is unchanged.
+      knobPosition.setValue({x: coordinates.x, y: coordinates.y});
 
       const payload = {
         dist: {
@@ -125,7 +137,7 @@ export const ReactNativeJoystick = ({
         onMove && onMove(payload);
       }
     },
-    [nippleRadius, wrapperRadius, onMove, onStart],
+    [nippleRadius, wrapperRadius, onMove, onStart, knobPosition],
   );
 
   const handleTouchMove = useCallback(
@@ -134,13 +146,25 @@ export const ReactNativeJoystick = ({
   );
 
   const handleTouchStart = useCallback(
-    (event: GestureTouchEvent) => emitTouch(event, 'start'),
+    (
+      event: GestureStateChangeEvent<PanGestureHandlerEventPayload>,
+    ) => {
+      // onStart delivers a state-change event, not a touch event:
+      // it does not reliably carry changedTouches (see the
+      // startedRef note above), and emitTouch already guards on
+      // their absence — the cast only reconciles the two event
+      // shapes at this boundary, the runtime path is unchanged.
+      emitTouch(event as unknown as GestureTouchEvent, 'start');
+    },
     [emitTouch],
   );
 
   const handleTouchEnd = useCallback(() => {
-    setX(wrapperRadius - nippleRadius);
-    setY(wrapperRadius - nippleRadius);
+    // P3-03: re-centre through the Animated value, not state.
+    knobPosition.setValue({
+      x: wrapperRadius - nippleRadius,
+      y: wrapperRadius - nippleRadius,
+    });
     if (!startedRef.current) {
       return;
     }
@@ -162,12 +186,12 @@ export const ReactNativeJoystick = ({
         },
         type: 'stop',
       });
-  }, [nippleRadius, wrapperRadius, onStop]);
+  }, [nippleRadius, wrapperRadius, onStop, knobPosition]);
 
-  // Memoised: rebuilding the gesture object on every render (which
-  // is every touch-move frame, since the knob position is state)
-  // made GestureDetector tear down and re-register the recogniser
-  // continuously.
+  // Memoised: rebuilding the gesture object on every render made
+  // GestureDetector tear down and re-register the recogniser
+  // continuously. (Touch-moves no longer render at all — P3-03 —
+  // but the gesture identity stays stable regardless.)
   const panGesture = useMemo(
     () =>
       Gesture.Pan()
@@ -207,15 +231,19 @@ export const ReactNativeJoystick = ({
     [radius, color, nippleRadius, style],
   );
 
+  // P3-03: the knob is an Animated.View whose transform comes
+  // from the ValueXY — moving it never re-renders this component.
   const nippleStyle = [
     styles.nipple,
-    {transform: [{translateX: x}, {translateY: y}]},
+    {transform: knobPosition.getTranslateTransform()},
   ];
 
   return (
     <GestureDetector gesture={panGesture}>
       <View style={styles.wrapper} {...props}>
-        <View pointerEvents="none" style={nippleStyle}></View>
+        <Animated.View
+          pointerEvents="none"
+          style={nippleStyle}></Animated.View>
       </View>
     </GestureDetector>
   );
