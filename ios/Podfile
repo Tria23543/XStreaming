@@ -36,7 +36,9 @@ target 'XStreaming' do
       :mac_catalyst_enabled => false,
       # :ccache_enabled => true
     )
-    __apply_Xcode_12_5_M1_post_install_workaround(installer)
+    # v6.3.19: the Xcode 12.5 M1 post-install workaround call was
+    # removed — the helper no longer exists in React Native 0.81's
+    # react_native_pods.rb and calling it fails `pod install`.
   end
 
 end
