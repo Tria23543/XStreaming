@@ -1,5 +1,6 @@
 import React from 'react';
-import {StyleSheet, View, Image, ActivityIndicator} from 'react-native';
+import {StyleSheet, View, ActivityIndicator} from 'react-native';
+import FastImage from 'react-native-fast-image';
 import {Text, Icon, ProgressBar} from 'react-native-paper';
 import Ionicons from 'react-native-vector-icons/Ionicons';
 
@@ -56,11 +57,14 @@ const ArchivementItem: React.FC<Props> = ({item}) => {
           </View>
         )}
 
-        <Image
+        <FastImage
           source={{
             uri: imageUrl,
+            // P3-08: disk-cached like the title tiles, instead of the
+            // stock Image's unreliable cache.
+            cache: FastImage.cacheControl.immutable,
           }}
-          resizeMode={'cover'}
+          resizeMode={FastImage.resizeMode.cover}
           onLoad={() => setLoading(false)}
           onError={() => setLoading(false)}
           style={styles.image}
@@ -166,4 +170,5 @@ const styles = StyleSheet.create({
   },
 });
 
-export default ArchivementItem;
+// P3-08: memoised — list re-renders must not rebuild every row.
+export default React.memo(ArchivementItem);

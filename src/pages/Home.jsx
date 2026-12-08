@@ -4,6 +4,7 @@ import {
   View,
   Alert,
   FlatList,
+  RefreshControl,
   Dimensions,
   SafeAreaView,
   ActivityIndicator,
@@ -34,6 +35,7 @@ function HomeScreen({navigation, route}) {
   const [isConnected, setIsConnected] = React.useState(true);
   const [numColumns, setNumColumns] = React.useState(2);
   const [showProfile, setShowProfile] = React.useState(false);
+  const [refreshing, setRefreshing] = React.useState(false);
 
   const authentication = useSelector(state => state.authentication);
   const _authentication = React.useRef(authentication);
@@ -109,6 +111,27 @@ function HomeScreen({navigation, route}) {
   }, [isFocused]);
 
   const [fabOpen, setFabOpen] = React.useState(false);
+
+  // P4-04: the console fetch, factored into one callback used by the
+  // needRefresh path below and by pull-to-refresh on the console
+  // list (the list previously could never be refreshed manually, so
+  // power states went stale until a full sign-in check re-ran).
+  const fetchConsoles = React.useCallback(async () => {
+    const token = webTokenRef.current;
+    if (!token) {
+      return;
+    }
+    setRefreshing(true);
+    try {
+      const webApi = new WebApi(token);
+      const _consoles = await webApi.getConsoles();
+      setConsoles(_consoles);
+    } catch (e) {
+      log.error('GetConsoles refresh error:', (e && e.message) || e);
+    } finally {
+      setRefreshing(false);
+    }
+  }, []);
 
   React.useEffect(() => {
     log.info('Page loaded.');
@@ -323,14 +346,17 @@ function HomeScreen({navigation, route}) {
 
         setLoadingText(tRef.current('Fetching user info...'));
         try {
-          const _profile = await webApi.getUserProfile();
+          // P3-12.1: profile and consoles are independent — fetch
+          // them in parallel instead of as a waterfall.
+          const [_profile, _consoles] = await Promise.all([
+            webApi.getUserProfile(),
+            webApi.getConsoles(),
+          ]);
           setProfile(_profile);
           dispatch({
             type: 'SET_PROFILE',
             payload: _profile,
           });
-          setLoadingText(tRef.current('Fetching consoles...'));
-          const _consoles = await webApi.getConsoles();
           setConsoles(_consoles);
         } catch (e) {
           // Home stays mounted under the other tabs: raise the alert
@@ -364,19 +390,24 @@ function HomeScreen({navigation, route}) {
         route.params?.xalUrl &&
         consumedXalUrlRef.current !== route.params.xalUrl
       ) {
+        // P1-09: do NOT stamp the consumed ref before deciding to
+        // act, and do not drop the URL when the logged-in flag looks
+        // true — the flag can be stale-true while a fresh interactive
+        // login is exactly what this URL carries. Xal supersedes
+        // in-flight flows by generation, so always run the flow for
+        // an unconsumed URL; the ref is stamped only here, where
+        // startAuthflow is actually invoked.
+        // Never log the redirect URL itself: it carries the auth code.
+        log.info('HomeScreen received a login redirect');
         consumedXalUrlRef.current = route.params.xalUrl;
-        if (!_isLogined.current) {
-          // Never log the redirect URL itself: it carries the auth code.
-          log.info('HomeScreen received a login redirect');
-          setLoading(true);
-          setLoadingText(
-            t('Login successful, refreshing login credentials...'),
-          );
-          _authentication.current.startAuthflow(
-            _redirect.current,
-            route.params.xalUrl,
-          );
-        }
+        setLoading(true);
+        setLoadingText(
+          t('Login successful, refreshing login credentials...'),
+        );
+        _authentication.current.startAuthflow(
+          _redirect.current,
+          route.params.xalUrl,
+        );
       } else if (route.params?.needRefresh && webTokenRef.current) {
         // Consume the flag: left in the route params it would re-fetch
         // the consoles on every later effect re-run.
@@ -384,17 +415,8 @@ function HomeScreen({navigation, route}) {
         navigation.setParams({needRefresh: undefined});
         setLoading(true);
         setLoadingText(t('Fetching consoles...'));
-        const webApi = new WebApi(webTokenRef.current);
-        webApi
-          .getConsoles()
-          .then(_consoles => {
-            setConsoles(_consoles);
-            setLoading(false);
-          })
-          .catch(e => {
-            log.error('GetConsoles refresh error:', (e && e.message) || e);
-            setLoading(false);
-          });
+        // P4-04: the shared fetchConsoles callback does this fetch.
+        fetchConsoles().finally(() => setLoading(false));
       } else if (skipAuthCheck) {
         // This run exists only because the needRefresh branch above
         // cleared its param: the refresh it just did IS this run's
@@ -439,6 +461,7 @@ function HomeScreen({navigation, route}) {
     dispatch,
     navigation,
     isConnected,
+    fetchConsoles,
   ]);
 
   const handlePoweronAndStream = async sessionId => {
@@ -502,8 +525,10 @@ function HomeScreen({navigation, route}) {
     );
   };
 
-  const renderFab = () => {
-    const fabActions = [
+  // P3-17: memoised FAB actions — a fresh array on every render
+  // re-rendered the whole FAB.Group each time.
+  const fabActions = React.useMemo(
+    () => [
       // The Profile action only exists when a profile actually loaded:
       // with a null profile the modal renders nothing, so the button
       // looked completely dead after a failed profile fetch.
@@ -529,8 +554,12 @@ function HomeScreen({navigation, route}) {
         label: t('Achievements'),
         onPress: () => navigation.navigate('Achievements'),
       },
-    ];
+    ],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [profile, t, navigation],
+  );
 
+  const renderFab = () => {
     if (!isLogined) {
       return null;
     }
@@ -545,6 +574,31 @@ function HomeScreen({navigation, route}) {
       />
     );
   };
+
+  // P3-12: stable renderItem for the console list (ConsoleItem is
+  // memoised; a fresh inline renderItem defeated that).
+  const renderConsoleItem = React.useCallback(
+    ({item}) => {
+      return (
+        <View
+          style={[
+            styles.consoleItem,
+            numColumns === 4 ? styles.listItemH : styles.listItemV,
+          ]}>
+          <ConsoleItem
+            consoleItem={item}
+            onPress={() => handleStartStream(item.id)}
+            onPoweronStream={() => handlePoweronAndStream(item.id)}
+          />
+        </View>
+      );
+    },
+    // handleStartStream/handlePoweronAndStream are plain closures
+    // over navigation/webToken state read at call time via the
+    // component body; numColumns is the layout input.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [numColumns],
+  );
 
   const renderContent = () => {
     if (!isLogined) {
@@ -582,21 +636,16 @@ function HomeScreen({navigation, route}) {
               numColumns={numColumns}
               key={numColumns}
               keyExtractor={(item, index) => item.id || String(index)}
-              renderItem={({item}) => {
-                return (
-                  <View
-                    style={[
-                      styles.consoleItem,
-                      numColumns === 4 ? styles.listItemH : styles.listItemV,
-                    ]}>
-                    <ConsoleItem
-                      consoleItem={item}
-                      onPress={() => handleStartStream(item.id)}
-                      onPoweronStream={() => handlePoweronAndStream(item.id)}
-                    />
-                  </View>
-                );
-              }}
+              initialNumToRender={6}
+              maxToRenderPerBatch={6}
+              windowSize={5}
+              refreshControl={
+                <RefreshControl
+                  refreshing={refreshing}
+                  onRefresh={fetchConsoles}
+                />
+              }
+              renderItem={renderConsoleItem}
             />
           </View>
         </View>

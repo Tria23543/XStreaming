@@ -138,9 +138,16 @@ function TitleDetail({navigation, route}) {
                 </HelperText>
               )}
               {(titleItem.Categories || []).map(item => {
+                // P4-15: localise genre tags; i18next returns the key
+                // itself when untranslated, so fall back to the raw
+                // category string in that case.
+                const key = 'genre:' + item;
+                const translated = t(key);
                 return (
                   <View style={styles.tagContainer} key={item}>
-                    <Text variant="titleSmall">{item}</Text>
+                    <Text variant="titleSmall">
+                      {translated === key ? item : translated}
+                    </Text>
                   </View>
                 );
               })}

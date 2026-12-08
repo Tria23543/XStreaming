@@ -1,6 +1,6 @@
 import React from 'react';
 import {StyleSheet, View} from 'react-native';
-import {Card, Text, Button} from 'react-native-paper';
+import {Card, Text, Button, useTheme} from 'react-native-paper';
 import {useTranslation} from 'react-i18next';
 import {SvgXml} from 'react-native-svg';
 import icons from '../common/svg';
@@ -8,6 +8,9 @@ import {getSettings} from '../store/settingStore';
 
 const ConsoleItem = (props: any) => {
   const {t} = useTranslation();
+  // P4-10: the Standby colour is theme-aware instead of the old
+  // hardcoded yellow, which was unreadable on a light background.
+  const theme = useTheme();
   const settings = getSettings();
 
   const consoleItem = props.consoleItem;
@@ -31,7 +34,11 @@ const ConsoleItem = (props: any) => {
                 {t('Powered on')}
               </Text>
             ) : consoleItem.powerState === 'ConnectedStandby' ? (
-              <Text style={[styles.yellow, styles.textCenter]}>
+              <Text
+                style={[
+                  styles.textCenter,
+                  {color: theme.dark ? '#D1BE02' : '#7A6A00'},
+                ]}>
                 {t('Standby')}
               </Text>
             ) : consoleItem.powerState === 'Off' ? (
@@ -100,4 +107,5 @@ const styles = StyleSheet.create({
   },
 });
 
-export default ConsoleItem;
+// P3-12: memoised — Home re-renders must not rebuild every console card.
+export default React.memo(ConsoleItem);

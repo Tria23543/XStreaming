@@ -14,12 +14,12 @@ import Slider from '@react-native-community/slider';
 import {useSelector} from 'react-redux';
 import {getSettings, saveSettings} from '../store/settingStore';
 
-import bases from '../common/settings/bases';
-import display from '../common/settings/display';
-import gamepad from '../common/settings/gamepad';
-import audio from '../common/settings/audio';
-import xcloud from '../common/settings/xcloud';
-import xhome from '../common/settings/xhome';
+import getBases from '../common/settings/bases';
+import getDisplay from '../common/settings/display';
+import getGamepad from '../common/settings/gamepad';
+import getAudio from '../common/settings/audio';
+import getXcloud from '../common/settings/xcloud';
+import getXhome from '../common/settings/xhome';
 
 function SettingDetailScreen({navigation, route}) {
   const {t} = useTranslation();
@@ -28,6 +28,10 @@ function SettingDetailScreen({navigation, route}) {
   const [value, setValue] = React.useState('');
   const [value2, setValue2] = React.useState('');
   const [currentMetas, setCurrentMetas] = React.useState(null);
+  // P4-14: true once the route id matched no meta — the page then
+  // shows NoData + Back and Save stays disabled, instead of a blank
+  // page whose Save silently writes an undefined key.
+  const [metaMissing, setMetaMissing] = React.useState(false);
   const [settings, setSettings] = React.useState({});
   const [savedVisible, setSavedVisible] = React.useState(false);
   const saveTimer = React.useRef(null);
@@ -60,13 +64,14 @@ function SettingDetailScreen({navigation, route}) {
     if (route.params?.id) {
       const name = route.params.id;
       let currentVal = _settings[name];
+      // P4-16: metas built at call time (current language).
       const settingsMeta = [
-        ...bases,
-        ...display,
-        ...gamepad,
-        ...audio,
-        ...xcloud,
-        ...xhome,
+        ...getBases(),
+        ...getDisplay(),
+        ...getGamepad(),
+        ...getAudio(),
+        ...getXcloud(),
+        ...getXhome(),
       ];
       let metas = {};
       settingsMeta.forEach(item => {
@@ -110,6 +115,7 @@ function SettingDetailScreen({navigation, route}) {
       setValue(currentVal);
       setCurrent(name);
       setCurrentMetas(metas);
+      setMetaMissing(!metas || !metas.name);
       navigation.setOptions({
         title: metas.title || '',
       });
@@ -376,6 +382,24 @@ function SettingDetailScreen({navigation, route}) {
     }
   };
 
+  if (metaMissing) {
+    return (
+      <View style={styles.container}>
+        <View style={styles.tips}>
+          <Text>{t('NoData')}</Text>
+        </View>
+        <View style={styles.buttonWrap}>
+          <Button
+            mode="outlined"
+            style={styles.button}
+            onPress={() => navigation.goBack()}>
+            {t('Back')}
+          </Button>
+        </View>
+      </View>
+    );
+  }
+
   return (
     <View style={styles.container}>
       <ScrollView style={styles.scrollView}>
@@ -397,7 +421,11 @@ function SettingDetailScreen({navigation, route}) {
       </ScrollView>
 
       <View style={styles.buttonWrap}>
-        <Button mode="contained" style={styles.button} onPress={handleSave}>
+        <Button
+          mode="contained"
+          style={styles.button}
+          disabled={!currentMetas || !currentMetas.name}
+          onPress={handleSave}>
           {t('Save')}
         </Button>
         <Button

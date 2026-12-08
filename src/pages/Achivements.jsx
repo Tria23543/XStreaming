@@ -1,6 +1,6 @@
 import React from 'react';
-import {StyleSheet, View, ScrollView} from 'react-native';
-import {Card, Text, ProgressBar} from 'react-native-paper';
+import {StyleSheet, View, FlatList, RefreshControl} from 'react-native';
+import {Card, Text, ProgressBar, Button} from 'react-native-paper';
 import Spinner from 'react-native-loading-spinner-overlay';
 import Empty from '../components/Empty';
 import {debugFactory} from '../utils/debug';
@@ -16,6 +16,10 @@ function AchivementScreen({navigation}) {
 
   const [loading, setLoading] = React.useState(false);
   const [archivements, setArchivements] = React.useState([]);
+  const [refreshing, setRefreshing] = React.useState(false);
+  // P4-05: fetch failure gets its own error state + Retry, distinct
+  // from the genuine NoData state.
+  const [fetchError, setFetchError] = React.useState(false);
   const webToken = useSelector(state => state.webToken);
 
   React.useEffect(() => {
@@ -27,10 +31,14 @@ function AchivementScreen({navigation}) {
       .then(data => {
         if (!cancelled) {
           setArchivements(data);
+          setFetchError(false);
         }
       })
       .catch(e => {
         log.error('GetHistoryAchivements error:', e?.message || e);
+        if (!cancelled) {
+          setFetchError(true);
+        }
       })
       .finally(() => {
         if (!cancelled) {
@@ -55,6 +63,22 @@ function AchivementScreen({navigation}) {
     return date.format('YYYY-MM-DD HH:mm:ss');
   };
 
+  // P4-05: pull-to-refresh (this screen had no retry at all before).
+  const onRefresh = React.useCallback(async () => {
+    setRefreshing(true);
+    try {
+      const webApi = new WebApi(webToken);
+      const data = await webApi.getHistoryAchivements();
+      setArchivements(data);
+      setFetchError(false);
+    } catch (e) {
+      log.error('GetHistoryAchivements refresh error:', e?.message || e);
+      setFetchError(true);
+    } finally {
+      setRefreshing(false);
+    }
+  }, [webToken]);
+
   const scoreRatio = infos => {
     const max = Number(infos.maxGamerscore) || 0;
     const cur = Number(infos.currentGamerscore) || 0;
@@ -73,15 +97,39 @@ function AchivementScreen({navigation}) {
         textStyle={styles.spinnerTextStyle}
       />
 
-      {!loading && !archivements.length && <Empty />}
+      {!loading && !archivements.length && !fetchError && <Empty />}
+
+      {!loading && !archivements.length && fetchError && (
+        <View>
+          <Empty />
+          <Text style={styles.errorText}>
+            {t('Failed to load. Please check your connection and try again.')}
+          </Text>
+          <Button mode="contained" onPress={onRefresh}>
+            {t('Retry')}
+          </Button>
+        </View>
+      )}
 
       {archivements.length > 0 && (
-        <ScrollView>
-          {archivements.map((infos, idx) => {
+        <FlatList
+          data={archivements}
+          keyExtractor={(infos, idx) => String(infos.titleId || idx)}
+          initialNumToRender={10}
+          maxToRenderPerBatch={10}
+          windowSize={5}
+          getItemLayout={(data, index) => ({
+            length: 124,
+            offset: 124 * index,
+            index,
+          })}
+          refreshControl={
+            <RefreshControl refreshing={refreshing} onRefresh={onRefresh} />
+          }
+          renderItem={({item: infos}) => {
             return (
               <Card
                 style={styles.card}
-                key={infos.titleId || idx}
                 onPress={() => {
                   navigation.navigate('AchievementDetail', {
                     name: infos.name,
@@ -118,8 +166,8 @@ function AchivementScreen({navigation}) {
                 </Card.Content>
               </Card>
             );
-          })}
-        </ScrollView>
+          }}
+        />
       )}
     </View>
   );
@@ -165,6 +213,11 @@ const styles = StyleSheet.create({
   },
   percent: {
     marginLeft: 10,
+  },
+  errorText: {
+    textAlign: 'center',
+    marginTop: 12,
+    marginBottom: 12,
   },
 });
 

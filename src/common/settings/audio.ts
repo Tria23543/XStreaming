@@ -2,7 +2,9 @@ import i18next from '../../i18n';
 
 const {t} = i18next;
 
-const audio = [
+// P4-16: per-render factory — built with t() at call time, not
+// frozen at import time, so a language change applies on re-render.
+const buildMetas = () => [
   {
     name: 'audio_bitrate_mode',
     type: 'radio',
@@ -15,4 +17,4 @@ const audio = [
   },
 ];
 
-export default audio;
+export default buildMetas;

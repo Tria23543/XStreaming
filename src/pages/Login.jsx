@@ -41,6 +41,34 @@ function LoginScreen({navigation, route}) {
     }
   }, [route.params?.authUrl]);
 
+  // P2-04: the login WebView may only navigate to Microsoft/Xbox
+  // hosts (and their subdomains) over https:, plus the ms-xal
+  // redirect interception below. Everything else is blocked: the
+  // page previously accepted navigation to any origin, so a
+  // compromised or redirected page could take the authenticated
+  // WebView anywhere.
+  const ALLOWED_HOSTS = [
+    'microsoft.com',
+    'microsoftonline.com',
+    'live.com',
+    'xbox.com',
+    'xboxlive.com',
+  ];
+  const isAllowedLoginUrl = url => {
+    try {
+      const parsed = new URL(url);
+      if (parsed.protocol !== 'https:') {
+        return false;
+      }
+      const host = (parsed.hostname || '').toLowerCase();
+      return ALLOWED_HOSTS.some(
+        domain => host === domain || host.endsWith('.' + domain),
+      );
+    } catch (e) {
+      return false;
+    }
+  };
+
   const handleRedirect = url => {
     if (redirectHandled.current) {
       return;
@@ -174,6 +202,11 @@ function LoginScreen({navigation, route}) {
           onShouldStartLoadWithRequest={request => {
             if (request.url.startsWith('ms-xal-000000004c20a908:')) {
               handleRedirect(request.url);
+              return false;
+            }
+            if (!isAllowedLoginUrl(request.url)) {
+              // Message-only log: never log the blocked URL itself.
+              log.info('Blocked login WebView navigation to a non-allowlisted host');
               return false;
             }
             return true;

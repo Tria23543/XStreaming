@@ -13,7 +13,7 @@ const LinkText: React.FC<Props> = ({url, children}) => {
   };
 
   return (
-    <TouchableOpacity onPress={handlePress}>
+    <TouchableOpacity onPress={handlePress} accessibilityRole="link">
       <Text style={styles.text}>{children}</Text>
     </TouchableOpacity>
   );

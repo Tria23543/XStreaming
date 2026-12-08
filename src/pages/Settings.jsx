@@ -4,21 +4,23 @@ import {Text} from 'react-native-paper';
 import Spinner from 'react-native-loading-spinner-overlay';
 import SettingItem from '../components/SettingItem';
 import PlanBanner from '../components/PlanBanner';
-import {useSelector} from 'react-redux';
+import {useSelector, useDispatch} from 'react-redux';
 import RNRestart from 'react-native-restart';
 import CookieManager from '@react-native-cookies/cookies';
 import {useTranslation} from 'react-i18next';
 import {clearCatalogCache} from '../store/catalogCache';
+import {clearPlanCache} from '../subscription/planCache';
 import {debugFactory} from '../utils/debug';
 
-import bases from '../common/settings/bases';
-import display from '../common/settings/display';
-import gamepad from '../common/settings/gamepad';
-import audio from '../common/settings/audio';
-import xcloud from '../common/settings/xcloud';
-import xhome from '../common/settings/xhome';
+import getBases from '../common/settings/bases';
+import getDisplay from '../common/settings/display';
+import getGamepad from '../common/settings/gamepad';
+import getAudio from '../common/settings/audio';
+import getXcloud from '../common/settings/xcloud';
+import getXhome from '../common/settings/xhome';
 
 import pkg from '../../package.json';
+import {getSettings} from '../store/settingStore';
 
 const log = debugFactory('SettingsScreen');
 
@@ -29,6 +31,35 @@ function SettingsScreen({navigation}) {
   const webToken = useSelector(state => state.webToken);
 
   const [loading, setLoading] = React.useState(false);
+  const dispatch = useDispatch();
+  // P4-16: build the metas at render time so their t() strings use
+  // the current language.
+  const bases = getBases();
+  const display = getDisplay();
+  const gamepad = getGamepad();
+  const audio = getAudio();
+  const xcloud = getXcloud();
+  const xhome = getXhome();
+  // P4-08: each row shows its current selected option text.
+  const currentSettings = getSettings();
+  const valueFor = meta => {
+    const current = currentSettings[meta.name];
+    const match = (meta.data || []).find(item => item.value === current);
+    if (match) {
+      return match.text;
+    }
+    if (current === undefined || current === null || current === '') {
+      return undefined;
+    }
+    return String(current);
+  };
+  // P1-03: a login exists when there is a web token OR a loaded
+  // profile — Logout must render in exactly the broken states where
+  // the profile fetch failed, not disappear with it.
+  const hasLogin = !!(
+    (webToken && (webToken.data || Object.keys(webToken).length > 0)) ||
+    (profile && profile.GameDisplayName)
+  );
 
   React.useEffect(() => {
     log.info('settings page show');
@@ -46,11 +77,25 @@ function SettingsScreen({navigation}) {
           style: 'default',
           onPress: () => {
             setLoading(true);
+            // P1-04: clear the in-memory session too (redux slices +
+            // the Authentication instance's Xal/token-store caches),
+            // not just durable storage — the restart below stays as
+            // belt-and-braces.
+            try {
+              authentication?.clearSession?.();
+            } catch (e) {
+              log.info('clearSession failed:', (e && e.message) || e);
+            }
+            dispatch({type: 'RESET_SESSION'});
             authentication?._tokenStore?.clear();
             // The catalog cache carries this account's entitlement
             // flags; a different account signing in next must not
             // inherit them.
             clearCatalogCache();
+            // The plan banner's cached result belongs to this
+            // session too (keyed by account hash, but a re-login
+            // should re-check rather than inherit it).
+            clearPlanCache();
             CookieManager.clearAll().catch(() => {});
             setTimeout(() => {
               RNRestart.restart();
@@ -89,6 +134,7 @@ function SettingsScreen({navigation}) {
                 key={meta.name || idx}
                 title={meta.title}
                 description={meta.description}
+                value={valueFor(meta)}
                 onPress={() => handleItemPress(meta.name)}
               />
             );
@@ -108,6 +154,7 @@ function SettingsScreen({navigation}) {
                 key={meta.name || idx}
                 title={meta.title}
                 description={meta.description}
+                value={valueFor(meta)}
                 onPress={() => handleItemPress(meta.name)}
               />
             );
@@ -137,6 +184,7 @@ function SettingsScreen({navigation}) {
                 key={meta.name || idx}
                 title={meta.title}
                 description={meta.description}
+                value={valueFor(meta)}
                 onPress={() => handleItemPress(meta.name)}
               />
             );
@@ -164,6 +212,7 @@ function SettingsScreen({navigation}) {
                 key={meta.name || idx}
                 title={meta.title}
                 description={meta.description}
+                value={valueFor(meta)}
                 onPress={() => handleItemPress(meta.name)}
               />
             );
@@ -183,6 +232,7 @@ function SettingsScreen({navigation}) {
                 key={meta.name || idx}
                 title={meta.title}
                 description={meta.description}
+                value={valueFor(meta)}
                 onPress={() => handleItemPress(meta.name)}
               />
             );
@@ -202,6 +252,7 @@ function SettingsScreen({navigation}) {
                 key={meta.name || idx}
                 title={meta.title}
                 description={meta.description}
+                value={valueFor(meta)}
                 onPress={() => handleItemPress(meta.name)}
               />
             );
@@ -227,10 +278,14 @@ function SettingsScreen({navigation}) {
             onPress={() => navigation.navigate('Feedback')}
           />
 
-          {profile && profile.GameDisplayName ? (
+          {hasLogin ? (
             <SettingItem
               title={t('Logout')}
-              description={`${t('Current user')}: ${profile.GameDisplayName}`}
+              description={
+                profile && profile.GameDisplayName
+                  ? `${t('Current user')}: ${profile.GameDisplayName}`
+                  : t('Logout')
+              }
               onPress={() => handleItemPress('logout')}
             />
           ) : null}

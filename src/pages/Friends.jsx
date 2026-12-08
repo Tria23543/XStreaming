@@ -1,6 +1,6 @@
 import React from 'react';
-import {StyleSheet, View, ScrollView, RefreshControl} from 'react-native';
-import {Card, Text, Avatar} from 'react-native-paper';
+import {StyleSheet, View, ScrollView, RefreshControl, FlatList} from 'react-native';
+import {Card, Text, Avatar, Button} from 'react-native-paper';
 import Spinner from 'react-native-loading-spinner-overlay';
 import Empty from '../components/Empty';
 import {debugFactory} from '../utils/debug';
@@ -17,6 +17,9 @@ function FriendsScreen({navigation}) {
   const [loading, setLoading] = React.useState(false);
   const [refreshing, setRefreshing] = React.useState(false);
   const [friends, setFriends] = React.useState([]);
+  // P4-05: a fetch failure is NOT the genuine empty state — it gets
+  // its own error view with a Retry button.
+  const [fetchError, setFetchError] = React.useState(false);
 
   const webToken = useSelector(state => state.webToken);
   const isFocused = useIsFocused();
@@ -43,10 +46,14 @@ function FriendsScreen({navigation}) {
       .then(data => {
         if (!cancelled) {
           setFriends(data);
+          setFetchError(false);
         }
       })
       .catch(e => {
         log.error('GetFriends error:', e?.message || e);
+        if (!cancelled) {
+          setFetchError(true);
+        }
       })
       .finally(() => {
         if (!cancelled) {
@@ -125,14 +132,78 @@ function FriendsScreen({navigation}) {
       if (mountedRef.current) {
         setFriends(_friends);
       }
+      if (mountedRef.current) {
+        setFetchError(false);
+      }
     } catch (e) {
       log.error('GetFriends refresh error:', e?.message || e);
+      if (mountedRef.current) {
+        setFetchError(true);
+      }
     } finally {
       if (mountedRef.current) {
         setRefreshing(false);
       }
     }
   }, [webToken]);
+
+  // P3-08: virtualised list — the old ScrollView+map mounted every
+  // friend card at once. Row height is fixed by the card layout
+  // (64dp avatar + padding + card margin), so getItemLayout is exact
+  // enough for the window math.
+  const renderFriend = React.useCallback(
+    ({item: userinfo}) => {
+      return (
+        <Card style={styles.card}>
+          <Card.Content style={styles.listItem}>
+            <Avatar.Image
+              style={styles.avatar}
+              size={64}
+              source={
+                userinfo.displayPicRaw
+                  ? {uri: userinfo.displayPicRaw}
+                  : undefined
+              }
+            />
+            <View>
+              <View style={styles.title}>
+                <Text style={styles.text} variant="titleMedium">
+                  {userinfo.modernGamertag}
+                </Text>
+                {userinfo.modernGamertagSuffix && (
+                  <Text
+                    style={[styles.text, styles.suffix]}
+                    variant="titleSmall">
+                    #{userinfo.modernGamertagSuffix}
+                  </Text>
+                )}
+              </View>
+              <View style={styles.title}>
+                <Text style={styles.text} variant="labelSmall">
+                  {userinfo.displayName}
+                </Text>
+                {userinfo.realName && (
+                  <Text
+                    style={[styles.text, styles.realName]}
+                    variant="labelSmall">
+                    ({userinfo.realName})
+                  </Text>
+                )}
+              </View>
+              <View>
+                <Text style={styles.text} variant="labelSmall">
+                  {drawPresence(userinfo)}
+                </Text>
+              </View>
+            </View>
+          </Card.Content>
+        </Card>
+      );
+    },
+    // drawPresence is a plain closure over no state; styles are static.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [],
+  );
 
   return (
     <View style={styles.container}>
@@ -143,7 +214,7 @@ function FriendsScreen({navigation}) {
         textStyle={styles.spinnerTextStyle}
       />
 
-      {!loading && !friends.length && (
+      {!loading && !friends.length && !fetchError && (
         <ScrollView
           contentContainerStyle={{flexGrow: 1}}
           refreshControl={
@@ -153,60 +224,39 @@ function FriendsScreen({navigation}) {
         </ScrollView>
       )}
 
-      {friends.length > 0 && (
+      {!loading && !friends.length && fetchError && (
         <ScrollView
+          contentContainerStyle={{flexGrow: 1}}
           refreshControl={
             <RefreshControl refreshing={refreshing} onRefresh={onRefresh} />
           }>
-          {friends.map((userinfo, idx) => {
-            return (
-              <Card key={userinfo.xuid || idx} style={styles.card}>
-                <Card.Content style={styles.listItem}>
-                  <Avatar.Image
-                    style={styles.avatar}
-                    size={64}
-                    source={
-                      userinfo.displayPicRaw
-                        ? {uri: userinfo.displayPicRaw}
-                        : undefined
-                    }
-                  />
-                  <View>
-                    <View style={styles.title}>
-                      <Text style={styles.text} variant="titleMedium">
-                        {userinfo.modernGamertag}
-                      </Text>
-                      {userinfo.modernGamertagSuffix && (
-                        <Text
-                          style={[styles.text, styles.suffix]}
-                          variant="titleSmall">
-                          #{userinfo.modernGamertagSuffix}
-                        </Text>
-                      )}
-                    </View>
-                    <View style={styles.title}>
-                      <Text style={styles.text} variant="labelSmall">
-                        {userinfo.displayName}
-                      </Text>
-                      {userinfo.realName && (
-                        <Text
-                          style={[styles.text, styles.realName]}
-                          variant="labelSmall">
-                          ({userinfo.realName})
-                        </Text>
-                      )}
-                    </View>
-                    <View>
-                      <Text style={styles.text} variant="labelSmall">
-                        {drawPresence(userinfo)}
-                      </Text>
-                    </View>
-                  </View>
-                </Card.Content>
-              </Card>
-            );
-          })}
+          <Empty />
+          <Text style={styles.errorText}>
+            {t('Failed to load. Please check your connection and try again.')}
+          </Text>
+          <Button mode="contained" onPress={onRefresh}>
+            {t('Retry')}
+          </Button>
         </ScrollView>
+      )}
+
+      {friends.length > 0 && (
+        <FlatList
+          data={friends}
+          keyExtractor={(userinfo, idx) => userinfo.xuid || String(idx)}
+          renderItem={renderFriend}
+          initialNumToRender={10}
+          maxToRenderPerBatch={10}
+          windowSize={5}
+          getItemLayout={(data, index) => ({
+            length: 110,
+            offset: 110 * index,
+            index,
+          })}
+          refreshControl={
+            <RefreshControl refreshing={refreshing} onRefresh={onRefresh} />
+          }
+        />
       )}
     </View>
   );
@@ -247,6 +297,11 @@ const styles = StyleSheet.create({
   },
   realName: {
     marginLeft: 5,
+  },
+  errorText: {
+    textAlign: 'center',
+    marginTop: 12,
+    marginBottom: 12,
   },
 });
 
