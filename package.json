@@ -79,6 +79,7 @@
     "socks/ip-address": "npm:10.7.7",
     "react-native-paper/use-latest-callback": "npm:0.2.3",
     "@react-native-community/cli-config-android/fast-xml-parser": "npm:5.12.1",
-    "@react-native-community/cli-platform-apple/fast-xml-parser": "npm:5.12.1"
+    "@react-native-community/cli-platform-apple/fast-xml-parser": "npm:5.12.1",
+    "@typescript-eslint/typescript-estree/minimatch": "npm:11.0.8"
   }
 }
