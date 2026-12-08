@@ -41,14 +41,24 @@ describe('i18n (i18next 26)', () => {
     expect(i18n.t('Consoles')).toBe('Consoles');
   });
 
-  it('falls back to en for a key missing from zh', async () => {
-    await i18n.changeLanguage('zh');
-    // 'Warning' exists in en; if absent in zh the fallback must serve en.
-    const enValue = 'Warning';
-    expect(i18n.t('Warning')).toBeDefined();
-    expect(typeof i18n.t('Warning')).toBe('string');
-    expect(i18n.t('Warning').length).toBeGreaterThan(0);
-    expect(enValue).toBe('Warning');
-    await i18n.changeLanguage('en');
+  it('falls back to en for a key missing from the active language', async () => {
+    // All bundled locales carry identical key sets, so the fallback
+    // contract is exercised on a fresh instance whose zh resource is
+    // deliberately partial — this is the i18next behaviour the app's
+    // fallbackLng: 'en' config relies on.
+    const {createInstance} = require('i18next');
+    const en = require('../src/languages/en').default;
+    const instance = createInstance();
+    await instance.init({
+      resources: {
+        en,
+        zh: {translation: {Consoles: '主机'}},
+      },
+      lng: 'zh',
+      fallbackLng: 'en',
+    });
+    expect(instance.t('Consoles')).toBe('主机');
+    // 'Settings' is absent from the partial zh resource: en must serve.
+    expect(instance.t('Settings')).toBe(en.translation.Settings);
   });
 });
