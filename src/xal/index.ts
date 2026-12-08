@@ -14,6 +14,16 @@ import DeviceToken from '../tokens/devicetoken';
 import XstsToken from '../tokens/xststoken';
 import MsalToken from '../tokens/msaltoken';
 import StreamingToken from '../tokens/streamingtoken';
+import type TokenStore from './tokenstore';
+
+// The pair getStreamingToken resolves with: the two GSSV streaming
+// tokens, plus the xhome failure message when that mint failed but
+// the flow continued (audit P1-06).
+export interface StreamingTokensResult {
+  xHomeToken: StreamingToken | undefined;
+  xCloudToken: StreamingToken | undefined;
+  xHomeError?: string;
+}
 
 import { getSettings } from '../store/settingStore';
 import { debugFactory } from '../utils/debug';
@@ -22,7 +32,7 @@ import 'react-native-url-polyfill/auto';
 
 const log = debugFactory('xal/index.js');
 
-const { XalManager } = NativeModules;
+const { XalManager } = NativeModules as unknown as { XalManager: any };
 
 // Response validation at the network boundary (audit P5-05). A 200
 // body that is missing the fields a token is made of (an error JSON,
@@ -33,7 +43,7 @@ const { XalManager } = NativeModules;
 // These helpers throw a typed, message-only Error instead, and the
 // mint methods validate BEFORE any assignment to a cache slot, so
 // an invalid token is never cached.
-function invalidTokenError(what, field) {
+function invalidTokenError(what: string, field: string): Error {
   const error = new Error(
     `Invalid token response: ${what} is missing required field '${field}'`,
   );
@@ -41,14 +51,18 @@ function invalidTokenError(what, field) {
   return error;
 }
 
-function isNonEmptyString(value) {
+function isNonEmptyString(value: unknown): boolean {
   return typeof value === 'string' && value.length > 0;
 }
 
 // OAuth-style responses (UserToken, MsalToken): the access token is
 // the product; the user token additionally carries the refresh token
 // the whole login persists on.
-function validateOAuthTokenData(data, what, requireRefreshToken) {
+function validateOAuthTokenData(
+  data: any,
+  what: string,
+  requireRefreshToken: boolean,
+): any {
   if (!data || typeof data !== 'object' || !isNonEmptyString(data.access_token)) {
     throw invalidTokenError(what, 'access_token');
   }
@@ -60,7 +74,7 @@ function validateOAuthTokenData(data, what, requireRefreshToken) {
 
 // JWT-style responses (DeviceToken, XstsToken): the Token string is
 // the product.
-function validateJwtTokenData(data, what) {
+function validateJwtTokenData(data: any, what: string): any {
   if (!data || typeof data !== 'object' || !isNonEmptyString(data.Token)) {
     throw invalidTokenError(what, 'Token');
   }
@@ -69,7 +83,7 @@ function validateJwtTokenData(data, what) {
 
 // Sisu responses wrap several JWTs; the user token inside is what
 // doXstsAuthorization consumes, so it is the required field here.
-function validateSisuTokenData(data) {
+function validateSisuTokenData(data: any): any {
   if (
     !data ||
     typeof data !== 'object' ||
@@ -82,7 +96,7 @@ function validateSisuTokenData(data) {
 
 // GSSV streaming-login responses: gsToken is what the streaming
 // session is opened with.
-function validateStreamingTokenData(data) {
+function validateStreamingTokenData(data: any): any {
   if (!data || typeof data !== 'object' || !isNonEmptyString(data.gsToken)) {
     throw invalidTokenError('StreamingToken', 'gsToken');
   }
@@ -90,22 +104,22 @@ function validateStreamingTokenData(data) {
 }
 
 export default class Xal {
-  keys;
-  jwtKeys;
-  codeChallange;
+  keys: any;
+  jwtKeys: any;
+  codeChallange: any;
 
-  _webToken;
-  _marketplaceToken;
-  _xhomeToken;
-  _xcloudToken;
+  _webToken: XstsToken | undefined;
+  _marketplaceToken: XstsToken | undefined;
+  _xhomeToken: StreamingToken | undefined;
+  _xcloudToken: StreamingToken | undefined;
 
   // In-flight mint promises (audit P1-07): two callers arriving on
   // an empty/expired cache slot share ONE network mint instead of
   // both POSTing and racing the assignment. Each slot's promise is
   // cleared in a finally once it settles.
-  _webTokenPromise;
-  _marketplaceTokenPromise;
-  _streamingTokenPromise;
+  _webTokenPromise: Promise<XstsToken> | undefined;
+  _marketplaceTokenPromise: Promise<XstsToken> | undefined;
+  _streamingTokenPromise: Promise<StreamingTokensResult> | undefined;
 
   _app = {
     AppId: '000000004c20a908',
@@ -123,7 +137,7 @@ export default class Xal {
   // previous account's XSTS/streaming tokens from memory. Promises
   // already handed to callers still settle for those callers; only
   // the slots are forgotten.
-  clearCaches() {
+  clearCaches(): void {
     this._webToken = undefined;
     this._marketplaceToken = undefined;
     this._xhomeToken = undefined;
@@ -138,7 +152,7 @@ export default class Xal {
   // used to cost 6 signed requests at a fixed delay before the real
   // error surfaced; 2 retries (3 attempts) is enough for the
   // transient cases this hack exists for.
-  getDeviceTokenHack(retriesLeft = 2) {
+  getDeviceTokenHack(retriesLeft: number = 2): Promise<DeviceToken> {
     return new Promise((resolve, reject) => {
       this.getDeviceToken()
         .then(resolve)
@@ -161,7 +175,7 @@ export default class Xal {
   }
 
   // 获取设备 Token
-  getDeviceToken() {
+  getDeviceToken(): Promise<DeviceToken> {
     return new Promise((resolve, reject) => {
       const payload = {
         Properties: {
@@ -214,7 +228,7 @@ export default class Xal {
   }
 
   // 获取 Code Challenge
-  getCodeChallange() {
+  getCodeChallange(): Promise<any> {
     return new Promise(resolve => {
       if (this.codeChallange === undefined) {
         this.codeChallange = XalManager.getCodeChallange();
@@ -223,12 +237,16 @@ export default class Xal {
     });
   }
 
-  getRandomState() {
+  getRandomState(): string {
     return XalManager?.getRandomState() || '';
   }
 
   // Sisu 初始认证（获取 code / session）
-  doSisuAuthentication(deviceToken, codeChallange, state) {
+  doSisuAuthentication(
+    deviceToken: DeviceToken,
+    codeChallange: any,
+    state: string,
+  ): Promise<any> {
     return new Promise((resolve, reject) => {
       const payload = {
         AppId: this._app.AppId,
@@ -275,7 +293,11 @@ export default class Xal {
     });
   }
 
-  async getRedirectUri() {
+  async getRedirectUri(): Promise<{
+    sisuAuth: any;
+    state: string;
+    codeChallange: any;
+  }> {
     const deviceToken = await this.getDeviceTokenHack();
     const codeChallange = await this.getCodeChallange();
     const state = this.getRandomState();
@@ -291,7 +313,11 @@ export default class Xal {
     };
   }
 
-  async authenticateUser(tokenStore, redirectObject, redirectUri) {
+  async authenticateUser(
+    tokenStore: TokenStore,
+    redirectObject: any,
+    redirectUri: string,
+  ): Promise<boolean> {
     const url = new URL(redirectUri);
     const error = url.searchParams.get('error');
     if (error) {
@@ -312,7 +338,12 @@ export default class Xal {
     return false;
   }
 
-  async authenticateUserUsingCode(tokenStore, redirectObject, code, state) {
+  async authenticateUserUsingCode(
+    tokenStore: TokenStore,
+    redirectObject: any,
+    code: string,
+    state: string,
+  ): Promise<boolean> {
     if (state !== redirectObject.state) {
       return false;
     }
@@ -350,7 +381,10 @@ export default class Xal {
   }
 
   // Code 换取 User Token
-  exchangeCodeForToken(code, codeVerifier) {
+  exchangeCodeForToken(
+    code: string,
+    codeVerifier: string,
+  ): Promise<UserToken> {
     return new Promise((resolve, reject) => {
       const payload = {
         client_id: this._app.AppId,
@@ -388,7 +422,7 @@ export default class Xal {
     });
   }
 
-  refreshUserToken(userToken) {
+  refreshUserToken(userToken: UserToken): Promise<UserToken> {
     return new Promise((resolve, reject) => {
       const payload = {
         client_id: this._app.AppId,
@@ -396,7 +430,9 @@ export default class Xal {
         refresh_token: userToken.data.refresh_token,
         scope: 'service::user.auth.xboxlive.com::MBI_SSL',
       };
-      const body = new URLSearchParams(payload).toString();
+      const body = new URLSearchParams(
+        payload as Record<string, string>,
+      ).toString();
       const headers = {
         'Content-Type': 'application/x-www-form-urlencoded',
         'Cache-Control': 'no-store, must-revalidate, no-cache',
@@ -422,12 +458,15 @@ export default class Xal {
   }
 
   // 修复后的 XSTS 授权（去除废弃字段 DeviceToken / TitleToken）
-  doXstsAuthorization(sisuToken, relyingParty) {
+  doXstsAuthorization(
+    sisuToken: SisuToken,
+    relyingParty: string,
+  ): Promise<XstsToken> {
     return new Promise((resolve, reject) => {
       const payload = {
         Properties: {
           SandboxId: 'RETAIL',
-          UserTokens: [sisuToken.data.UserToken.Token],
+          UserTokens: [sisuToken.data.UserToken!.Token],
         },
         RelyingParty: relyingParty,
         TokenType: 'JWT',
@@ -461,7 +500,11 @@ export default class Xal {
   }
 
   // Sisu 授权（用于刷新等流程）
-  doSisuAuthorization(userToken, deviceToken, SessionId) {
+  doSisuAuthorization(
+    userToken: UserToken,
+    deviceToken: DeviceToken,
+    SessionId?: string,
+  ): Promise<SisuToken> {
     return new Promise((resolve, reject) => {
       const payload = {
         AccessToken: 't=' + userToken.data.access_token,
@@ -508,7 +551,13 @@ export default class Xal {
     });
   }
 
-  async refreshTokens(tokenStore) {
+  async refreshTokens(
+    tokenStore: TokenStore,
+  ): Promise<{
+    userToken: UserToken;
+    deviceToken: DeviceToken;
+    sisuToken: SisuToken;
+  }> {
     const curUserToken = tokenStore.getUserToken();
     if (curUserToken === undefined) {
       throw new Error('User token is missing. Please authenticate first');
@@ -554,13 +603,15 @@ export default class Xal {
         await tokenStore.save();
       }
       return { userToken, deviceToken, sisuToken };
-    } catch (error) {
+    } catch (error: any) {
       log.error('[refreshTokens] error:', error?.message || error);
       throw error;
     }
   }
 
-  exchangeRefreshTokenForXcloudTransferToken(userToken) {
+  exchangeRefreshTokenForXcloudTransferToken(
+    userToken: UserToken,
+  ): Promise<MsalToken> {
     return new Promise((resolve, reject) => {
       const payload = {
         client_id: this._app.AppId,
@@ -573,7 +624,9 @@ export default class Xal {
         redirect_uri: '',
       };
 
-      const body = new URLSearchParams(payload).toString();
+      const body = new URLSearchParams(
+        payload as Record<string, string>,
+      ).toString();
       const headers = {
         'Content-Type': 'application/x-www-form-urlencoded',
         'Cache-Control': 'no-store, must-revalidate, no-cache',
@@ -598,13 +651,13 @@ export default class Xal {
     });
   }
 
-  async getMsalToken(tokenStore) {
+  async getMsalToken(tokenStore: TokenStore): Promise<MsalToken> {
     const userToken = tokenStore.getUserToken();
     if (!userToken) throw new Error('User token missing');
     return this.exchangeRefreshTokenForXcloudTransferToken(userToken);
   }
 
-  async getWebToken(tokenStore) {
+  async getWebToken(tokenStore: TokenStore): Promise<XstsToken> {
     const sisuToken = tokenStore.getSisuToken();
     if (!sisuToken) throw new Error('Sisu token missing');
 
@@ -646,7 +699,7 @@ export default class Xal {
   // memory on this instance (never persisted), reused while it
   // has more than a minute left, and dropped with the other
   // caches when a different account signs in interactively.
-  async getMarketplaceToken(tokenStore) {
+  async getMarketplaceToken(tokenStore: TokenStore): Promise<XstsToken> {
     const sisuToken = tokenStore.getSisuToken();
     if (!sisuToken) {
       throw new Error('Sisu token missing');
@@ -684,7 +737,10 @@ export default class Xal {
     }
   }
 
-  getStreamToken(xstsToken, offering) {
+  getStreamToken(
+    xstsToken: XstsToken,
+    offering: string,
+  ): Promise<StreamingToken> {
     return new Promise((resolve, reject) => {
       const _settings = getSettings();
       const payload = {
@@ -693,7 +749,7 @@ export default class Xal {
       };
 
       const body = JSON.stringify(payload);
-      const headers = {
+      const headers: Record<string, string> = {
         'Content-Type': 'application/json',
         'Cache-Control': 'no-store, must-revalidate, no-cache',
         'x-gssv-client': 'XboxComBrowser',
@@ -724,7 +780,9 @@ export default class Xal {
     });
   }
 
-  async getStreamingToken(tokenStore) {
+  async getStreamingToken(
+    tokenStore: TokenStore,
+  ): Promise<StreamingTokensResult> {
     const sisuToken = tokenStore.getSisuToken();
     if (!sisuToken) throw new Error('Sisu token missing');
 
@@ -760,7 +818,9 @@ export default class Xal {
     }
   }
 
-  async _mintStreamingTokens(sisuToken) {
+  async _mintStreamingTokens(
+    sisuToken: SisuToken,
+  ): Promise<StreamingTokensResult> {
     const xstsToken = await this.doXstsAuthorization(
       sisuToken,
       'http://gssv.xboxlive.com/',
@@ -772,12 +832,12 @@ export default class Xal {
     // xHomeError (message-only string) so Authentication can record
     // that console streaming is unavailable instead of the sign-in
     // "completing" with no diagnosable signal.
-    let xHomeError;
+    let xHomeError: string | undefined;
 
     if (!this._xhomeToken || this._xhomeToken.getSecondsValid() <= 60) {
       try {
         this._xhomeToken = await this.getStreamToken(xstsToken, 'xhome');
-      } catch (error) {
+      } catch (error: any) {
         // The xhome (console streaming) token must not take the
         // whole sign-in down with it: a cloud-only user needs the
         // xcloud token below, which was never attempted if this
@@ -798,21 +858,21 @@ export default class Xal {
           xstsToken,
           'xgpuweb',
         );
-      } catch (error) {
+      } catch (error: any) {
         log.error('[getStreamingToken] xgpuweb error:', error?.message || error);
         try {
           this._xcloudToken = await this.getStreamToken(
             xstsToken,
             'xgpuwebf2p',
           );
-        } catch (e) {
+        } catch (e: any) {
           log.error('[getStreamingToken] fallback error:', e?.message || e);
           throw e;
         }
       }
     }
 
-    const result = {
+    const result: StreamingTokensResult = {
       xHomeToken: this._xhomeToken,
       xCloudToken: this._xcloudToken,
     };

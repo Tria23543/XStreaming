@@ -9,11 +9,26 @@ const http = axios.create({timeout: 15000});
 import {getSettings} from '../store/settingStore';
 import {debugFactory} from '../utils/debug';
 import {Address6} from 'ip-address';
+import type Authentication from '../Authentication';
 
 const log = debugFactory('xCloud/index.js');
 
 export default class XcloudApi {
-  constructor(host, gsToken, type, authentication) {
+  sessionId: string;
+  host: string;
+  gsToken: string;
+  type: string; // home | cloud
+  authentication: Authentication | undefined;
+  isStoped: boolean;
+  _waitStateTimer: ReturnType<typeof setTimeout> | null;
+  _iceTimer: ReturnType<typeof setTimeout> | null;
+
+  constructor(
+    host: string,
+    gsToken: string,
+    type: string,
+    authentication?: Authentication,
+  ) {
     this.sessionId = '';
     this.host = host;
     this.gsToken = gsToken;
@@ -28,7 +43,7 @@ export default class XcloudApi {
     this._iceTimer = null;
   }
 
-  startSession(consoleId, resolution) {
+  startSession(consoleId: string, resolution?: number): Promise<any> {
     log.info('[startSession] consoleId:', consoleId);
     this.isStoped = false;
     let osName = 'android';
@@ -179,7 +194,7 @@ export default class XcloudApi {
   }
 
   // Check host streaming status is ready or not
-  waitState(attempts = 0) {
+  waitState(attempts: number = 0): Promise<any> {
     return new Promise((resolve, reject) => {
       http
         .get(`${this.host}/v5/sessions/${this.type}/${this.sessionId}/state`, {
@@ -258,8 +273,8 @@ export default class XcloudApi {
               // P3-14: timer id stored so stopStream can cancel.
               this._waitStateTimer = setTimeout(() => {
                 this._waitStateTimer = null;
-                this.authentication._xal
-                  .getMsalToken(this.authentication._tokenStore)
+                this.authentication!._xal
+                  .getMsalToken(this.authentication!._tokenStore)
                   .then(msalToken => {
                     this.sendMSALAuth(msalToken.data.lpt)
                       .then(() => {
@@ -301,7 +316,7 @@ export default class XcloudApi {
   }
 
   // sendSDPOffer
-  sendSDPOffer(sdpOffer) {
+  sendSDPOffer(sdpOffer: {sdp: string}): Promise<any> {
     return new Promise((resolve, reject) => {
       const body = JSON.stringify({
         messageType: 'offer',
@@ -419,7 +434,7 @@ export default class XcloudApi {
     });
   }
 
-  checkIceResponse(attempts = 0) {
+  checkIceResponse(attempts: number = 0): Promise<any> {
     return new Promise((resolve, reject) => {
       http
         .get(`${this.host}/v5/sessions/${this.type}/${this.sessionId}/ice`, {
@@ -469,7 +484,7 @@ export default class XcloudApi {
             }, 1000);
           } else {
             const exchangeIce = JSON.parse(iceResult.exchangeResponse);
-            const computedCandidates = [];
+            const computedCandidates: any[] = [];
 
             // Find Teredo Address and extract remote ip
             for (const candidate in exchangeIce) {
@@ -533,7 +548,7 @@ export default class XcloudApi {
               /^(?:a=)?candidate:(?<foundation>\d+) (?<component>\d+) (?<protocol>\w+) (?<priority>\d+) (?<ip>[^\s]+) (?<port>\d+) (?<the_rest>.*)/,
             );
 
-            const lst = [];
+            const lst: any[] = [];
             for (let item of computedCandidates) {
               if (!item || typeof item.candidate !== 'string') {
                 continue;
@@ -569,10 +584,10 @@ export default class XcloudApi {
               });
             }
 
-            const newCandidates = [];
+            const newCandidates: any[] = [];
             let foundation = 1;
 
-            const newCandidate = candidate => {
+            const newCandidate = (candidate: string) => {
               return {
                 candidate: candidate,
                 messageType: 'iceCandidate',
@@ -605,7 +620,7 @@ export default class XcloudApi {
     });
   }
 
-  sendICECandidates(iceCandidates) {
+  sendICECandidates(iceCandidates: any): Promise<any> {
     log.info(
       '[sendICECandidates] iceCandidates:',
       JSON.stringify(iceCandidates),
@@ -642,7 +657,7 @@ export default class XcloudApi {
     });
   }
 
-  sendMSALAuth(userToken) {
+  sendMSALAuth(userToken: any): Promise<void> {
     return new Promise((resolve, reject) => {
       http
         .post(
@@ -666,7 +681,7 @@ export default class XcloudApi {
     });
   }
 
-  sendKeepalive() {
+  sendKeepalive(): Promise<any> {
     return new Promise((resolve, reject) => {
       http
         .post(
@@ -694,7 +709,7 @@ export default class XcloudApi {
     });
   }
 
-  stopStream() {
+  stopStream(): Promise<any> {
     return new Promise((resolve, reject) => {
       this.isStoped = true;
       // P3-14: cancel any pending waitState/checkIceResponse poll
@@ -708,7 +723,7 @@ export default class XcloudApi {
         this._iceTimer = null;
       }
       if (!this.sessionId) {
-        resolve();
+        resolve(undefined);
         return;
       }
       http
@@ -731,7 +746,7 @@ export default class XcloudApi {
     });
   }
 
-  getActiveSessions() {
+  getActiveSessions(): Promise<any> {
     return new Promise((resolve, reject) => {
       http
         .get(`${this.host}/v5/sessions/${this.type}/active`, {
@@ -750,9 +765,9 @@ export default class XcloudApi {
     });
   }
 
-  getOfficialTitles() {
+  getOfficialTitles(): Promise<any[]> {
     return new Promise(resolve => {
-      let officialTitles = [];
+      let officialTitles: any[] = [];
       http
         .get('https://cdn.jsdelivr.net/gh/Geocld/XStreaming@main/titles.json', {
           // Axios timeouts are milliseconds: 30ms made this fetch fail
@@ -778,10 +793,14 @@ export default class XcloudApi {
   // was hydrated so far — Cloud's existing discard logic decides
   // whether that (stale) result is applied, exactly as it does for
   // a completed-but-superseded fetch.
-  getGamePassProducts(titles, onProgress, signal) {
+  getGamePassProducts(
+    titles: any,
+    onProgress?: (titles: any[]) => void,
+    signal?: AbortSignal,
+  ): Promise<any> {
     return new Promise((resolve, reject) => {
-      const productIdQueue = [];
-      const v2TitleMap = {};
+      const productIdQueue: string[] = [];
+      const v2TitleMap: Record<string, any> = {};
       if (!Array.isArray(titles)) {
         log.info('[getGamePassProducts] error titles is not a array');
         resolve([]);
@@ -808,10 +827,10 @@ export default class XcloudApi {
       // fill in progressively. A chunk that fails is retried once; a
       // chunk that fails twice is skipped and hydration continues with
       // the rest instead of failing the whole library.
-      const mergedById = {};
+      const mergedById: Record<string, any> = {};
       const CHUNK_SIZE = 200;
       const BATCH_SIZE = 4;
-      const fetchChunk = async chunk => {
+      const fetchChunk = async (chunk: string[]) => {
         let lastError = null;
         for (let attempt = 0; attempt < 2; attempt++) {
           try {
@@ -837,7 +856,10 @@ export default class XcloudApi {
         }
         throw lastError;
       };
-      const hydrateIds = async (ids, reportProgress) => {
+      const hydrateIds = async (
+        ids: string[],
+        reportProgress: boolean,
+      ): Promise<boolean> => {
         const chunks = [];
         for (let i = 0; i < ids.length; i += CHUNK_SIZE) {
           chunks.push(ids.slice(i, i + CHUNK_SIZE));
@@ -909,7 +931,7 @@ export default class XcloudApi {
               await hydrateIds(extraIds, false);
             }
           }
-        } catch (e) {
+        } catch (e: any) {
           log.info('getGamePassProducts error:', (e && e.message) || e);
           reject(e);
           return;
@@ -931,7 +953,7 @@ export default class XcloudApi {
   // signal resolves [] — this method's existing failure shape,
   // which Cloud already treats as a load failure and discards /
   // retries through its normal paths.
-  getTitles(signal) {
+  getTitles(signal?: AbortSignal): Promise<any> {
     return new Promise((resolve, reject) => {
       if (signal && signal.aborted) {
         resolve([]);
@@ -957,7 +979,7 @@ export default class XcloudApi {
 
   // Get recently add games of XGPU
   // P5-19: optional `signal` (AbortSignal), as in getTitles.
-  getNewTitles(signal) {
+  getNewTitles(signal?: AbortSignal): Promise<any> {
     return new Promise((resolve, reject) => {
       http
         .get(
@@ -979,7 +1001,7 @@ export default class XcloudApi {
   // Get a curated catalog gallery list (same gallery system xbox.com/play
   // uses for Popular, Leaving soon, Mouse and keyboard, ...)
   // P5-19: optional trailing `signal` (AbortSignal), as in getTitles.
-  getSiglTitles(siglId, signal) {
+  getSiglTitles(siglId: string, signal?: AbortSignal): Promise<any> {
     return new Promise((resolve, reject) => {
       http
         .get(
@@ -1002,7 +1024,7 @@ export default class XcloudApi {
 
   // Get recently play games of user
   // P5-19: optional `signal` (AbortSignal), as in getTitles.
-  getRecentTitles(signal) {
+  getRecentTitles(signal?: AbortSignal): Promise<any> {
     return new Promise((resolve, reject) => {
       http
         .get(`${this.host}/v2/titles/mru?mr=25`, {

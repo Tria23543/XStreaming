@@ -1,14 +1,24 @@
-import Token from './base';
+import Token, {JwtTokenPart} from './base';
+
+// The Sisu authorization response: three JWT parts whose expiries
+// bound the whole token's validity — it is only as valid as its
+// shortest-lived part.
+export interface SisuTokenData {
+  TitleToken?: JwtTokenPart;
+  UserToken?: JwtTokenPart;
+  AuthorizationToken?: JwtTokenPart;
+  [key: string]: unknown;
+}
 
 export default class SisuToken extends Token {
-  data;
+  data: SisuTokenData;
 
-  constructor(data) {
+  constructor(data: SisuTokenData) {
     super(data);
     this.data = data;
   }
 
-  getSecondsValid() {
+  getSecondsValid(): number {
     if (
       !this.data?.TitleToken?.NotAfter ||
       !this.data?.UserToken?.NotAfter ||
@@ -32,15 +42,15 @@ export default class SisuToken extends Token {
     );
   }
 
-  isValid() {
+  isValid(): boolean {
     return this.getSecondsValid() > 0;
   }
 
-  getUserHash() {
+  getUserHash(): string | false {
     return this.data?.UserToken?.DisplayClaims?.xui?.[0]?.uhs || false;
   }
 
-  getGamertag() {
+  getGamertag(): string | false {
     return this.data?.AuthorizationToken?.DisplayClaims?.xui?.[0]?.gtg || false;
   }
 }
