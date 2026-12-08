@@ -55,9 +55,10 @@ function isNonEmptyString(value: unknown): boolean {
   return typeof value === 'string' && value.length > 0;
 }
 
-// OAuth-style responses (UserToken, MsalToken): the access token is
+// OAuth-style responses (UserToken): the access token is
 // the product; the user token additionally carries the refresh token
-// the whole login persists on.
+// the whole login persists on. The MsalToken transfer exchange is
+// NOT validated here — see validateMsalTokenData below.
 function validateOAuthTokenData(
   data: any,
   what: string,
@@ -81,6 +82,29 @@ function validateOAuthTokenData(
 function validateJwtTokenData(data: any, what: string): any {
   if (!data || typeof data !== 'object' || !isNonEmptyString(data.Token)) {
     throw invalidTokenError(what, 'Token');
+  }
+  return data;
+}
+
+// MsalToken (the xCloud console-transfer exchange): the product is
+// the lpt — it is the only field any caller consumes
+// (waitState -> sendMSALAuth(msalToken.data.lpt)). Live ID issues
+// NO access_token for the PURPOSE_XBOX_CLOUD_CONSOLE_TRANSFER_TOKEN
+// scope: the success reply is {lpt, refresh_token, user_id} (the
+// shape modelled by the OpenXbox reference implementation's
+// XCloudTokenResponse, and by this app's original msaltoken
+// interface). The P5-05 pass originally ran this response through
+// validateOAuthTokenData, whose access_token requirement therefore
+// rejected EVERY successful transfer exchange — on device (v6.3.21)
+// session start reached ReadyToConnect and then died with
+// "MsalToken is missing required field 'access_token'". Validate
+// the field that is actually issued instead: an error body or a
+// schema-drifted reply still has no lpt and still throws here, so
+// the P5-05 guarantee (never wrap a garbage body as a token) is
+// preserved.
+function validateMsalTokenData(data: any): any {
+  if (!data || typeof data !== 'object' || !isNonEmptyString(data.lpt)) {
+    throw invalidTokenError('MsalToken', 'lpt');
   }
   return data;
 }
@@ -636,11 +660,7 @@ export default class Xal {
         })
         .then(res => {
           try {
-            resolve(
-              new MsalToken(
-                validateOAuthTokenData(res.data, 'MsalToken', false),
-              ),
-            );
+            resolve(new MsalToken(validateMsalTokenData(res.data)));
           } catch (validationError) {
             reject(validationError);
           }
