@@ -29,7 +29,12 @@ export default class StreamingToken extends Token {
   }
 
   getRegions() {
-    return this.data?.offeringSettings?.regions || [];
+    // P5-04: a truthy non-array (schema drift in the GSSV response)
+    // must degrade to an empty list — getDefaultRegion() and the
+    // settings screens call .filter/.some on the result and would
+    // throw on anything else.
+    const regions = this.data?.offeringSettings?.regions;
+    return Array.isArray(regions) ? regions : [];
   }
 
   getDefaultRegion() {
@@ -49,6 +54,9 @@ export default class StreamingToken extends Token {
   }
 
   getEnvironments() {
-    return this.data?.offeringSettings?.clientCloudSettings?.Environments || [];
+    // P5-04: same Array.isArray guard as getRegions().
+    const environments =
+      this.data?.offeringSettings?.clientCloudSettings?.Environments;
+    return Array.isArray(environments) ? environments : [];
   }
 }

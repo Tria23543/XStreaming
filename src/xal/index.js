@@ -24,6 +24,71 @@ const log = debugFactory('xal/index.js');
 
 const { XalManager } = NativeModules;
 
+// Response validation at the network boundary (audit P5-05). A 200
+// body that is missing the fields a token is made of (an error JSON,
+// a captive-portal page, schema drift) used to be wrapped and cached
+// as if valid: its validity math then read "expired" forever, so
+// every caller re-minted over the network with no error surfaced,
+// and downstream code built auth headers out of undefined fields.
+// These helpers throw a typed, message-only Error instead, and the
+// mint methods validate BEFORE any assignment to a cache slot, so
+// an invalid token is never cached.
+function invalidTokenError(what, field) {
+  const error = new Error(
+    `Invalid token response: ${what} is missing required field '${field}'`,
+  );
+  error.name = 'InvalidTokenResponseError';
+  return error;
+}
+
+function isNonEmptyString(value) {
+  return typeof value === 'string' && value.length > 0;
+}
+
+// OAuth-style responses (UserToken, MsalToken): the access token is
+// the product; the user token additionally carries the refresh token
+// the whole login persists on.
+function validateOAuthTokenData(data, what, requireRefreshToken) {
+  if (!data || typeof data !== 'object' || !isNonEmptyString(data.access_token)) {
+    throw invalidTokenError(what, 'access_token');
+  }
+  if (requireRefreshToken && !isNonEmptyString(data.refresh_token)) {
+    throw invalidTokenError(what, 'refresh_token');
+  }
+  return data;
+}
+
+// JWT-style responses (DeviceToken, XstsToken): the Token string is
+// the product.
+function validateJwtTokenData(data, what) {
+  if (!data || typeof data !== 'object' || !isNonEmptyString(data.Token)) {
+    throw invalidTokenError(what, 'Token');
+  }
+  return data;
+}
+
+// Sisu responses wrap several JWTs; the user token inside is what
+// doXstsAuthorization consumes, so it is the required field here.
+function validateSisuTokenData(data) {
+  if (
+    !data ||
+    typeof data !== 'object' ||
+    !isNonEmptyString(data.UserToken?.Token)
+  ) {
+    throw invalidTokenError('SisuToken', 'UserToken.Token');
+  }
+  return data;
+}
+
+// GSSV streaming-login responses: gsToken is what the streaming
+// session is opened with.
+function validateStreamingTokenData(data) {
+  if (!data || typeof data !== 'object' || !isNonEmptyString(data.gsToken)) {
+    throw invalidTokenError('StreamingToken', 'gsToken');
+  }
+  return data;
+}
+
 export default class Xal {
   keys;
   jwtKeys;
@@ -33,6 +98,14 @@ export default class Xal {
   _marketplaceToken;
   _xhomeToken;
   _xcloudToken;
+
+  // In-flight mint promises (audit P1-07): two callers arriving on
+  // an empty/expired cache slot share ONE network mint instead of
+  // both POSTing and racing the assignment. Each slot's promise is
+  // cleared in a finally once it settles.
+  _webTokenPromise;
+  _marketplaceTokenPromise;
+  _streamingTokenPromise;
 
   _app = {
     AppId: '000000004c20a908',
@@ -44,8 +117,28 @@ export default class Xal {
     XalManager && XalManager.init && XalManager.init();
   }
 
-  // 获取设备 token（遇 400 自动重试，最多 5 次，避免无限递归）
-  getDeviceTokenHack(retriesLeft = 5) {
+  // Drop every in-memory token cache and any in-flight mint
+  // (audit P1-04): used on logout (via Authentication.clearSession)
+  // so a session that was just ended cannot keep acting on the
+  // previous account's XSTS/streaming tokens from memory. Promises
+  // already handed to callers still settle for those callers; only
+  // the slots are forgotten.
+  clearCaches() {
+    this._webToken = undefined;
+    this._marketplaceToken = undefined;
+    this._xhomeToken = undefined;
+    this._xcloudToken = undefined;
+    this._webTokenPromise = undefined;
+    this._marketplaceTokenPromise = undefined;
+    this._streamingTokenPromise = undefined;
+  }
+
+  // 获取设备 token（遇 400 自动重试，最多 2 次，避免无限递归）
+  // Audit P5-11: a deterministic 400 (bad proof key, clock skew)
+  // used to cost 6 signed requests at a fixed delay before the real
+  // error surfaced; 2 retries (3 attempts) is enough for the
+  // transient cases this hack exists for.
+  getDeviceTokenHack(retriesLeft = 2) {
     return new Promise((resolve, reject) => {
       this.getDeviceToken()
         .then(resolve)
@@ -106,7 +199,13 @@ export default class Xal {
         .post('https://device.auth.xboxlive.com/device/authenticate', body, {
           headers,
         })
-        .then(res => resolve(new DeviceToken(res.data)))
+        .then(res => {
+          try {
+            resolve(new DeviceToken(validateJwtTokenData(res.data, 'DeviceToken')));
+          } catch (validationError) {
+            reject(validationError);
+          }
+        })
         .catch(e => {
           log.error('[getDeviceToken] error:', e?.message || e);
           reject(e);
@@ -237,17 +336,16 @@ export default class Xal {
     // in interactively would keep running on the previous account's
     // web and streaming tokens while the stored tokens are the new
     // account's. They are re-minted from the new Sisu token on demand.
-    this._webToken = undefined;
-    this._marketplaceToken = undefined;
-    this._xhomeToken = undefined;
-    this._xcloudToken = undefined;
+    this.clearCaches();
     // The login also replaces the store for any silent refresh still
     // in flight: invalidate the revision it captured, or its saves
     // race this one last-writer-wins — persisting the previous
     // account's tokens, or a mixed user/Sisu pairing, over the login
     // that just completed.
     tokenStore.invalidate();
-    tokenStore.save();
+    // Awaited (audit P5-08): save() is async since the keychain
+    // migration, and this login is only durable once it lands.
+    await tokenStore.save();
     return true;
   }
 
@@ -272,7 +370,17 @@ export default class Xal {
         .post('https://login.live.com/oauth20_token.srf', body, {
           headers,
         })
-        .then(res => resolve(new UserToken(res.data)))
+        .then(res => {
+          try {
+            resolve(
+              new UserToken(
+                validateOAuthTokenData(res.data, 'UserToken', true),
+              ),
+            );
+          } catch (validationError) {
+            reject(validationError);
+          }
+        })
         .catch(e => {
           log.error('[exchangeCodeForToken] error:', e?.message || e);
           reject(e);
@@ -298,7 +406,17 @@ export default class Xal {
         .post('https://login.live.com/oauth20_token.srf', body, {
           headers,
         })
-        .then(res => resolve(new UserToken(res.data)))
+        .then(res => {
+          try {
+            resolve(
+              new UserToken(
+                validateOAuthTokenData(res.data, 'UserToken', true),
+              ),
+            );
+          } catch (validationError) {
+            reject(validationError);
+          }
+        })
         .catch(e => reject(e));
     });
   }
@@ -331,7 +449,13 @@ export default class Xal {
         .post('https://xsts.auth.xboxlive.com/xsts/authorize', body, {
           headers,
         })
-        .then(res => resolve(new XstsToken(res.data)))
+        .then(res => {
+          try {
+            resolve(new XstsToken(validateJwtTokenData(res.data, 'XstsToken')));
+          } catch (validationError) {
+            reject(validationError);
+          }
+        })
         .catch(e => reject(e));
     });
   }
@@ -373,7 +497,13 @@ export default class Xal {
         .post('https://sisu.xboxlive.com/authorize', body, {
           headers,
         })
-        .then(res => resolve(new SisuToken(res.data)))
+        .then(res => {
+          try {
+            resolve(new SisuToken(validateSisuTokenData(res.data)));
+          } catch (validationError) {
+            reject(validationError);
+          }
+        })
         .catch(e => reject(e));
     });
   }
@@ -402,7 +532,11 @@ export default class Xal {
       // it as if it were.
       if (tokenStore.getRevision() === revision) {
         tokenStore.setUserToken(userToken);
-        tokenStore.save({advanceUpdateTime: false});
+        // Awaited (audit P5-08): this intermediate save is the one
+        // that must not be lost — the old refresh token is already
+        // dead, so the flow continues only once the new one is
+        // durable (save() itself never throws).
+        await tokenStore.save({advanceUpdateTime: false});
       }
       const deviceToken = await this.getDeviceTokenHack();
       const sisuToken = await this.doSisuAuthorization(
@@ -417,7 +551,7 @@ export default class Xal {
         // expires_in, inflating its apparent validity by the whole
         // device/Sisu latency.
         tokenStore.setSisuToken(sisuToken);
-        tokenStore.save();
+        await tokenStore.save();
       }
       return { userToken, deviceToken, sisuToken };
     } catch (error) {
@@ -449,7 +583,17 @@ export default class Xal {
         .post('https://login.live.com/oauth20_token.srf', body, {
           headers,
         })
-        .then(res => resolve(new MsalToken(res.data)))
+        .then(res => {
+          try {
+            resolve(
+              new MsalToken(
+                validateOAuthTokenData(res.data, 'MsalToken', false),
+              ),
+            );
+          } catch (validationError) {
+            reject(validationError);
+          }
+        })
         .catch(e => reject(e));
     });
   }
@@ -464,13 +608,32 @@ export default class Xal {
     const sisuToken = tokenStore.getSisuToken();
     if (!sisuToken) throw new Error('Sisu token missing');
 
-    if (!this._webToken || this._webToken.getSecondsValid() <= 60) {
-      this._webToken = await this.doXstsAuthorization(
+    // Cached-token fast path, as before.
+    if (this._webToken && this._webToken.getSecondsValid() > 60) {
+      return this._webToken;
+    }
+    // Single-flight (audit P1-07): share the in-flight mint.
+    if (this._webTokenPromise) {
+      return this._webTokenPromise;
+    }
+    const mintPromise = (async () => {
+      // Validation happens inside doXstsAuthorization, before this
+      // assignment, so an invalid response is never cached (P5-05).
+      const token = await this.doXstsAuthorization(
         sisuToken,
         'http://xboxlive.com',
       );
+      this._webToken = token;
+      return token;
+    })();
+    this._webTokenPromise = mintPromise;
+    try {
+      return await mintPromise;
+    } finally {
+      if (this._webTokenPromise === mintPromise) {
+        this._webTokenPromise = undefined;
+      }
     }
-    return this._webToken;
   }
 
   // The marketplace XSTS token (relying party
@@ -489,16 +652,36 @@ export default class Xal {
       throw new Error('Sisu token missing');
     }
 
+    // Cached-token fast path, as before.
     if (
-      !this._marketplaceToken ||
-      this._marketplaceToken.getSecondsValid() <= 60
+      this._marketplaceToken &&
+      this._marketplaceToken.getSecondsValid() > 60
     ) {
-      this._marketplaceToken = await this.doXstsAuthorization(
+      return this._marketplaceToken;
+    }
+    // Single-flight (audit P1-07): the two PlanBanner instances
+    // (Cloud + Settings tabs) ask for this token at the same time
+    // on first check; they now share one mint instead of racing
+    // two POSTs into the same cache slot.
+    if (this._marketplaceTokenPromise) {
+      return this._marketplaceTokenPromise;
+    }
+    const mintPromise = (async () => {
+      const token = await this.doXstsAuthorization(
         sisuToken,
         'http://mp.microsoft.com/',
       );
+      this._marketplaceToken = token;
+      return token;
+    })();
+    this._marketplaceTokenPromise = mintPromise;
+    try {
+      return await mintPromise;
+    } finally {
+      if (this._marketplaceTokenPromise === mintPromise) {
+        this._marketplaceTokenPromise = undefined;
+      }
     }
-    return this._marketplaceToken;
   }
 
   getStreamToken(xstsToken, offering) {
@@ -530,7 +713,13 @@ export default class Xal {
           body,
           { headers },
         )
-        .then(res => resolve(new StreamingToken(res.data)))
+        .then(res => {
+          try {
+            resolve(new StreamingToken(validateStreamingTokenData(res.data)));
+          } catch (validationError) {
+            reject(validationError);
+          }
+        })
         .catch(e => reject(e));
     });
   }
@@ -556,10 +745,34 @@ export default class Xal {
       };
     }
 
+    // Single-flight (audit P1-07): share the in-flight mint.
+    if (this._streamingTokenPromise) {
+      return this._streamingTokenPromise;
+    }
+    const mintPromise = this._mintStreamingTokens(sisuToken);
+    this._streamingTokenPromise = mintPromise;
+    try {
+      return await mintPromise;
+    } finally {
+      if (this._streamingTokenPromise === mintPromise) {
+        this._streamingTokenPromise = undefined;
+      }
+    }
+  }
+
+  async _mintStreamingTokens(sisuToken) {
     const xstsToken = await this.doXstsAuthorization(
       sisuToken,
       'http://gssv.xboxlive.com/',
     );
+
+    // Audit P1-06: when the xhome mint fails but the flow continues
+    // (the xcloud token below is what most of the app runs on), the
+    // failure message is carried on the returned object as
+    // xHomeError (message-only string) so Authentication can record
+    // that console streaming is unavailable instead of the sign-in
+    // "completing" with no diagnosable signal.
+    let xHomeError;
 
     if (!this._xhomeToken || this._xhomeToken.getSecondsValid() <= 60) {
       try {
@@ -571,6 +784,7 @@ export default class Xal {
         // throw escaped. Keep any existing xhome token (console
         // streaming will surface its own error if it is unusable)
         // and continue to the xcloud mint.
+        xHomeError = error?.message || String(error);
         log.error(
           '[getStreamingToken] xhome error:',
           error?.message || error,
@@ -598,9 +812,13 @@ export default class Xal {
       }
     }
 
-    return {
+    const result = {
       xHomeToken: this._xhomeToken,
       xCloudToken: this._xcloudToken,
     };
+    if (xHomeError !== undefined) {
+      result.xHomeError = xHomeError;
+    }
+    return result;
   }
 }

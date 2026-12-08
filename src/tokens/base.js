@@ -1,3 +1,7 @@
+import {debugFactory} from '../utils/debug';
+
+const log = debugFactory('tokens/base.js');
+
 export default class Token {
   data;
 
@@ -18,19 +22,26 @@ export default class Token {
   }
 
   getSecondsValid() {
-    console.log('Warning: getSecondsValid not implemented');
+    log.warn('Warning: getSecondsValid not implemented');
 
     return 0;
   }
 
   isValid() {
-    console.log('Warning: isValid not implemented');
+    log.warn('Warning: isValid not implemented');
 
     return false;
   }
 
   getUserHash() {
-    if (this.data && 'UserToken' in this.data) {
+    // Guard the `in` check (audit P5-17): it throws on non-object
+    // data (a string, a number), which corrupt stored JSON could
+    // otherwise feed in through TokenStore.loadJson.
+    if (
+      this.data &&
+      typeof this.data === 'object' &&
+      'UserToken' in this.data
+    ) {
       return this.data.UserToken?.DisplayClaims?.xui?.[0]?.uhs || false;
     }
 
@@ -38,7 +49,11 @@ export default class Token {
   }
 
   getGamertag() {
-    if (this.data && 'AuthorizationToken' in this.data) {
+    if (
+      this.data &&
+      typeof this.data === 'object' &&
+      'AuthorizationToken' in this.data
+    ) {
       return this.data.AuthorizationToken?.DisplayClaims?.xui?.[0]?.gtg || false;
     }
 

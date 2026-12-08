@@ -7,13 +7,20 @@
 // included: only the error's message, the status code, and the
 // endpoint's host + path, which are public.
 
+import { scrubSensitiveText } from './scrub';
+
 let lastAuthError: string | null = null;
 
 export function describeAuthError(error: any): string {
   if (!error) {
     return 'Unknown error';
   }
-  let text = (error && error.message) || String(error);
+  // Server error messages are untrusted text (audit P2-05): they
+  // demonstrably echo request content, so the raw message goes
+  // through the shared scrubber before it can reach the Cloud tab's
+  // error line — a bare JWT, token or auth fragment embedded in a
+  // server message must not survive into screenshot-able UI text.
+  let text = scrubSensitiveText((error && error.message) || String(error));
   const status = error?.response?.status;
   const url = error?.config?.url;
   if (status || url) {
@@ -32,7 +39,9 @@ export function describeAuthError(error: any): string {
       text += ` (${parts.join(' · ')})`;
     }
   }
-  return text;
+  // Scrub the assembled text too: the appended status/URL parts are
+  // structural, but the whole string is what gets displayed.
+  return scrubSensitiveText(text);
 }
 
 export function setLastAuthError(error: any) {
@@ -40,7 +49,9 @@ export function setLastAuthError(error: any) {
 }
 
 export function setLastAuthErrorText(text: string) {
-  lastAuthError = text;
+  // Same rule as describeAuthError: caller-supplied text may embed
+  // server messages, so it is scrubbed on the way in.
+  lastAuthError = scrubSensitiveText(text);
 }
 
 export function getLastAuthError(): string | null {
