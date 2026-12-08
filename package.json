@@ -77,6 +77,8 @@
     "tmp": "npm:0.2.7",
     "tar": "npm:8.0.2",
     "socks/ip-address": "npm:10.7.7",
-    "react-native-paper/use-latest-callback": "npm:0.2.3"
+    "react-native-paper/use-latest-callback": "npm:0.2.3",
+    "@react-native-community/cli-config-android/fast-xml-parser": "npm:5.12.1",
+    "@react-native-community/cli-platform-apple/fast-xml-parser": "npm:5.12.1"
   }
 }
