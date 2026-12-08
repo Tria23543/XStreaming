@@ -150,17 +150,20 @@ export async function initPinning(): Promise<boolean> {
   if (initialised) {
     return true;
   }
-  initialised = true;
   try {
     if (!isSslPinningAvailable()) {
       debug.warn('ssl pinning native module unavailable; continuing unpinned');
       return false;
     }
     if (!listenerRegistered) {
-      listenerRegistered = true;
       addSslPinningErrorListener(recordPinningError);
+      listenerRegistered = true;
     }
     await initializeSslPinning(PINNING_OPTIONS);
+    // Only a successful initialisation latches: a failed attempt
+    // returns false and a later call may retry, instead of every
+    // later call wrongly reporting success.
+    initialised = true;
     debug.info('ssl pinning initialised');
     return true;
   } catch (e) {

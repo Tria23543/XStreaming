@@ -74,12 +74,22 @@ describe('PINNING_OPTIONS', () => {
 });
 
 describe('initPinning', () => {
+  it('does not latch after a failed initialisation (a later call retries)', async () => {
+    const before = mockInitialize.mock.calls.length;
+    mockInitialize.mockRejectedValueOnce(new Error('native boom'));
+    await expect(initPinning()).resolves.toBe(false);
+    await expect(initPinning()).resolves.toBe(true);
+    expect(mockInitialize.mock.calls.length).toBe(before + 2);
+  });
+
   it('initialises once with the full options and is idempotent', async () => {
+    // The failure-path test above already latched a successful init;
+    // further calls must not re-initialise.
+    const before = mockInitialize.mock.calls.length;
     await expect(initPinning()).resolves.toBe(true);
-    expect(mockInitialize).toHaveBeenCalledTimes(1);
+    await expect(initPinning()).resolves.toBe(true);
+    expect(mockInitialize.mock.calls.length).toBe(before);
     expect(mockInitialize).toHaveBeenCalledWith(PINNING_OPTIONS);
-    await expect(initPinning()).resolves.toBe(true);
-    expect(mockInitialize).toHaveBeenCalledTimes(1);
   });
 
   it('records listener-reported pin failures for diagnostics', async () => {
