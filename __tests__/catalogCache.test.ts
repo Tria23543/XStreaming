@@ -149,7 +149,9 @@ describe('catalogCache', () => {
 // preferred, gamertag as fallback, null for anything else.
 describe('catalogOwnerOf', () => {
   it('reads the user hash from the web token claims', () => {
-    const token = {data: {DisplayClaims: {xui: [{uhs: 'hash123', gtg: 'Tag'}]}}};
+    const token = {
+      data: {DisplayClaims: {xui: [{uhs: 'hash123', gtg: 'Tag'}]}},
+    };
     expect(catalogOwnerOf(token)).toBe('hash123');
   });
 

@@ -13,7 +13,9 @@ export default class DeviceToken extends Token {
   }
 
   isValid(): boolean {
-    if (this.calculateSecondsLeft(new Date(this.data?.NotAfter as string)) <= 0) {
+    if (
+      this.calculateSecondsLeft(new Date(this.data?.NotAfter as string)) <= 0
+    ) {
       return false;
     }
 
