@@ -2,8 +2,14 @@ import {MMKV} from 'react-native-mmkv';
 
 export const storage = new MMKV();
 
-// Auth tokens live in their own MMKV instance, exactly as upstream
-// ships it: a plain instance. An earlier build of ours made this an
+// The token store's FALLBACK persistence lives in its own MMKV
+// instance, exactly as upstream ships it: a plain instance. Since
+// v6.3.17 the primary store is the OS Keychain (see
+// src/xal/securestore.js and TokenStore.loadAsync): this instance
+// is read only to migrate a pre-6.3.17 login into the Keychain, and
+// written only when the Keychain is unavailable, so a login is
+// never lost to a Keychain failure. An earlier build of ours made
+// this an
 // ENCRYPTED instance whose key was generated once and kept in the
 // default storage above. That design is removed: the key sat in
 // plaintext next to the data it protected (no real protection), and
