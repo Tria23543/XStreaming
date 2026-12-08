@@ -16,7 +16,9 @@ const resources = {
 i18n
   .use(initReactI18next) // passes i18n down to react-i18next
   .init({
-    compatibilityJSON: 'v3',
+    // v6.3.19: compatibilityJSON 'v3' removed — i18next 24+ dropped the
+    // v3 compat layer; no locale uses v3 plural/context forms (verified),
+    // so lookups are unchanged.
     resources,
     lng: settings.locale || 'en',
     fallbackLng: 'en',
