@@ -10,6 +10,7 @@ import {
   getOrFetchPlan,
 } from '../subscription/planCache';
 import {debugFactory} from '../utils/debug';
+import {getPinningErrors} from '../security/pinning';
 
 const log = debugFactory('PlanBanner');
 
@@ -265,6 +266,19 @@ const PlanBanner: React.FC<Props> = ({webToken}) => {
             return line;
           })
         : ['No check attempts were recorded.'];
+    // v6.3.19 (P2-06): certificate-pinning failures since app start,
+    // if any — a pin mismatch must be visible in this same diagnostics
+    // screenshot instead of looking like a generic network error.
+    for (const pinError of getPinningErrors()) {
+      lines.push(
+        'PIN: ' +
+          pinError.serverHostname +
+          ', ' +
+          pinError.message +
+          ', ' +
+          pinError.at,
+      );
+    }
     Alert.alert(t('Game Pass plan'), lines.join('\n'), [
       {text: t('Cancel'), style: 'cancel'},
     ]);

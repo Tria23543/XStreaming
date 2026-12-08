@@ -3440,7 +3440,7 @@ __metadata:
   languageName: node
   linkType: hard
 
-"baseline-browser-mapping@npm:^2.10.44":
+"baseline-browser-mapping@npm:^2.11.37":
   version: 2.11.43
   resolution: "baseline-browser-mapping@npm:2.11.43"
   bin:
@@ -3516,17 +3516,17 @@ __metadata:
   linkType: hard
 
 "browserslist@npm:^4.24.0, browserslist@npm:^4.29.3":
-  version: 4.28.7
-  resolution: "browserslist@npm:4.28.7"
+  version: 4.29.6
+  resolution: "browserslist@npm:4.29.6"
   dependencies:
-    baseline-browser-mapping: "npm:^2.10.44"
-    caniuse-lite: "npm:^1.0.30001806"
-    electron-to-chromium: "npm:^1.5.393"
-    node-releases: "npm:^2.0.51"
-    update-browserslist-db: "npm:^1.2.3"
+    baseline-browser-mapping: "npm:^2.11.37"
+    caniuse-lite: "npm:^1.0.30001826"
+    electron-to-chromium: "npm:^1.5.486"
+    node-releases: "npm:^2.0.64"
+    update-browserslist-db: "npm:^1.4.0"
   bin:
     browserslist: cli.js
-  checksum: 10c0/dc41922a9ff0d81e5492498bdab2d932e3a3222f4277814ba38ee64f4e51f26e5244a7cce0777b4cac3ceff6eb196f5cadbb2a832620973a7f9c39611f6bc78e
+  checksum: 10c0/ee0469b488aa66af1b97bb1042eadcca06f6c4823358a9eb3da8dd567b28aeccf3e5c8e58ebbf0cbada2af98df5f60b37d82ca555a1529216ba94aa8518133ec
   languageName: node
   linkType: hard
 
@@ -3636,7 +3636,7 @@ __metadata:
   languageName: node
   linkType: hard
 
-"caniuse-lite@npm:^1.0.30001806":
+"caniuse-lite@npm:^1.0.30001826":
   version: 1.0.30001832
   resolution: "caniuse-lite@npm:1.0.30001832"
   checksum: 10c0/089f61c4378c44f1bd9d699e3a9c4527e405473645f64fc830c3ffeaf783beb8c86e384b9d261d42d4b0739a4d99bd486527c70e257a536601e6aa013127bf28
@@ -4298,7 +4298,7 @@ __metadata:
   languageName: node
   linkType: hard
 
-"electron-to-chromium@npm:^1.5.393":
+"electron-to-chromium@npm:^1.5.486":
   version: 1.5.502
   resolution: "electron-to-chromium@npm:1.5.502"
   checksum: 10c0/fbb4f4aa28eaf8b47379f37b15c827501afb4a898b5138d585b28665a9132c0060c0cefd2697f200a10bd6f732a0ae3dbd3ab79cab7b78d80579e72afcbc0eec
@@ -7405,7 +7405,7 @@ __metadata:
   languageName: node
   linkType: hard
 
-"node-releases@npm:^2.0.51":
+"node-releases@npm:^2.0.64":
   version: 2.0.67
   resolution: "node-releases@npm:2.0.67"
   checksum: 10c0/7cb74ff547d767377e6628fe1695a232f616ed09544117d899483a027ead3c667b82056d16055f7c69aa7a2d46524aee7c00248c5675c4f4856563333f55d787
@@ -8174,6 +8174,16 @@ __metadata:
   peerDependencies:
     react-native: ">=0.57.0"
   checksum: 10c0/0979585b4087dba0825c94393477fc0301210cfa09eae4a98336e91865765f3c774cf8b20c525b3cea74c588e1e4ff0aa9d7500292ad52979670aa59ab83f0a4
+  languageName: node
+  linkType: hard
+
+"react-native-ssl-public-key-pinning@npm:^1.2.6":
+  version: 1.2.6
+  resolution: "react-native-ssl-public-key-pinning@npm:1.2.6"
+  peerDependencies:
+    react: "*"
+    react-native: "*"
+  checksum: 10c0/48677262fe2f2cea6c071e348d05fdceb8ef21c26ab395efa5b4e267d55b2ec9145c1c581fbfc6739d877d7c2808e1284cb91cfb2a7b3c7375253d1a8f0e80fe
   languageName: node
   linkType: hard
 
@@ -9546,7 +9556,7 @@ __metadata:
   languageName: node
   linkType: hard
 
-"update-browserslist-db@npm:^1.2.3":
+"update-browserslist-db@npm:^1.4.0":
   version: 1.4.0
   resolution: "update-browserslist-db@npm:1.4.0"
   dependencies:
@@ -9911,6 +9921,7 @@ __metadata:
     react-native-safe-area-context: "npm:^4.10.1"
     react-native-screens: "npm:^3.31.1"
     react-native-splash-screen: "npm:^3.3.0"
+    react-native-ssl-public-key-pinning: "npm:^1.2.6"
     react-native-svg: "npm:15.3.0"
     react-native-url-polyfill: "npm:^2.0.0"
     react-native-uuid: "npm:^2.0.2"
