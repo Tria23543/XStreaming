@@ -39,6 +39,12 @@ jest.mock('react-native-uuid', () => ({
 }));
 
 import WebApi from '../src/web';
+import {
+  getOrFetchPlan,
+  getCachedPlan,
+  clearPlanCache,
+  PLAN_CACHE_TTL_MS,
+} from '../src/subscription/planCache';
 
 const FAKE_TOKEN: any = {
   data: {
@@ -150,29 +156,29 @@ describe('getSubscriptionPlanWithDiagnostics (v6.3.15 marketplace token)', () =>
     expect(JSON.stringify(outcome.diagnostics)).not.toContain('2026-12-13');
   });
 
-  it('mp attempts walk ProductIds → productSkuIds → {} until one parses', async () => {
-    (global as any).__httpQueue = [
-      unauthorized(),
-      failHttp(400, {error: {code: 'InvalidRequest'}}),
-      ok(PSBOX_SHAPE),
-    ];
+  it('mp attempts advance on 4xx: ProductIds → productSkuIds until one parses', async () => {
+    // v6.3.17 (P5-10): a 4xx other than 429 is a request refusal —
+    // the next body variant may be accepted, so the loop advances.
+    // (Before v6.3.17 this walk continued into C and let the {}
+    // control decide; C is diagnostics-only now, so the parse
+    // lands on B here and the C case has its own test below.)
+    (global as any).__httpQueue = [unauthorized(), ok(PSBOX_SHAPE)];
     const provider = mpProvider();
     const api = new WebApi(FAKE_TOKEN, provider);
     const outcome = await api.getSubscriptionPlanWithDiagnostics();
     expect(outcome.result.kind).toBe('active');
     // The mint is asked once, however many attempts follow.
     expect(provider).toHaveBeenCalledTimes(1);
-    expect(outcome.diagnostics.map(d => d.variant)).toEqual(['A', 'B', 'C']);
-    expect(outcome.diagnostics.map(d => d.token)).toEqual(['mp', 'mp', 'mp']);
+    expect(outcome.diagnostics.map(d => d.variant)).toEqual(['A', 'B']);
+    expect(outcome.diagnostics.map(d => d.token)).toEqual(['mp', 'mp']);
     const calls = (global as any).__httpCalls;
-    expect(calls).toHaveLength(3);
+    expect(calls).toHaveLength(2);
     expect(calls[0][3]).toEqual({ProductIds: PLAN_IDS});
     expect(calls[1][3].productSkuIds[0]).toEqual({
       productId: 'CFQ7TTC0KHS0',
       skuId: '0004',
     });
     expect(calls[1][3].productSkuIds).toHaveLength(6);
-    expect(calls[2][3]).toEqual({});
     calls.forEach((c: any[]) => {
       expect(c[2].Authorization).toBe('XBL3.0 x=uhs0;MP-TOKEN-SECRET');
     });
@@ -378,5 +384,176 @@ describe('getSubscriptionPlanWithDiagnostics (v6.3.15 marketplace token)', () =>
     expect(asText).not.toContain('XBL3.0');
     expect(asText).not.toContain('Authorization');
     expect(asText).not.toContain('uhs0');
+  });
+});
+
+// v6.3.17 (audit P5-10 + P1-05): the attempt loop is not a retry
+// loop, and HTTP failures arrive as RESOLVED statuscode objects
+// under Http's one contract — named 'http-error', never
+// 'network-error'.
+const okStatuscode = (status: number, body: any) => () =>
+  Promise.resolve({
+    statuscode: status,
+    headers: {},
+    body,
+    message: 'Error fetching emerald.xboxservices.com',
+  });
+// A transport failure: a rejection with NO response on it.
+const networkFail = () => () => Promise.reject(new Error('Network Error'));
+const unparseable = () => ok({something: 'else'});
+
+describe('getSubscriptionPlanWithDiagnostics (v6.3.17 attempt rules)', () => {
+  beforeEach(() => {
+    (global as any).__httpQueue = [];
+    (global as any).__httpCalls = [];
+  });
+
+  it('a 500 on attempt A stops the loop — no B/C requests', async () => {
+    (global as any).__httpQueue = [
+      failHttp(500, {error: {code: 'InternalError'}}),
+      ok(PSBOX_SHAPE),
+      ok(PSBOX_SHAPE),
+    ];
+    const api = new WebApi(FAKE_TOKEN, mpProvider());
+    const outcome = await api.getSubscriptionPlanWithDiagnostics();
+    expect(outcome.result.kind).toBe('unknown');
+    expect((global as any).__httpCalls).toHaveLength(1);
+    expect(outcome.diagnostics).toHaveLength(1);
+    expect(outcome.diagnostics[0].outcome).toBe('http-error');
+    expect(outcome.diagnostics[0].status).toBe(500);
+  });
+
+  it('a 429 stops the loop', async () => {
+    (global as any).__httpQueue = [
+      failHttp(429, {error: {code: 'TooManyRequests'}}),
+      ok(PSBOX_SHAPE),
+    ];
+    const api = new WebApi(FAKE_TOKEN, mpProvider());
+    const outcome = await api.getSubscriptionPlanWithDiagnostics();
+    expect(outcome.result.kind).toBe('unknown');
+    expect((global as any).__httpCalls).toHaveLength(1);
+    expect(outcome.diagnostics[0].outcome).toBe('http-error');
+    expect(outcome.diagnostics[0].status).toBe(429);
+  });
+
+  it('a network error (no response) stops the loop as network-error', async () => {
+    (global as any).__httpQueue = [networkFail(), ok(PSBOX_SHAPE)];
+    const api = new WebApi(FAKE_TOKEN, mpProvider());
+    const outcome = await api.getSubscriptionPlanWithDiagnostics();
+    expect(outcome.result.kind).toBe('unknown');
+    expect((global as any).__httpCalls).toHaveLength(1);
+    expect(outcome.diagnostics[0].outcome).toBe('network-error');
+    expect(outcome.diagnostics[0].status).toBeNull();
+  });
+
+  it('a RESOLVED statuscode object is an http-error and stops on 5xx', async () => {
+    (global as any).__httpQueue = [
+      okStatuscode(503, {error: {code: 'ServiceUnavailable'}}),
+      ok(PSBOX_SHAPE),
+    ];
+    const api = new WebApi(FAKE_TOKEN, mpProvider());
+    const outcome = await api.getSubscriptionPlanWithDiagnostics();
+    expect(outcome.result.kind).toBe('unknown');
+    expect((global as any).__httpCalls).toHaveLength(1);
+    expect(outcome.diagnostics[0].outcome).toBe('http-error');
+    expect(outcome.diagnostics[0].status).toBe(503);
+  });
+
+  it('a RESOLVED statuscode 400 advances to the next variant', async () => {
+    (global as any).__httpQueue = [
+      okStatuscode(400, {error: {code: 'InvalidRequest'}}),
+      ok(PSBOX_SHAPE),
+    ];
+    const api = new WebApi(FAKE_TOKEN, mpProvider());
+    const outcome = await api.getSubscriptionPlanWithDiagnostics();
+    expect(outcome.result.kind).toBe('active');
+    expect((global as any).__httpCalls).toHaveLength(2);
+    expect(outcome.diagnostics[0].outcome).toBe('http-error');
+    expect(outcome.diagnostics[0].status).toBe(400);
+    expect(outcome.diagnostics[1].outcome).toBe('parsed');
+  });
+
+  it('variant C parsing never decides the result — parsed-diagnostic, final unknown', async () => {
+    (global as any).__httpQueue = [
+      unparseable(),
+      unparseable(),
+      ok(PSBOX_SHAPE),
+    ];
+    const api = new WebApi(FAKE_TOKEN, mpProvider());
+    const outcome = await api.getSubscriptionPlanWithDiagnostics();
+    // The {} control DID parse — but a control request must not
+    // manufacture a plan result, so the fetch stays 'unknown'.
+    expect(outcome.result.kind).toBe('unknown');
+    expect((global as any).__httpCalls).toHaveLength(3);
+    expect((global as any).__httpCalls[2][3]).toEqual({});
+    expect(outcome.diagnostics.map(d => d.variant)).toEqual(['A', 'B', 'C']);
+    expect(outcome.diagnostics.map(d => d.outcome)).toEqual([
+      'unparseable',
+      'unparseable',
+      'parsed-diagnostic',
+    ]);
+  });
+});
+
+describe('planCache (P1-02 + P3-12.3 shared single-owner cache)', () => {
+  const OUTCOME: any = {
+    result: {kind: 'none', lastPlanName: null},
+    diagnostics: [],
+  };
+  const OUTCOME2: any = {result: {kind: 'unknown'}, diagnostics: []};
+
+  beforeEach(() => {
+    clearPlanCache();
+  });
+
+  it('runs the fetcher once for two concurrent calls with the same uhs', async () => {
+    const fetcher = jest.fn(() => Promise.resolve(OUTCOME));
+    const [a, b] = await Promise.all([
+      getOrFetchPlan('uhs-a', fetcher),
+      getOrFetchPlan('uhs-a', fetcher),
+    ]);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(a).toBe(OUTCOME);
+    expect(b).toBe(OUTCOME);
+  });
+
+  it('serves later calls from the cache within the TTL', async () => {
+    const fetcher = jest.fn(() => Promise.resolve(OUTCOME));
+    await getOrFetchPlan('uhs-a', fetcher);
+    const again = await getOrFetchPlan('uhs-a', fetcher);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(again).toBe(OUTCOME);
+    expect(getCachedPlan('uhs-a')).toBe(OUTCOME);
+  });
+
+  it('refetches once the TTL has expired', async () => {
+    const t0 = 1700000000000;
+    const fetcher = jest.fn(() => Promise.resolve(OUTCOME));
+    await getOrFetchPlan('uhs-a', fetcher, {now: t0});
+    expect(getCachedPlan('uhs-a', t0 + PLAN_CACHE_TTL_MS - 1)).toBe(OUTCOME);
+    expect(getCachedPlan('uhs-a', t0 + PLAN_CACHE_TTL_MS + 1)).toBeNull();
+    await getOrFetchPlan('uhs-a', fetcher, {now: t0 + PLAN_CACHE_TTL_MS + 1});
+    expect(fetcher).toHaveBeenCalledTimes(2);
+  });
+
+  it('refetches for a different uhs', async () => {
+    const fetcher = jest.fn(() => Promise.resolve(OUTCOME));
+    await getOrFetchPlan('uhs-a', fetcher);
+    await getOrFetchPlan('uhs-b', fetcher);
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(getCachedPlan('uhs-a')).toBeNull();
+    expect(getCachedPlan('uhs-b')).toBe(OUTCOME);
+  });
+
+  it('a forced call bypasses the cache and refreshes it', async () => {
+    let calls = 0;
+    const fetcher = jest.fn(() =>
+      Promise.resolve(calls++ === 0 ? OUTCOME : OUTCOME2),
+    );
+    await getOrFetchPlan('uhs-a', fetcher);
+    const forced = await getOrFetchPlan('uhs-a', fetcher, {force: true});
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(forced).toBe(OUTCOME2);
+    expect(getCachedPlan('uhs-a')).toBe(OUTCOME2);
   });
 });
