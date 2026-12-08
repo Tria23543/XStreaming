@@ -1,1 +1,1 @@
-{"exclude":["node_modules","__tests__"],"extends":"@tsconfig/react-native/tsconfig.json"}
+{"exclude":["node_modules","__tests__"],"extends":"@react-native/typescript-config/tsconfig.json"}
