@@ -14,6 +14,14 @@ jobs:
       - name: Check out the ios branch
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
+      # Must precede setup-node: its yarn cache support invokes the
+      # global yarn, which is 1.x on the runner and hard-errors
+      # against this project's packageManager: yarn@4.2.2 field
+      # unless Corepack is already enabled (run #39 failed exactly
+      # there, in 14 s, before any install).
+      - name: Enable Corepack
+        run: corepack enable
+
       - name: Set up Node
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
@@ -39,6 +47,11 @@ jobs:
     steps:
       - name: Check out the ios branch
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      # See the test job: Corepack must be enabled before
+      # setup-node's yarn cache logic runs.
+      - name: Enable Corepack
+        run: corepack enable
 
       - name: Set up Node
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
