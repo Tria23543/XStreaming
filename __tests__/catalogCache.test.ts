@@ -34,6 +34,7 @@ const {
   projectTitle,
   emptySections,
   CATALOG_TTL_MS,
+  catalogOwnerOf,
 } = require('../src/store/catalogCache');
 const {storage} = require('../src/store/mmkv');
 
@@ -139,5 +140,29 @@ describe('catalogCache', () => {
     const good = projectTitle(sampleTitle('a'));
     expect(good.Image_Tile).toEqual({URL: '//example.com/tile.jpg'});
     expect(good.Image_Poster).toEqual({URL: '//example.com/poster.jpg'});
+  });
+});
+
+// catalogOwnerOf moved here from Cloud.jsx under P6-12; it decides
+// which account a cached catalog belongs to, so its claim-reading
+// rules are pinned: web-token shape (data.DisplayClaims.xui), uhs
+// preferred, gamertag as fallback, null for anything else.
+describe('catalogOwnerOf', () => {
+  it('reads the user hash from the web token claims', () => {
+    const token = {data: {DisplayClaims: {xui: [{uhs: 'hash123', gtg: 'Tag'}]}}};
+    expect(catalogOwnerOf(token)).toBe('hash123');
+  });
+
+  it('falls back to the gamertag when no user hash is present', () => {
+    const token = {data: {DisplayClaims: {xui: [{gtg: 'SomeTag'}]}}};
+    expect(catalogOwnerOf(token)).toBe('SomeTag');
+  });
+
+  it('returns null for missing or malformed tokens', () => {
+    expect(catalogOwnerOf(null)).toBeNull();
+    expect(catalogOwnerOf(undefined)).toBeNull();
+    expect(catalogOwnerOf({})).toBeNull();
+    expect(catalogOwnerOf({data: {}})).toBeNull();
+    expect(catalogOwnerOf({data: {DisplayClaims: {xui: []}}})).toBeNull();
   });
 });
