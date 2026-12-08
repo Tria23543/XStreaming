@@ -16,6 +16,11 @@ XStreaming is an open-source mobile client for xCloud and Xbox home streaming, g
 
 > DISCLAIMER: XStreaming is not affiliated with Microsoft, Xbox. All rights and trademarks are property of their respective owners.
 
+## Notes
+
+- **Minimum iOS version: 16.6.**
+- **Token storage:** your Xbox sign-in tokens (including the Microsoft refresh token) are stored in the iOS Keychain. In versions before 6.3.17 they were stored unencrypted in the app's local storage.
+
 ## Windows/MacOS/Linux(steamOS)
 
 If you are looking for Windows/MacOS/Linux(steamOS) Xbox streaming application, you can use [XStreaming-desktop](https://github.com/Geocld/XStreaming-desktop) or [Greenlight](https://github.com/unknownskl/greenlight).
