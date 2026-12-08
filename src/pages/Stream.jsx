@@ -40,7 +40,6 @@ import {
   setGpState,
   resetButtonState,
 } from '../common/gamepadState';
-import {useSafeAreaInsets} from 'react-native-safe-area-context';
 
 const log = debugFactory('StreamScreen');
 
@@ -179,9 +178,6 @@ function StreamScreen({navigation, route}) {
   // Same idea for connection state: repeated identical messages
   // must not re-render; only a real transition updates state.
   const connectStateRef = React.useRef('');
-  // P4-17: keep the quick-menu button out of the home-indicator /
-  // gesture corner on notched devices.
-  const insets = useSafeAreaInsets();
 
   React.useEffect(() => {
     const _settings = getSettings();
@@ -1442,13 +1438,14 @@ function StreamScreen({navigation, route}) {
         </Modal>
       </Portal>
 
-      {/* P4-17: offset by the safe-area insets so the button stays
-          out of the home-indicator / gesture corner. */}
-      <View
-        style={[
-          styles.quickMenu,
-          {right: 5 + insets.right, bottom: 5 + insets.bottom},
-        ]}>
+      {/* v6.3.23: positioned by styles.quickMenu alone — the exact
+          v6.3.16 geometry. The v6.3.17 P4-17 inset offset that used
+          to be applied here moved the button left/up by the safe-area
+          insets (59/21 pt on Glenda's 14 Pro Max landscape) and into
+          the gamepad's A button; see FIXES-V6323-2026-12-08.md. Do
+          not re-add an inset offset without re-running the layout
+          geometry test (__tests__/streamGamepadLayout.test.tsx). */}
+      <View style={styles.quickMenu}>
         <IconButton
           icon="menu"
           size={28}
@@ -1530,5 +1527,11 @@ const styles = StyleSheet.create({
     lineHeight: 22,
   },
 });
+
+// Exported for the stream/gamepad layout geometry regression test
+// (__tests__/streamGamepadLayout.test.tsx), which asserts the
+// v6.3.16 quick-menu anchor values and its clearance from every
+// virtual-gamepad element.
+export const quickMenuStyle = styles.quickMenu;
 
 export default StreamScreen;
