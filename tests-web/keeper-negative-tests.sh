@@ -43,6 +43,24 @@ code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$K?action=gssv" -H 'Conte
   -d '{"offering":"xcloud","host":"evil.example","path":"/v5/sessions/cloud/play","method":"POST"}')
 [ "$code" != "200" ]; check "gssv proxy does not serve foreign hosts" $?
 
+# 7b. State-changing actions reject GET (review H-1): a GET logout
+#     must NOT destroy anything.
+code=$(curl -s -o /dev/null -w '%{http_code}' "$K?action=logout")
+[ "$code" = "405" ]; check "GET logout rejected (405)" $?
+code=$(curl -s -o /dev/null -w '%{http_code}' "$K?action=complete")
+[ "$code" = "405" ]; check "GET complete rejected (405)" $?
+
+# 7c. State-changing actions reject a missing Origin (fail closed).
+code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$K?action=logout")
+[ "$code" = "403" ] || [ "$code" = "401" ]; check "POST logout without Origin/session refused" $?
+
+# 8. Proxy host bypass attempt (review C-1): the userinfo trick
+#    must never be proxied. Signed-out it refuses at the session
+#    gate; the assertion is simply "never 200 with content".
+code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$K?action=xbox" -H 'Content-Type: application/json' \
+  -d '{"host":"xboxlive.com:443@evil.example","path":"/users/me/profile/settings","method":"GET"}')
+[ "$code" != "200" ]; check "userinfo host bypass not proxied" $?
+
 # 7. Data files are not web-accessible (if keeper-data sits under
 #    the web root despite the README, the .htaccess must deny).
 base=$(echo "$K" | sed 's|/api/passkeeper.php||')

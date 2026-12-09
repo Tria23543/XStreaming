@@ -33,6 +33,14 @@
 
 declare(strict_types=1);
 
+// Review M-4/H-3 hardening, before anything else runs: PHP warnings
+// must never reach the response (they can carry absolute paths), and
+// files this process creates start life owner-only.
+umask(0077);
+ini_set('display_errors', '0');
+ini_set('log_errors', '1');
+error_reporting(E_ALL);
+
 // ---------------------------------------------------------------------
 // Configuration
 // ---------------------------------------------------------------------
@@ -64,6 +72,24 @@ function data_dir(): string
     }
     if (!is_dir($dir)) {
         mkdir($dir, 0700, true);
+    }
+    // Review H-3: the vault key sits beside the ciphertext, so the
+    // data directory must NEVER be web-accessible. If it resolves
+    // inside the document root, fail closed — a misconfigured
+    // deployment must be loud, not silently downloadable.
+    static $checked = false;
+    if (!$checked) {
+        $checked = true;
+        $real = realpath($dir);
+        $docroot = realpath($_SERVER['DOCUMENT_ROOT'] ?? '');
+        if ($real !== false && $docroot !== false
+            && strpos($real, $docroot) === 0) {
+            http_response_code(500);
+            header('Content-Type: application/json');
+            echo json_encode(['error' => 'keeper_misconfigured']);
+            exit;
+        }
+        ini_set('error_log', $dir . '/php-errors.log');
     }
     return $dir;
 }
@@ -130,16 +156,27 @@ function fail(string $code, int $status = 400, string $event = ''): void
 function wrap_key(): string
 {
     $path = key_path();
-    if (is_file($path)) {
-        $raw = file_get_contents($path);
-        $key = $raw === false ? '' : b64url_decode(trim($raw));
-        if (strlen($key) === 32) {
-            return $key;
-        }
+    // Review L-2: creation is serialised with an exclusive lock and
+    // the file is re-read inside it, so two concurrent first-ever
+    // requests cannot generate different keys and orphan each
+    // other's ciphertext.
+    $fh = fopen($path, 'c+');
+    if ($fh === false) {
+        fail('crypto_failed', 500, 'wrapkey');
     }
-    $key = random_bytes(32);
-    file_put_contents($path, b64url_encode($key), LOCK_EX);
-    chmod($path, 0600);
+    flock($fh, LOCK_EX);
+    $raw = stream_get_contents($fh);
+    $key = $raw === false || $raw === '' ? '' : b64url_decode(trim($raw));
+    if (strlen($key) !== 32) {
+        $key = random_bytes(32);
+        ftruncate($fh, 0);
+        rewind($fh);
+        fwrite($fh, b64url_encode($key));
+        fflush($fh);
+        chmod($path, 0600);
+    }
+    flock($fh, LOCK_UN);
+    fclose($fh);
     return $key;
 }
 
@@ -210,7 +247,7 @@ function save_json_file(string $path, array $data): void
 function device_key(): array
 {
     $stored = load_json_file(device_path());
-    if ($stored !== null && isset($stored['jwk']['x'], $stored['jwk']['y'], $stored['pem'])) {
+    if ($stored !== null && isset($stored['jwk']['x'], $stored['jwk']['y'], $stored['pem'], $stored['d'])) {
         return $stored;
     }
     $res = openssl_pkey_new([
@@ -227,6 +264,8 @@ function device_key(): array
     $y = str_pad($details['ec']['y'], 32, "\x00", STR_PAD_LEFT);
     $record = [
         'pem' => $pem,
+        // Private scalar, for the digest-signing path (C-4 fix).
+        'd'   => b64url_encode(str_pad($details['ec']['d'], 32, "\x00", STR_PAD_LEFT)),
         'jwk' => [
             'use' => 'sig',
             'alg' => 'ES256',
@@ -240,71 +279,229 @@ function device_key(): array
     return $record;
 }
 
-/** DER-encoded ECDSA signature -> raw r||s (64 bytes for P-256). */
-function ecdsa_der_to_raw(string $der): string
+// ---------------------------------------------------------------------
+// P-256 arithmetic for ECDSA over a digest.
+//
+// Review C-4: the native signer (XalManager.m) uses
+// kSecKeyAlgorithmECDSASignatureDigestX962SHA256 — it signs the
+// SHA-256 DIGEST directly, without hashing again. PHP's
+// openssl_sign() always hashes its input, so it cannot reproduce
+// that. The keeper therefore does the ECDSA step itself: plain
+// affine P-256 point arithmetic via GMP when available, bcmath
+// otherwise (slower, still seconds at worst for a sign-in flow).
+// ---------------------------------------------------------------------
+
+const P256_P  = 'FFFFFFFF00000001000000000000000000000000FFFFFFFFFFFFFFFFFFFFFFFF';
+const P256_B  = '5AC635D8AA3A93E7B3EBBD55769886BC651D06B0CC53B0F63BCE3C3E27D2604B';
+const P256_GX = '6B17D1F2E12C4247F8BCE6E563A440F277037D812DEB33A0F4A13945D898C296';
+const P256_GY = '4FE342E2FE1A7F9B8EE7EB4A7C0F9E162BCE33576B315ECECBB6406837BF51F5';
+const P256_N  = 'FFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551';
+
+function bi_gmp(): bool
 {
-    $offset = 0;
-    $readLen = function () use ($der, &$offset): int {
-        $b = ord($der[$offset++]);
-        if ($b < 0x80) {
-            return $b;
-        }
-        $n = $b & 0x7f;
-        $len = 0;
-        for ($i = 0; $i < $n; $i++) {
-            $len = ($len << 8) | ord($der[$offset++]);
-        }
-        return $len;
-    };
-    if (ord($der[$offset++]) !== 0x30) {
-        fail('crypto_failed', 500, 'der');
+    static $has = null;
+    if ($has === null) {
+        $has = extension_loaded('gmp');
     }
-    $readLen(); // sequence length
-    $ints = [];
-    for ($k = 0; $k < 2; $k++) {
-        if (ord($der[$offset++]) !== 0x02) {
-            fail('crypto_failed', 500, 'der');
+    return $has;
+}
+/** Bignum from hex string. Representation: GMP object or decimal string. */
+function bi_hex(string $hex)
+{
+    if (bi_gmp()) {
+        return gmp_init($hex, 16);
+    }
+    // bcmath path: convert hex to decimal digit by digit.
+    $dec = '0';
+    foreach (str_split($hex) as $c) {
+        $dec = bcadd(bcmul($dec, '16'), (string) hexdec($c));
+    }
+    return $dec;
+}
+function bi_bin(string $bin)
+{
+    return bi_hex(bin2hex($bin));
+}
+function bi_str($a): string
+{
+    return bi_gmp() ? gmp_strval($a) : (string) $a;
+}
+function bi_add($a, $b) { return bi_gmp() ? gmp_add($a, $b) : bcadd((string) $a, (string) $b); }
+function bi_sub($a, $b) { return bi_gmp() ? gmp_sub($a, $b) : bcsub((string) $a, (string) $b); }
+function bi_mul($a, $b) { return bi_gmp() ? gmp_mul($a, $b) : bcmul((string) $a, (string) $b); }
+function bi_cmp($a, $b): int { return bi_gmp() ? gmp_cmp($a, $b) : bccomp((string) $a, (string) $b); }
+function bi_mod($a, $m)
+{
+    if (bi_gmp()) {
+        $r = gmp_mod($a, $m);
+        return $r;
+    }
+    $r = bcmod((string) $a, (string) $m);
+    if ($r[0] === '-') {
+        $r = bcadd($r, (string) $m);
+    }
+    return $r;
+}
+function bi_modinv($a, $m)
+{
+    if (bi_gmp()) {
+        return gmp_invert($a, $m);
+    }
+    // Extended Eucldiean algorithm over bcmath decimal strings.
+    $a = bcmod((string) $a, (string) $m);
+    if ($a[0] === '-') {
+        $a = bcadd($a, (string) $m);
+    }
+    [$old_r, $r] = [$a, (string) $m];
+    [$old_s, $s] = ['1', '0'];
+    while (bccomp($r, '0') !== 0) {
+        $q = bcdiv($old_r, $r, 0);
+        [$old_r, $r] = [$r, bcsub($old_r, bcmul($q, $r))];
+        [$old_s, $s] = [$s, bcsub($old_s, bcmul($q, $s))];
+    }
+    if (bccomp($old_r, '1') !== 0) {
+        fail('crypto_failed', 500, 'invmod');
+    }
+    $inv = bcmod($old_s, (string) $m);
+    if ($inv[0] === '-') {
+        $inv = bcadd($inv, (string) $m);
+    }
+    return $inv;
+}
+/** Field helpers modulo the curve prime. */
+function fp_add($a, $b) { return bi_mod(bi_add($a, $b), bi_hex(P256_P)); }
+function fp_sub($a, $b) { return bi_mod(bi_sub($a, $b), bi_hex(P256_P)); }
+function fp_mul($a, $b) { return bi_mod(bi_mul($a, $b), bi_hex(P256_P)); }
+function fp_inv($a) { return bi_modinv($a, bi_hex(P256_P)); }
+
+/** Affine point add; null is the point at infinity. */
+function ec_add(?array $p1, ?array $p2): ?array
+{
+    if ($p1 === null) {
+        return $p2;
+    }
+    if ($p2 === null) {
+        return $p1;
+    }
+    [$x1, $y1] = $p1;
+    [$x2, $y2] = $p2;
+    if (bi_cmp($x1, $x2) === 0) {
+        if (bi_cmp(fp_add($y1, $y2), bi_hex('0')) === 0) {
+            return null; // P + (-P)
         }
-        $len = $readLen();
-        $ints[] = substr($der, $offset, $len);
-        $offset += $len;
+        // Double: slope = (3x^2 + a) / 2y, a = p - 3.
+        $num = fp_add(fp_mul(bi_hex('3'), fp_mul($x1, $x1)), bi_sub(bi_hex(P256_P), bi_hex('3')));
+        $slope = fp_mul($num, fp_inv(fp_mul(bi_hex('2'), $y1)));
+    } else {
+        $slope = fp_mul(fp_sub($y2, $y1), fp_inv(fp_sub($x2, $x1)));
     }
-    $out = '';
-    foreach ($ints as $int) {
-        $int = ltrim($int, "\x00");
-        $out .= str_pad($int, 32, "\x00", STR_PAD_LEFT);
+    $x3 = fp_sub(fp_sub(fp_mul($slope, $slope), $x1), $x2);
+    $y3 = fp_sub(fp_mul($slope, fp_sub($x1, $x3)), $y1);
+    return [$x3, $y3];
+}
+function ec_mul($k, array $point): ?array
+{
+    $result = null;
+    $addend = $point;
+    $bits = bi_gmp() ? gmp_strval($k, 2) : dec_to_bin((string) $k);
+    for ($i = strlen($bits) - 1; $i >= 0; $i--) {
+        if ($bits[$i] === '1') {
+            $result = ec_add($result, $addend);
+        }
+        if ($i > 0) {
+            $addend = ec_add($addend, $addend);
+        }
     }
-    return $out;
+    return $result;
+}
+function dec_to_bin(string $dec): string
+{
+    $bin = '';
+    while (bccomp($dec, '0') > 0) {
+        $bin = (bcmod($dec, '2') === '1' ? '1' : '0') . $bin;
+        $dec = bcdiv($dec, '2', 0);
+    }
+    return $bin === '' ? '0' : $bin;
+}
+function bi_to_32bytes($a): string
+{
+    $hex = bi_gmp() ? gmp_strval($a, 16) : dec_to_hex((string) $a);
+    if (strlen($hex) > 64) {
+        fail('crypto_failed', 500, 'siglen');
+    }
+    return hex2bin(str_pad($hex, 64, '0', STR_PAD_LEFT));
+}
+function dec_to_hex(string $dec): string
+{
+    $hex = '';
+    while (bccomp($dec, '0') > 0) {
+        $hex = dechex((int) bcmod($dec, '16')) . $hex;
+        $dec = bcdiv($dec, '16', 0);
+    }
+    return $hex === '' ? '0' : $hex;
+}
+
+/** ECDSA-sign a 32-byte digest with private scalar $dBin; returns raw r||s. */
+function ec_sign_digest(string $digest, string $dBin): string
+{
+    $n = bi_hex(P256_N);
+    $d = bi_bin($dBin);
+    $z = bi_bin($digest);
+    $g = [bi_hex(P256_GX), bi_hex(P256_GY)];
+    for ($attempt = 0; $attempt < 5; $attempt++) {
+        $kBytes = random_bytes(32);
+        $k = bi_mod(bi_bin($kBytes), bi_sub($n, bi_hex('1')));
+        $k = bi_add($k, bi_hex('1'));
+        $point = ec_mul($k, $g);
+        if ($point === null) {
+            continue;
+        }
+        $r = bi_mod($point[0], $n);
+        if (bi_cmp($r, bi_hex('0')) === 0) {
+            continue;
+        }
+        // s = k^-1 (z + r*d) mod n
+        $s = bi_mod(
+            bi_mul(bi_modinv($k, $n), bi_add($z, bi_mod(bi_mul($r, $d), $n))),
+            $n
+        );
+        if (bi_cmp($s, bi_hex('0')) === 0) {
+            continue;
+        }
+        return bi_to_32bytes($r) . bi_to_32bytes($s);
+    }
+    fail('crypto_failed', 500, 'sign');
 }
 
 /**
- * The Xbox proof-of-possession Signature header, byte-identical to
- * the native XalManager's: base64( version(4B BE, 0) ||
- * filetime(8B BE) || rawSig ), where rawSig signs SHA-256 of
- * version || filetime || METHOD\0 || path+query\0 || auth\0 || body\0.
+ * The Xbox proof-of-possession Signature header, byte-exact against
+ * the device-proven native signer (ios/XStreaming/xstreaming/
+ * XalManager.m sign:):
+ *   signed bytes = {0,0,0,1,0} || filetime(BE) || 0x00 ||
+ *                  "POST" 0x00 || path (NO query) 0x00 ||
+ *                  authorization 0x00 || body 0x00
+ *   digest = SHA-256(signed bytes); signature = ECDSA over the
+ *   digest itself (X962 digest algorithm — no second hash).
+ *   header = base64( {0,0,0,1} || filetime(BE) || raw r||s )
  */
 function xbox_sign(string $url, string $authorization, string $body): string
 {
     $key = device_key();
     $parts = parse_url($url);
-    $path = ($parts['path'] ?? '/') . (isset($parts['query']) ? '?' . $parts['query'] : '');
+    $path = $parts['path'] ?? '/';
 
     $filetime = (time() + 11644473600) * 10000000;
     $ts = pack('NN', intdiv($filetime, 4294967296), $filetime % 4294967296);
-    $version = pack('N', 0);
 
-    $toSign = $version . $ts
+    $toSign = "\x00\x00\x00\x01\x00" . $ts . "\x00"
         . 'POST' . "\x00"
         . $path . "\x00"
         . $authorization . "\x00"
         . $body . "\x00";
 
-    $der = '';
-    $ok = openssl_sign(hash('sha256', $toSign, true), $der, $key['pem'], OPENSSL_ALGO_SHA256);
-    if (!$ok) {
-        fail('crypto_failed', 500, 'sign');
-    }
-    return base64_encode($version . $ts . ecdsa_der_to_raw($der));
+    $digest = hash('sha256', $toSign, true);
+    $rawSig = ec_sign_digest($digest, b64url_decode($key['d']));
+    return base64_encode("\x00\x00\x00\x01" . $ts . $rawSig);
 }
 
 function uuid4(): string
@@ -326,6 +523,11 @@ function http_request(string $method, string $url, array $headers, ?string $body
     $ch = curl_init($url);
     $hdrs = [];
     foreach ($headers as $k => $v) {
+        // Review L-4: header values are never allowed to smuggle a
+        // second header (names are allowlisted at the call sites).
+        if (preg_match('/[\r\n]/', (string) $v)) {
+            fail('bad_header', 400, 'http');
+        }
         $hdrs[] = $k . ': ' . $v;
     }
     curl_setopt_array($ch, [
@@ -335,11 +537,27 @@ function http_request(string $method, string $url, array $headers, ?string $body
         CURLOPT_TIMEOUT        => HTTP_TIMEOUT,
         CURLOPT_HEADER         => true,
     ]);
+    // Review L-5: cap the buffered response at 10 MB, like the
+    // app's HTTP layer (audit §3.1) — an oversized body aborts the
+    // transfer instead of exhausting the shared PHP worker. The
+    // write callback accumulates (RETURNTRANSFER off).
+    $received = 0;
+    $raw = '';
+    curl_setopt($ch, CURLOPT_WRITEFUNCTION,
+        function ($ch, string $chunk) use (&$received, &$raw): int {
+            $received += strlen($chunk);
+            if ($received > 10 * 1024 * 1024) {
+                return 0; // aborts the transfer
+            }
+            $raw .= $chunk;
+            return strlen($chunk);
+        });
+    curl_setopt($ch, CURLOPT_RETURNTRANSFER, false);
     if ($body !== null) {
         curl_setopt($ch, CURLOPT_POSTFIELDS, $body);
     }
-    $raw = curl_exec($ch);
-    if ($raw === false) {
+    $ok = curl_exec($ch);
+    if ($ok === false && $received <= 10 * 1024 * 1024) {
         $errno = curl_errno($ch);
         curl_close($ch);
         klog('http', 'transport_error errno=' . $errno);
@@ -486,7 +704,12 @@ function ms_refresh_user_token(string $refreshToken): array
         'Content-Type'  => 'application/x-www-form-urlencoded',
         'Cache-Control' => 'no-store, must-revalidate, no-cache',
     ], $body);
-    need($status === 200 && is_array($data) && !empty($data['access_token']), 'UserTokenRefresh');
+    // Review M-2: match the app exactly — refresh runs through
+    // validateOAuthTokenData(…, requireRefreshToken=true); a reply
+    // without a refresh token fails closed instead of silently
+    // keeping a possibly-dead one.
+    need($status === 200 && is_array($data)
+        && !empty($data['access_token']) && !empty($data['refresh_token']), 'UserTokenRefresh');
     return $data;
 }
 
@@ -568,43 +791,80 @@ function vault_save(array $vault): void
     save_json_file(vault_path(), $vault);
 }
 
+/** Overwrite-then-unlink (shared hosting, best effort). */
+function shred_file(string $p): void
+{
+    if (is_file($p)) {
+        $len = filesize($p);
+        if ($len > 0) {
+            file_put_contents($p, random_bytes($len));
+        }
+        unlink($p);
+    }
+}
+
 function vault_destroy(): void
 {
-    foreach ([vault_path(), device_path()] as $p) {
-        if (is_file($p)) {
-            // Overwrite before unlink: shared hosting, best effort.
-            $len = filesize($p);
-            if ($len > 0) {
-                file_put_contents($p, random_bytes($len));
-            }
-            unlink($p);
+    // Review L-3: destruction is uniform — vault, device key, AND
+    // the wrap key (without it, any ciphertext left behind anywhere
+    // is dead bytes), all overwritten before unlink.
+    foreach ([vault_path(), device_path(), key_path()] as $p) {
+        shred_file($p);
+    }
+}
+
+/**
+ * Review H-2: serialise vault read-modify-write. PHP requests are
+ * independent processes; page startup fires plan + xbox +
+ * streamregions concurrently, and two refreshes racing on one
+ * refresh token can persist an already-rotated (dead) token — the
+ * exact failure the app fixed with single-flight + revision
+ * guards (audit A-12 / P1-07). One flock around the whole
+ * check-refresh-save sequence is the server-side equivalent.
+ */
+function with_vault_lock(callable $fn)
+{
+    $fh = fopen(data_dir() . '/vault.lock', 'c');
+    if ($fh === false) {
+        fail('storage_failed', 500, 'lock');
+    }
+    flock($fh, LOCK_EX);
+    try {
+        return $fn();
+    } finally {
+        flock($fh, LOCK_UN);
+        fclose($fh);
+    }
+}
+
+function sisu_is_fresh($sisu): bool
+{
+    if (!is_array($sisu)) {
+        return false;
+    }
+    foreach (['TitleToken', 'UserToken', 'AuthorizationToken'] as $part) {
+        $na = $sisu[$part]['NotAfter'] ?? null;
+        if (!is_string($na) || strtotime($na) === false || strtotime($na) < time() + 60) {
+            return false;
         }
     }
+    return true;
 }
 
 /** Ensure the vault's Sisu token is fresh; refresh the chain if not. */
 function vault_fresh_sisu(array $vault): array
 {
-    $sisu = $vault['sisuToken'] ?? null;
-    $fresh = false;
-    if (is_array($sisu)) {
-        $fresh = true;
-        foreach (['TitleToken', 'UserToken', 'AuthorizationToken'] as $part) {
-            $na = $sisu[$part]['NotAfter'] ?? null;
-            if (!is_string($na) || strtotime($na) === false || strtotime($na) < time() + 60) {
-                $fresh = false;
-                break;
-            }
-        }
-    }
-    if ($fresh) {
+    if (sisu_is_fresh($vault['sisuToken'] ?? null)) {
         return $vault;
     }
     $user = ms_refresh_user_token($vault['refreshToken']);
-    // A-12 discipline (app v6.3.29): a rotated refresh token replaces
-    // the stored one immediately; the old one may already be dead.
-    if (!empty($user['refresh_token']) && $user['refresh_token'] !== $vault['refreshToken']) {
+    // Review M-1 (A-12 discipline, as the app implements it): a
+    // rotated refresh token is persisted IMMEDIATELY — before the
+    // device/Sisu steps that might fail transiently — because the
+    // old token may already be dead the moment the rotation lands.
+    if ($user['refresh_token'] !== $vault['refreshToken']) {
         $vault['refreshToken'] = $user['refresh_token'];
+        vault_save($vault);
     }
     $device = ms_device_token();
     $vault['sisuToken'] = ms_sisu_authorize(
@@ -619,11 +879,16 @@ function vault_fresh_sisu(array $vault): array
 
 function require_vault(): array
 {
-    $vault = vault_load();
-    if ($vault === null || empty($vault['refreshToken'])) {
-        fail('not_signed_in', 401, 'session');
-    }
-    return vault_fresh_sisu($vault);
+    // Review H-2: the whole load-check-refresh runs under the vault
+    // lock, and the vault is RE-LOADED inside it — a concurrent
+    // request may already have refreshed while this one waited.
+    return with_vault_lock(function (): array {
+        $vault = vault_load();
+        if ($vault === null || empty($vault['refreshToken'])) {
+            fail('not_signed_in', 401, 'session');
+        }
+        return vault_fresh_sisu($vault);
+    });
 }
 
 // ---------------------------------------------------------------------
@@ -647,7 +912,16 @@ function session_path(string $id): string
 function session_start_new(): void
 {
     $id = bin2hex(random_bytes(32));
-    file_put_contents(session_path($id), json_encode(['createdAt' => time()]), LOCK_EX);
+    // Review M-3: the session is bound to the vault's generation.
+    // A sign-in mints a fresh generation; a session from an older
+    // generation (e.g. one stolen before a logout) can never become
+    // valid again just because a new vault exists.
+    $vault = vault_load();
+    $rec = [
+        'createdAt'  => time(),
+        'generation' => $vault['generation'] ?? '',
+    ];
+    file_put_contents(session_path($id), json_encode($rec), LOCK_EX);
     setcookie(SESSION_COOKIE, $id, [
         'expires'  => time() + SESSION_TTL,
         'path'     => '/',
@@ -668,15 +942,20 @@ function session_valid(): bool
         return false;
     }
     $rec = json_decode((string) file_get_contents($p), true);
-    return is_array($rec) && (time() - ($rec['createdAt'] ?? 0)) < SESSION_TTL
-        && vault_load() !== null;
+    if (!is_array($rec) || (time() - ($rec['createdAt'] ?? 0)) >= SESSION_TTL) {
+        return false;
+    }
+    $vault = vault_load();
+    return $vault !== null
+        && ($rec['generation'] ?? '') !== ''
+        && hash_equals((string) ($vault['generation'] ?? ''), (string) $rec['generation']);
 }
 
 function session_destroy(): void
 {
     $id = session_id_from_cookie();
-    if ($id !== null && is_file(session_path($id))) {
-        unlink(session_path($id));
+    if ($id !== null) {
+        shred_file(session_path($id));
     }
     setcookie(SESSION_COOKIE, '', [
         'expires'  => time() - 3600,
@@ -687,6 +966,15 @@ function session_destroy(): void
     ]);
 }
 
+/** Logout destroys EVERY session record, not just the caller's. */
+function session_destroy_all(): void
+{
+    foreach (glob(data_dir() . '/sess_*.json') ?: [] as $f) {
+        shred_file($f);
+    }
+    session_destroy();
+}
+
 function require_session(): void
 {
     if (!session_valid()) {
@@ -694,15 +982,29 @@ function require_session(): void
     }
 }
 
-/** Same-origin guard for state-changing actions. */
+/**
+ * Same-origin guard for state-changing actions. Review H-1: the
+ * guard must FAIL CLOSED — an absent Origin is a failure, not a
+ * pass (non-browser clients and cross-site GET navigations send
+ * none, and they must not reach state-changing actions).
+ */
 function require_same_origin(): void
 {
     $origin = $_SERVER['HTTP_ORIGIN'] ?? null;
-    if ($origin !== null) {
-        $host = parse_url($origin, PHP_URL_HOST);
-        if ($host !== ($_SERVER['HTTP_HOST'] ?? '')) {
-            fail('bad_origin', 403, 'origin');
-        }
+    if ($origin === null) {
+        fail('bad_origin', 403, 'origin');
+    }
+    $host = parse_url($origin, PHP_URL_HOST);
+    if ($host !== ($_SERVER['HTTP_HOST'] ?? '')) {
+        fail('bad_origin', 403, 'origin');
+    }
+}
+
+/** State-changing actions are POST-only (review H-1). */
+function require_post(): void
+{
+    if (($_SERVER['REQUEST_METHOD'] ?? 'GET') !== 'POST') {
+        fail('method_not_allowed', 405, 'method');
     }
 }
 
@@ -713,23 +1015,45 @@ function require_same_origin(): void
 // allows catalog.gamepass.com (the app's catalogue source).
 // ---------------------------------------------------------------------
 
-function host_allowed(string $host, bool $apiProxy): bool
+/**
+ * Returns the VALIDATED hostname, or null. Review C-1: the previous
+ * version truncated at the first ':' before checking, so
+ * "xboxlive.com:443@attacker.example" validated as xboxlive.com
+ * while the URL built from the RAW input went to attacker.example
+ * with live tokens attached. This version follows the app's A-07
+ * semantics and is stricter where the app is lenient: userinfo,
+ * ports, schemes, fragments and whitespace are rejected outright,
+ * and callers must build URLs from the RETURNED hostname only —
+ * never from the raw input.
+ */
+function validated_host(string $host, bool $apiProxy): ?string
 {
     $h = strtolower(trim($host));
+    if ($h === '' || preg_match('/[\s@#]/', $h)) {
+        return null;
+    }
     $h = preg_replace('#^https?://#', '', $h);
     $h = explode('/', $h)[0];
     $h = explode('?', $h)[0];
-    $colon = strpos($h, ':');
-    if ($colon !== false) {
-        $h = substr($h, 0, $colon);
-    }
-    if ($h === '') {
-        return false;
+    if (strpos($h, ':') !== false) {
+        return null; // no ports — real Xbox hosts never carry one
     }
     if ($h === 'xboxlive.com' || substr($h, -13) === '.xboxlive.com') {
-        return true;
+        return $h;
     }
-    return $apiProxy && $h === 'catalog.gamepass.com';
+    if ($apiProxy && $h === 'catalog.gamepass.com') {
+        return $h;
+    }
+    return null;
+}
+
+/** Review M-6: proxy paths must not escape their prefix via dot segments. */
+function path_is_clean(string $path): bool
+{
+    return strpos($path, '/') === 0
+        && strpos($path, '..') === false
+        && stripos($path, '%2e') === false
+        && strpos($path, '//') === false;
 }
 
 // ---------------------------------------------------------------------
@@ -739,6 +1063,14 @@ function host_allowed(string $host, bool $apiProxy): bool
 function action_start(): void
 {
     require_same_origin();
+    // Review M-5: sweep expired pending sign-ins so unauthenticated
+    // starts cannot accumulate files (and upstream device tokens)
+    // without bound.
+    foreach (glob(data_dir() . '/pending_*.enc') ?: [] as $f) {
+        if (is_file($f) && (time() - filemtime($f)) > PENDING_TTL) {
+            shred_file($f);
+        }
+    }
     $device = ms_device_token();
     $verifier = b64url_encode(random_bytes(32));
     $challenge = b64url_encode(hash('sha256', $verifier, true));
@@ -781,14 +1113,25 @@ function action_complete(): void
         fail('state_mismatch', 400, 'complete_state');
     }
     // State is single-use: burn the pending record before exchanging.
-    unlink($pendingPath);
+    shred_file($pendingPath);
 
+    // Review C-3 (owner lock): this keeper holds ONE account. If a
+    // vault already exists, completing a sign-in requires holding
+    // a valid session for it — otherwise any visitor who finds the
+    // endpoint could replace the owner's vault with their own
+    // account (or wipe hers by overwriting it).
+    if (vault_load() !== null && !session_valid()) {
+        fail('vault_exists', 409, 'complete_owner_lock');
+    }
     $user = ms_exchange_code($code, $pending['verifier']);
     $sisu = ms_sisu_authorize($user['access_token'], $pending['deviceToken'], $pending['sessionId'] ?? null);
     vault_save([
         'refreshToken'  => $user['refresh_token'],
         'sisuToken'     => $sisu,
         'sisuSessionId' => $pending['sessionId'] ?? null,
+        // Session generation (M-3): every completed sign-in starts
+        // a new generation; older sessions die with the old vault.
+        'generation'    => bin2hex(random_bytes(16)),
     ]);
     session_start_new();
     klog('auth', 'signin_completed');
@@ -827,16 +1170,16 @@ function action_xbox(): void
     require_session();
     require_same_origin();
     $input = read_json_body();
-    $host = (string) ($input['host'] ?? '');
+    $host = validated_host((string) ($input['host'] ?? ''), true);
     $path = (string) ($input['path'] ?? '');
     $method = strtoupper((string) ($input['method'] ?? 'GET'));
-    if (!host_allowed($host, true) || strpos($path, '/') !== 0
+    if ($host === null || !path_is_clean($path)
         || !in_array($method, ['GET', 'POST', 'PUT', 'DELETE'], true)) {
         fail('bad_request', 400, 'xbox_proxy');
     }
     $vault = require_vault();
     $web = ms_xsts($vault['sisuToken'], 'http://xboxlive.com');
-    $url = 'https://' . preg_replace('#^https?://#', '', $host) . $path;
+    $url = 'https://' . $host . $path;
     $body = isset($input['body']) ? json_encode($input['body']) : null;
     $headers = [
         'Authorization' => xbl_auth_header($web),
@@ -875,18 +1218,19 @@ function action_gssv(): void
     require_same_origin();
     $input = read_json_body();
     $offering = (string) ($input['offering'] ?? '');
-    $host = (string) ($input['host'] ?? '');
+    $host = validated_host((string) ($input['host'] ?? ''), false);
     $path = (string) ($input['path'] ?? '');
     $method = strtoupper((string) ($input['method'] ?? 'GET'));
     if (!in_array($offering, ['xcloud', 'xhome'], true)
-        || !host_allowed($host, false)
+        || $host === null
         || strpos($path, '/v5/sessions/') !== 0
+        || !path_is_clean($path)
         || !in_array($method, ['GET', 'POST', 'PUT', 'DELETE'], true)) {
         fail('bad_request', 400, 'gssv_proxy');
     }
     $vault = require_vault();
     $gsToken = gssv_token($vault, $offering, $input);
-    $url = 'https://' . preg_replace('#^https?://#', '', $host) . $path;
+    $url = 'https://' . $host . $path;
     $body = isset($input['body']) ? json_encode($input['body']) : null;
     $headers = [
         'Authorization' => 'Bearer ' . $gsToken,
@@ -992,11 +1336,11 @@ function action_streamconnect(): void
     require_same_origin();
     $input = read_json_body();
     $offering = (string) ($input['offering'] ?? '');
-    $host = (string) ($input['host'] ?? '');
+    $host = validated_host((string) ($input['host'] ?? ''), false);
     $sessionId = (string) ($input['sessionId'] ?? '');
     $type = $offering === 'xcloud' ? 'cloud' : 'home';
     if (!in_array($offering, ['xcloud', 'xhome'], true)
-        || !host_allowed($host, false)
+        || $host === null
         || !preg_match('/^[A-Za-z0-9\-]+$/', $sessionId)) {
         fail('bad_request', 400, 'streamconnect');
     }
@@ -1024,8 +1368,18 @@ function action_streamconnect(): void
         need($status === 200 && is_array($data) && !empty($data['lpt']), 'MsalToken');
         $lpt = $data['lpt'];
         if (!empty($data['refresh_token']) && $data['refresh_token'] !== $vault['refreshToken']) {
-            $vault['refreshToken'] = $data['refresh_token'];
-            vault_save($vault);
+            // Persist under the vault lock, re-loading first so a
+            // concurrent refresh's newer state is never clobbered
+            // by this request's older copy (review H-2).
+            $rotated = $data['refresh_token'];
+            with_vault_lock(function () use ($rotated): void {
+                $fresh = vault_load();
+                if ($fresh !== null && ($fresh['refreshToken'] ?? '') !== $rotated) {
+                    $fresh['refreshToken'] = $rotated;
+                    vault_save($fresh);
+                }
+            });
+            $vault['refreshToken'] = $rotated;
         }
         $ttl = isset($data['expires_in']) ? (int) $data['expires_in'] : 0;
         if ($ttl > 0) {
@@ -1034,7 +1388,7 @@ function action_streamconnect(): void
     }
 
     $gsToken = gssv_token($vault, $offering, $input);
-    $url = 'https://' . preg_replace('#^https?://#', '', $host)
+    $url = 'https://' . $host
         . '/v5/sessions/' . $type . '/' . $sessionId . '/connect';
     [$status, , , $raw] = http_json('POST', $url, [
         'Authorization' => 'Bearer ' . $gsToken,
@@ -1050,18 +1404,21 @@ function action_streamconnect(): void
 
 function action_logout(): void
 {
+    // Review C-2: logout destroys the vault, so it requires a valid
+    // session like every other custody operation — an
+    // unauthenticated logout let anyone on the internet wipe the
+    // owner's sign-in with a single request.
+    require_session();
     require_same_origin();
     vault_destroy();
-    if (is_file(data_dir() . '/lpt.enc')) {
-        unlink(data_dir() . '/lpt.enc');
-    }
+    shred_file(data_dir() . '/lpt.enc');
     foreach (glob(data_dir() . '/gs_*.enc') ?: [] as $f) {
-        unlink($f);
+        shred_file($f);
     }
     foreach (glob(data_dir() . '/pending_*.enc') ?: [] as $f) {
-        unlink($f);
+        shred_file($f);
     }
-    session_destroy();
+    session_destroy_all();
     klog('auth', 'logout');
     json_out(['signedIn' => false]);
 }
@@ -1079,6 +1436,13 @@ function read_json_body(): array
 
 $action = $_GET['action'] ?? '';
 try {
+    // Review H-1: state-changing actions are POST-only. (session,
+    // plan and streamregions change no custody state; plan and
+    // streamregions still require a valid session.)
+    $stateChanging = ['start', 'complete', 'xbox', 'gssv', 'streamconnect', 'logout'];
+    if (in_array($action, $stateChanging, true)) {
+        require_post();
+    }
     switch ($action) {
         case 'start':    action_start();    break;
         case 'complete': action_complete(); break;
