@@ -595,6 +595,18 @@ export default class Xal {
     const revision = tokenStore.getRevision();
 
     try {
+      // v6.3.26: the device token is minted from the native proof
+      // key alone — it does not depend on the user token — so its
+      // mint starts NOW, in parallel with the user refresh below,
+      // instead of after it (the profile showed the two as serial
+      // rounds on the refresh path). The no-op catch only covers
+      // the case where the user refresh throws first and this
+      // promise is never awaited; the real await is below, after
+      // the intermediate save. (On that failure path one device
+      // request has been spent for nothing — harmless, and the
+      // flow's outcome is unchanged.)
+      const deviceTokenPromise = this.getDeviceTokenHack();
+      deviceTokenPromise.catch(() => {});
       const userToken = await this.refreshUserToken(curUserToken);
       // Microsoft rotates refresh tokens on use: the stored token may
       // already be dead now that the refresh succeeded. Persist the new
@@ -612,7 +624,7 @@ export default class Xal {
         // durable (save() itself never throws).
         await tokenStore.save({advanceUpdateTime: false});
       }
-      const deviceToken = await this.getDeviceTokenHack();
+      const deviceToken = await deviceTokenPromise;
       const sisuToken = await this.doSisuAuthorization(userToken, deviceToken);
 
       if (tokenStore.getRevision() === revision) {
@@ -858,40 +870,63 @@ export default class Xal {
     // "completing" with no diagnosable signal.
     let xHomeError: string | undefined;
 
-    if (!this._xhomeToken || this._xhomeToken.getSecondsValid() <= 60) {
-      try {
-        this._xhomeToken = await this.getStreamToken(xstsToken, 'xhome');
-      } catch (error: any) {
-        // The xhome (console streaming) token must not take the
-        // whole sign-in down with it: a cloud-only user needs the
-        // xcloud token below, which was never attempted if this
-        // throw escaped. Keep any existing xhome token (console
-        // streaming will surface its own error if it is unusable)
-        // and continue to the xcloud mint.
-        xHomeError = error?.message || String(error);
-        log.error('[getStreamingToken] xhome error:', error?.message || error);
-      }
-    }
-
-    if (!this._xcloudToken || this._xcloudToken.getSecondsValid() <= 60) {
-      try {
-        this._xcloudToken = await this.getStreamToken(xstsToken, 'xgpuweb');
-      } catch (error: any) {
-        log.error(
-          '[getStreamingToken] xgpuweb error:',
-          error?.message || error,
-        );
+    // v6.3.26: the two GSSV mints consume the same XSTS token and
+    // write separate cache slots — they are independent, so they
+    // run in parallel instead of serially (the profile showed them
+    // as two consecutive rounds on the sign-in critical path).
+    // Each mint keeps its exact previous semantics: xhome failure
+    // is tolerated and carried as xHomeError; xcloud failure falls
+    // back to xgpuwebf2p and only a fallback failure rejects the
+    // pair. Promise.all rejects on that FIRST rejection: if the
+    // xcloud fallback fails while an xhome mint is still in flight,
+    // this method throws with the xhome mint outstanding — its
+    // cache-slot assignment may still land afterwards, which is
+    // harmless (same XSTS source, equivalent token; the next flow
+    // re-checks the slot and finds it fresh). The returned/thrown
+    // outcome is the same as the serial order produced; only the
+    // timing of the throw differs.
+    const mintXhome = async () => {
+      if (!this._xhomeToken || this._xhomeToken.getSecondsValid() <= 60) {
         try {
-          this._xcloudToken = await this.getStreamToken(
-            xstsToken,
-            'xgpuwebf2p',
+          this._xhomeToken = await this.getStreamToken(xstsToken, 'xhome');
+        } catch (error: any) {
+          // The xhome (console streaming) token must not take the
+          // whole sign-in down with it: a cloud-only user needs the
+          // xcloud token, which was never attempted if this throw
+          // escaped. Keep any existing xhome token (console
+          // streaming will surface its own error if it is unusable).
+          xHomeError = error?.message || String(error);
+          log.error(
+            '[getStreamingToken] xhome error:',
+            error?.message || error,
           );
-        } catch (e: any) {
-          log.error('[getStreamingToken] fallback error:', e?.message || e);
-          throw e;
         }
       }
-    }
+    };
+
+    const mintXcloud = async () => {
+      if (!this._xcloudToken || this._xcloudToken.getSecondsValid() <= 60) {
+        try {
+          this._xcloudToken = await this.getStreamToken(xstsToken, 'xgpuweb');
+        } catch (error: any) {
+          log.error(
+            '[getStreamingToken] xgpuweb error:',
+            error?.message || error,
+          );
+          try {
+            this._xcloudToken = await this.getStreamToken(
+              xstsToken,
+              'xgpuwebf2p',
+            );
+          } catch (e: any) {
+            log.error('[getStreamingToken] fallback error:', e?.message || e);
+            throw e;
+          }
+        }
+      }
+    };
+
+    await Promise.all([mintXhome(), mintXcloud()]);
 
     const result: StreamingTokensResult = {
       xHomeToken: this._xhomeToken,

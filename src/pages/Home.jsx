@@ -37,6 +37,17 @@ function HomeScreen({navigation, route}) {
   const [showProfile, setShowProfile] = React.useState(false);
   const [refreshing, setRefreshing] = React.useState(false);
 
+  // Render-time mirrors of the loaded content, for the auth
+  // callbacks below: the Authentication instance is constructed
+  // once and keeps the FIRST effect run's callbacks forever, so
+  // anything those callbacks need from current state must be read
+  // through a ref (the tRef / webTokenRef pattern already used in
+  // this file; Cloud.jsx mirrors its tokens the same way).
+  const consolesRef = React.useRef([]);
+  consolesRef.current = consoles;
+  const profileRef = React.useRef(null);
+  profileRef.current = profile;
+
   const authentication = useSelector(state => state.authentication);
   const _authentication = React.useRef(authentication);
 
@@ -319,6 +330,11 @@ function HomeScreen({navigation, route}) {
         // Signed in — a prompt failure remembered from another tab
         // must not replay now and tell a logged-in user to log in.
         pendingLoginPromptRef.current = false;
+        // Captured BEFORE the overwrite below: a completion whose
+        // web token is the identical object the screen already
+        // holds is a re-check that changed nothing (v6.3.26 — see
+        // the skipRefetch decision further down).
+        const previousWebToken = webTokenRef.current;
         webTokenRef.current = _webToken;
         // Re-apply the user's saved signal-server choices, because fresh
         // streaming tokens always start from Microsoft's default region.
@@ -348,30 +364,53 @@ function HomeScreen({navigation, route}) {
         });
         _isLogined.current = true;
 
-        setLoading(true);
-        const webApi = new WebApi(_webToken);
+        // v6.3.26 (profile-driven): this completion also fires for
+        // RE-checks of an already signed-in session — the main
+        // effect re-runs on every connectivity flap, and each flap
+        // used to re-fetch the profile and consoles and blank the
+        // loaded list behind the spinner while it did. When the
+        // web token is the identical object the screen already
+        // holds (Xal returns its cached token while it is valid;
+        // a re-mint after expiry produces a new object) and
+        // content is already loaded, the SESSION has not changed,
+        // so the refetch and the spinner are skipped. Accepted
+        // trade-off, recorded in FIXES-V6326: server-side console
+        // changes (a console added/removed, power state) are then
+        // picked up at the next pull-to-refresh, return-from-
+        // stream fetch, or token re-mint — not at the next flap.
+        // A genuinely new token (fresh login, expiry re-mint)
+        // still refetches exactly as before.
+        const skipRefetch =
+          previousWebToken === _webToken &&
+          profileRef.current != null &&
+          consolesRef.current.length > 0;
 
-        setLoadingText(tRef.current('Fetching user info...'));
-        try {
-          // P3-12.1: profile and consoles are independent — fetch
-          // them in parallel instead of as a waterfall.
-          const [_profile, _consoles] = await Promise.all([
-            webApi.getUserProfile(),
-            webApi.getConsoles(),
-          ]);
-          setProfile(_profile);
-          dispatch({
-            type: 'SET_PROFILE',
-            payload: _profile,
-          });
-          setConsoles(_consoles);
-        } catch (e) {
-          // Home stays mounted under the other tabs: raise the alert
-          // only when Home is the visible screen.
-          if (_isFocused.current) {
-            Alert.alert(tRef.current('Error'), (e && e.message) || String(e));
-          } else {
-            log.error('Fetch user info error:', (e && e.message) || e);
+        if (!skipRefetch) {
+          setLoading(true);
+          const webApi = new WebApi(_webToken);
+
+          setLoadingText(tRef.current('Fetching user info...'));
+          try {
+            // P3-12.1: profile and consoles are independent — fetch
+            // them in parallel instead of as a waterfall.
+            const [_profile, _consoles] = await Promise.all([
+              webApi.getUserProfile(),
+              webApi.getConsoles(),
+            ]);
+            setProfile(_profile);
+            dispatch({
+              type: 'SET_PROFILE',
+              payload: _profile,
+            });
+            setConsoles(_consoles);
+          } catch (e) {
+            // Home stays mounted under the other tabs: raise the alert
+            // only when Home is the visible screen.
+            if (_isFocused.current) {
+              Alert.alert(tRef.current('Error'), (e && e.message) || String(e));
+            } else {
+              log.error('Fetch user info error:', (e && e.message) || e);
+            }
           }
         }
         setLoading(false);
@@ -420,10 +459,20 @@ function HomeScreen({navigation, route}) {
         // the consoles on every later effect re-run.
         skipNextAuthCheckRef.current = true;
         navigation.setParams({needRefresh: undefined});
-        setLoading(true);
-        setLoadingText(t('Fetching consoles...'));
         // P4-04: the shared fetchConsoles callback does this fetch.
-        fetchConsoles().finally(() => setLoading(false));
+        if (consolesRef.current.length === 0) {
+          setLoading(true);
+          setLoadingText(t('Fetching consoles...'));
+          fetchConsoles().finally(() => setLoading(false));
+        } else {
+          // v6.3.26: the console list is already on screen (the
+          // normal return-from-stream case) — refresh it in place.
+          // fetchConsoles drives the list's own pull-refresh
+          // spinner; blanking the loaded list behind the
+          // full-screen "Fetching consoles..." spinner for one
+          // round trip was pure loss.
+          fetchConsoles();
+        }
       } else if (skipAuthCheck) {
         // This run exists only because the needRefresh branch above
         // cleared its param: the refresh it just did IS this run's
@@ -631,7 +680,11 @@ function HomeScreen({navigation, route}) {
         </View>
       );
     }
-    if (loading) {
+    if (loading && consoles.length === 0) {
+      // v6.3.26: only a screen with nothing to show yet goes blank
+      // for a load. A load that lands on an already-loaded list
+      // (return from a stream, a re-check) refreshes it in place
+      // instead of blanking it behind the spinner.
       return null;
     }
     if (consoles.length) {
@@ -673,6 +726,14 @@ function HomeScreen({navigation, route}) {
 
         {renderContent()}
       </View>
+      {/* The overlay is a transparent, pointer-events-none feedback
+          layer: it must appear whenever `loading` is set, whatever
+          the content state. Gating it on the console list (tried in
+          an early v6.3.26 draft, caught in independent review)
+          left the interactive re-login — logged out, loading,
+          previous consoles still in state — staring at a blank
+          screen with no spinner at all. The blanking decision
+          lives in renderContent alone. */}
       {loading && (
         <View style={styles.loadingOverlay} pointerEvents="none">
           <ActivityIndicator size="large" color="#107C10" />
