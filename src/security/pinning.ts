@@ -140,19 +140,57 @@ export function recordPinningError(error: PinningError): void {
   );
 }
 
+let initInFlight: Promise<boolean> | null = null;
+
 /**
  * Enables pinning. Idempotent and never throws: if the native module
  * is unavailable the app keeps working unpinned (and logs it) rather
  * than failing startup — pinning must not become a new way for the
  * app to break before it can even report the problem.
+ *
+ * Concurrent calls share one in-flight attempt. A FAILED attempt
+ * does not latch: the in-flight slot is cleared as it settles, so
+ * a later call retries (an unavailable-module outcome is logged at
+ * error level — audit A-05 — because release logging drops warn,
+ * and running unpinned must stay visible there).
  */
-export async function initPinning(): Promise<boolean> {
+export function initPinning(): Promise<boolean> {
   if (initialised) {
-    return true;
+    return Promise.resolve(true);
   }
+  if (initInFlight) {
+    return initInFlight;
+  }
+  const attempt = doInitPinning();
+  initInFlight = attempt;
+  const clearIfCurrent = () => {
+    if (initInFlight === attempt) {
+      initInFlight = null;
+    }
+  };
+  attempt.then(clearIfCurrent, clearIfCurrent);
+  return attempt;
+}
+
+/**
+ * Audit A-05: the promise a first-API-call gate awaits. It resolves
+ * with the outcome of the shared initialisation attempt — starting
+ * one if none has begun — so a caller that awaits it before its
+ * first request never races the fire-and-forget init in index.js.
+ * Resolves false when pinning could not be enabled; the caller
+ * decides whether to proceed unpinned (the app's standing policy
+ * is to proceed, with the failure logged at error level).
+ */
+export function whenPinningReady(): Promise<boolean> {
+  return initPinning();
+}
+
+async function doInitPinning(): Promise<boolean> {
   try {
     if (!isSslPinningAvailable()) {
-      debug.warn('ssl pinning native module unavailable; continuing unpinned');
+      debug.error(
+        'ssl pinning native module unavailable; continuing UNPINNED',
+      );
       return false;
     }
     if (!listenerRegistered) {

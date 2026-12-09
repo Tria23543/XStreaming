@@ -39,6 +39,12 @@ jobs:
       - name: Typecheck
         run: yarn tsc --noEmit
 
+      # Audit v6.3.28 (Pass D nit): the gate ran tests + tsc but
+      # never eslint. Errors fail the job; warnings (32 at the time
+      # this was added, all benign classes) do not.
+      - name: Lint
+        run: yarn eslint src index.js
+
   build:
     needs: test
     runs-on: macos-15-intel

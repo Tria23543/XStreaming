@@ -14,7 +14,13 @@ type Props = {
   style?: any;
 };
 
-const GamepadButton: React.FC<Props> = ({
+// P6-15 residual: this is the layout EDITOR's static button — it
+// only draws the button's icon at a size, with no gesture handling
+// at all. It used to share the name GamepadButton with the shared
+// pressable implementation (components/GamepadButton), which made
+// imports ambiguous about which one a file meant; it is EditorButton
+// now, after what it is.
+const EditorButton: React.FC<Props> = ({
   name,
   width = 40,
   height = 40,
@@ -31,4 +37,4 @@ const GamepadButton: React.FC<Props> = ({
   );
 };
 
-export default GamepadButton;
+export default EditorButton;

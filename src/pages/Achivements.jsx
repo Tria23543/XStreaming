@@ -5,7 +5,6 @@ import Spinner from 'react-native-loading-spinner-overlay';
 import Empty from '../components/Empty';
 import {debugFactory} from '../utils/debug';
 import {useTranslation} from 'react-i18next';
-import moment from 'moment';
 import {useSelector} from 'react-redux';
 import WebApi from '../web';
 
@@ -54,13 +53,69 @@ function AchivementScreen({navigation}) {
     if (!isoString) {
       return '';
     }
-    const date = moment(isoString).local();
-    if (!date.isValid()) {
+    // P6-04 residual: this was the app's only `moment` use (a
+    // single 'YYYY-MM-DD HH:mm:ss' local-time format), so the
+    // dependency is gone. Native Date + the local getters below
+    // produce the identical string moment's .local().format(...)
+    // did, with two parsing differences closed explicitly:
+    //  - moment's ISO parser REJECTS overflow components (Feb 29
+    //    in a non-leap year, month 13) where native Date silently
+    //    rolls them into the next month/day — the component
+    //    guard below rejects the same inputs (24:00:00 stays
+    //    valid, as ISO and moment both allow it).
+    //  - moment reads a date-only string as LOCAL midnight;
+    //    native Date reads it as UTC midnight — so a date-only
+    //    input is constructed locally below.
+    // The API's timestamps are full instants, so neither case
+    // occurs in practice; the guards keep the replacement exact
+    // for every input anyway.
+    const parts = /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2}))?)?/.exec(
+      isoString,
+    );
+    let date;
+    if (parts) {
+      const year = Number(parts[1]);
+      const month = Number(parts[2]);
+      const day = Number(parts[3]);
+      const hour = parts[4] ? Number(parts[4]) : 0;
+      const minute = parts[5] ? Number(parts[5]) : 0;
+      const second = parts[6] ? Number(parts[6]) : 0;
+      const daysInMonth =
+        month >= 1 && month <= 12
+          ? new Date(Date.UTC(year, month, 0)).getUTCDate()
+          : 0;
+      if (
+        month < 1 ||
+        month > 12 ||
+        day < 1 ||
+        day > daysInMonth ||
+        hour > 24 ||
+        (hour === 24 && (minute !== 0 || second !== 0)) ||
+        minute > 59 ||
+        second > 59
+      ) {
+        return '';
+      }
+      date = parts[4]
+        ? new Date(isoString)
+        : new Date(year, month - 1, day);
+    } else {
+      date = new Date(isoString);
+    }
+    if (Number.isNaN(date.getTime())) {
       // An unparseable value used to render moment's literal
       // "Invalid date" on the card.
       return '';
     }
-    return date.format('YYYY-MM-DD HH:mm:ss');
+    const pad = n => String(n).padStart(2, '0');
+    return (
+      `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(
+        date.getDate(),
+      )} ` +
+      `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(
+        date.getSeconds(),
+      )}`
+    );
   };
 
   // P4-05: pull-to-refresh (this screen had no retry at all before).

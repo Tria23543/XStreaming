@@ -80,6 +80,7 @@ const VirtualGamepad: React.FC<Props> = ({
     <View style={styles.wrap} pointerEvents="box-none">
       <GamepadButton
         name="LeftTrigger"
+        accessibilityLabel="LeftTrigger"
         style={[styles.button, styles.lt, {opacity}]}
         onPressIn={handlePressIn}
         onPressOut={handlePressOut}
@@ -87,6 +88,7 @@ const VirtualGamepad: React.FC<Props> = ({
 
       <GamepadButton
         name="RightTrigger"
+        accessibilityLabel="RightTrigger"
         style={[styles.button, styles.rt, {opacity}]}
         onPressIn={handlePressIn}
         onPressOut={handlePressOut}
@@ -94,6 +96,7 @@ const VirtualGamepad: React.FC<Props> = ({
 
       <GamepadButton
         name="LeftShoulder"
+        accessibilityLabel="LeftShoulder"
         style={[styles.button, styles.lb, {opacity}]}
         onPressIn={handlePressIn}
         onPressOut={handlePressOut}
@@ -101,6 +104,7 @@ const VirtualGamepad: React.FC<Props> = ({
 
       <GamepadButton
         name="RightShoulder"
+        accessibilityLabel="RightShoulder"
         style={[styles.button, styles.rb, {opacity}]}
         onPressIn={handlePressIn}
         onPressOut={handlePressOut}
@@ -108,6 +112,7 @@ const VirtualGamepad: React.FC<Props> = ({
 
       <GamepadButton
         name="A"
+        accessibilityLabel="A"
         style={[styles.button, styles.a, {opacity}]}
         onPressIn={handlePressIn}
         onPressOut={handlePressOut}
@@ -115,6 +120,7 @@ const VirtualGamepad: React.FC<Props> = ({
 
       <GamepadButton
         name="B"
+        accessibilityLabel="B"
         style={[styles.button, styles.b, {opacity}]}
         onPressIn={handlePressIn}
         onPressOut={handlePressOut}
@@ -122,6 +128,7 @@ const VirtualGamepad: React.FC<Props> = ({
 
       <GamepadButton
         name="X"
+        accessibilityLabel="X"
         style={[styles.button, styles.x, {opacity}]}
         onPressIn={handlePressIn}
         onPressOut={handlePressOut}
@@ -129,6 +136,7 @@ const VirtualGamepad: React.FC<Props> = ({
 
       <GamepadButton
         name="Y"
+        accessibilityLabel="Y"
         style={[styles.button, styles.y, {opacity}]}
         onPressIn={handlePressIn}
         onPressOut={handlePressOut}
@@ -136,6 +144,7 @@ const VirtualGamepad: React.FC<Props> = ({
 
       <GamepadButton
         name="LeftThumb"
+        accessibilityLabel="LeftThumb"
         style={[styles.button, styles.l3, {opacity}]}
         onPressIn={handlePressIn}
         onPressOut={handlePressOut}
@@ -143,6 +152,7 @@ const VirtualGamepad: React.FC<Props> = ({
 
       <GamepadButton
         name="RightThumb"
+        accessibilityLabel="RightThumb"
         style={[styles.button, styles.r3, {opacity}]}
         onPressIn={handlePressIn}
         onPressOut={handlePressOut}
@@ -150,6 +160,7 @@ const VirtualGamepad: React.FC<Props> = ({
 
       <GamepadButton
         name="View"
+        accessibilityLabel="View"
         style={[styles.button, styles.view, {left: viewLeft, opacity}]}
         onPressIn={handlePressIn}
         onPressOut={handlePressOut}
@@ -157,6 +168,7 @@ const VirtualGamepad: React.FC<Props> = ({
 
       <GamepadButton
         name="Nexus"
+        accessibilityLabel="Nexus"
         style={[styles.button, styles.nexus, {left: nexusLeft, opacity}]}
         onPressIn={handlePressIn}
         onPressOut={handlePressOut}
@@ -164,16 +176,24 @@ const VirtualGamepad: React.FC<Props> = ({
 
       <GamepadButton
         name="Menu"
+        accessibilityLabel="Menu"
         style={[styles.button, styles.menu, {left: menuLeft, opacity}]}
         onPressIn={handlePressIn}
         onPressOut={handlePressOut}
       />
 
+      {/* A11y (audit, in-stream gamepad labels): the D-pad segments
+          below are plain TouchableOpacity and carry role + label
+          directly, matching the editor's Dpad.tsx. The GamepadButton
+          buttons above carry theirs through the shared component's
+          accessibilityLabel prop (audit D follow-up). */}
       <View style={[styles.dpadOutline, {opacity}]} pointerEvents="none">
         <SvgXml xml={DPAD_OUTLINE_SVG} width="100%" height="100%" />
       </View>
       <TouchableOpacity
         style={[styles.button, styles.dpadLeft, {opacity}]}
+        accessibilityRole="button"
+        accessibilityLabel="DPadLeft"
         onPressIn={() => {
           handlePressIn('DPadLeft');
         }}
@@ -183,6 +203,8 @@ const VirtualGamepad: React.FC<Props> = ({
       />
       <TouchableOpacity
         style={[styles.button, styles.dpadTop, {opacity}]}
+        accessibilityRole="button"
+        accessibilityLabel="DPadUp"
         onPressIn={() => {
           handlePressIn('DPadUp');
         }}
@@ -192,6 +214,8 @@ const VirtualGamepad: React.FC<Props> = ({
       />
       <TouchableOpacity
         style={[styles.button, styles.dpadRight, {opacity}]}
+        accessibilityRole="button"
+        accessibilityLabel="DPadRight"
         onPressIn={() => {
           handlePressIn('DPadRight');
         }}
@@ -201,6 +225,8 @@ const VirtualGamepad: React.FC<Props> = ({
       />
       <TouchableOpacity
         style={[styles.button, styles.dpadBottom, {opacity}]}
+        accessibilityRole="button"
+        accessibilityLabel="DPadDown"
         onPressIn={() => {
           handlePressIn('DPadDown');
         }}

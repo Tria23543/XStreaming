@@ -20,7 +20,7 @@ import {
 import {useTranslation} from 'react-i18next';
 import Draggable from 'react-native-draggable';
 import Slider from '@react-native-community/slider';
-import GamepadButton from '../components/CustomGamepad/Button';
+import EditorButton from '../components/CustomGamepad/EditorButton';
 import {getSettings, saveSettings, deleteSetting} from '../store/gamepadStore';
 import {
   getSettings as getUserSettings,
@@ -395,7 +395,7 @@ function CustomGamepadScreen({navigation, route}) {
                   setReloader(Date.now());
                 }}>
                 <View style={{opacity: isHidden ? 0.3 : 1}}>
-                  <GamepadButton
+                  <EditorButton
                     name={button.name}
                     width={button.width}
                     height={button.height}

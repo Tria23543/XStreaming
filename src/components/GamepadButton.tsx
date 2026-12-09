@@ -12,6 +12,10 @@ type Props = {
   style: any;
   onPressIn: (name: string) => void;
   onPressOut: (name: string) => void;
+  // Optional a11y label forwarded to the touchable (audit: in-stream
+  // gamepad buttons were unlabelled). Optional so the layout editor's
+  // re-export and other call sites keep working unchanged.
+  accessibilityLabel?: string;
 };
 
 // The single GamepadButton implementation. The layout editor's copy
@@ -28,6 +32,7 @@ const GamepadButton: React.FC<Props> = ({
   onPressIn,
   onPressOut,
   style,
+  accessibilityLabel,
 }) => {
   const startedRef = React.useRef(false);
   const longPressGesture = React.useMemo(
@@ -55,7 +60,10 @@ const GamepadButton: React.FC<Props> = ({
 
   return (
     <GestureDetector gesture={longPressGesture}>
-      <TouchableOpacity style={style}>
+      <TouchableOpacity
+        style={style}
+        accessibilityRole="button"
+        accessibilityLabel={accessibilityLabel}>
         <SvgXml
           xml={icons[name]}
           width={width * scale}

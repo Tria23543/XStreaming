@@ -30,7 +30,7 @@ import {
 } from '../store/catalogCache';
 import {loadSessionMarker} from '../store/startupSnapshot';
 import CloudSectionRow from '../components/CloudSectionRow';
-import {genreLabel} from '../utils/catalog';
+import {buildHomeSections} from './cloudHomeSections';
 import {debugFactory} from '../utils/debug';
 import {getLastAuthError} from '../utils/authError';
 import {useTranslation} from 'react-i18next';
@@ -67,7 +67,11 @@ function CloudScreen({navigation}) {
 
   const [current, setCurrent] = React.useState(3);
   const [numColumns, setNumColumns] = React.useState(2);
-  const [currentPage, setCurrentPage] = React.useState(1);
+  // (The currentPage state that used to sit here was dead residue
+  // of the pre-P3-06 pagination: the grid is windowed by FlatList
+  // itself now, the value had no reader left, and its setter was
+  // still being called from the search/section handlers for
+  // nothing. Removed with those calls.)
 
   const [loading, setLoading] = React.useState(false);
   const [refreshing, setRefreshing] = React.useState(false);
@@ -191,11 +195,10 @@ function CloudScreen({navigation}) {
   }, [xCloudToken, waitCycle]);
 
   // P3-05: debounce the search keyword — 200 ms after the last
-  // keystroke the applied keyword (and page reset) catches up.
+  // keystroke the applied keyword catches up.
   React.useEffect(() => {
     const timer = setTimeout(() => {
       setAppliedKeyword(keyword);
-      setCurrentPage(1);
     }, 200);
     return () => clearTimeout(timer);
   }, [keyword]);
@@ -216,9 +219,56 @@ function CloudScreen({navigation}) {
   // the only cure was restarting the app.
   const doAuthCheck = React.useCallback(() => {
     if (authentication && authentication.checkAuthentication) {
-      authentication.checkAuthentication().catch(() => {});
+      authentication
+        .checkAuthentication()
+        .then(isAuth => {
+          // A-02 coherence: a false resolution whose store
+          // reports a secure-store READ failure is not a
+          // conclusion — the session state is unknown (the
+          // Keychain could not be read), and Home owns that
+          // state with its retry alert. Publishing SET_LOGIN
+          // false here would present the user as signed out for
+          // an unread store, exactly what A-02 forbids.
+          if (
+            !isAuth &&
+            authentication._tokenStore?.hasSecureReadFailure?.()
+          ) {
+            return;
+          }
+          // B-2: publish the conclusion, exactly as Home does for
+          // the checks it awaits. This call used to be
+          // fire-and-forget, so a check THIS tab initiated (the
+          // connectivity-recovery listener below, the limited
+          // view's Retry) never recorded its outcome: when Home
+          // had no check in flight of its own, authChecked stayed
+          // unconcluded and the tab sat in the limited/Retry
+          // state instead of reaching the signed-out view (or
+          // clearing it). The dispatch is the same SET_LOGIN Home
+          // makes for the same resolved value; when the shared
+          // flow also completes through Home's callbacks, those
+          // dispatches land first (the check promise resolves
+          // before its .then handlers run) and this one simply
+          // agrees with them.
+          dispatch({type: 'SET_LOGIN', payload: !!isAuth});
+          if (!isAuth) {
+            // B-7: a concluded-false check clears the streaming
+            // tokens too, so no stale token can keep the tab on
+            // the main UI and suppress the signed-out view — the
+            // state after a concluded check is one of the named
+            // ones. (Every current caller runs this tokenless —
+            // the connectivity listener and the signed-out view
+            // by their guards, Retry because the limited view
+            // requires no token — so in practice this is the
+            // guarantee, not a behaviour change; the token-
+            // PRESENT concluded-false case is Home's check, and
+            // its catalogue handling is the deliberate one
+            // documented at the signed-out view below.)
+            dispatch({type: 'SET_STREAMING_TOKEN', payload: {}});
+          }
+        })
+        .catch(() => {});
     }
-  }, [authentication]);
+  }, [authentication, dispatch]);
 
   const retryAuth = React.useCallback(() => {
     setWaitCycle(c => c + 1);
@@ -1143,7 +1193,6 @@ function CloudScreen({navigation}) {
       setCurrent(val);
       setCustomSection(null);
       setView('grid');
-      setCurrentPage(1);
       scrollToTop();
     },
     // scrollToTop reads only the stable flatListRef.
@@ -1156,7 +1205,6 @@ function CloudScreen({navigation}) {
       setCustomSection({title: sectionTitle, source});
       setCurrent(99);
       setView('grid');
-      setCurrentPage(1);
       scrollToTop();
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1165,71 +1213,30 @@ function CloudScreen({navigation}) {
 
   // P3-04: the home sections as list data for the virtualised home
   // FlatList, built in a memo so section rows keep stable identities.
+  // (P6-12: the composition itself — sections, order, keys, titles,
+  // handlers — is extracted to buildHomeSections in
+  // ./cloudHomeSections; this memo only wires the current lists and
+  // callbacks into it, with the same dependency set as before.)
   const homeSections = React.useMemo(
-    () => [
-      {
-        key: 'recent',
-        title: t('Jump back in'),
-        data: RecentTitles,
-        onShowAll: () => handleSelectCategories(0),
-      },
-      {
-        key: 'included',
-        title: t('Included in your subscription'),
-        data: includedTitles,
-        onShowAll: () =>
-          handleShowSection(t('Included in your subscription'), 'included'),
-      },
-      {
-        key: 'popular',
-        title: t('Most popular'),
-        data: popularTitles,
-        onShowAll: () => handleShowSection(t('Most popular'), 'popular'),
-      },
-      {
-        key: 'new',
-        title: t('Recently added'),
-        data: newTitles,
-        onShowAll: () => handleSelectCategories(1),
-      },
-      {
-        key: 'leaving',
-        title: t('Leaving soon'),
-        data: leavingTitles,
-        onShowAll: () => handleShowSection(t('Leaving soon'), 'leaving'),
-      },
-      {
-        key: 'own',
-        title: t('Stream your own game'),
-        data: orgTitles,
-        onShowAll: () => handleSelectCategories(2),
-      },
-      {
-        key: 'mkb',
-        title: t('Mouse and keyboard'),
-        data: mkbTitles,
-        onShowAll: () => handleShowSection(t('Mouse and keyboard'), 'mkb'),
-      },
-      {
-        key: 'touch',
-        title: t('Touch controls'),
-        data: touchTitles,
-        onShowAll: () => handleShowSection(t('Touch controls'), 'touch'),
-      },
-      ...genreSections.map(cat => ({
-        key: 'genre:' + cat,
-        // P4-15: genre section headers are localised like the tags.
-        title: genreLabel(t, cat),
-        data: genreMap[cat],
-        onShowAll: () => handleShowSection(genreLabel(t, cat), 'genre:' + cat),
-      })),
-      {
-        key: 'all',
-        title: t('All games'),
-        data: titles,
-        onShowAll: () => handleSelectCategories(3),
-      },
-    ],
+    () =>
+      buildHomeSections(
+        t,
+        {
+          recentTitles: RecentTitles,
+          includedTitles,
+          popularTitles,
+          newTitles,
+          leavingTitles,
+          ownTitles: orgTitles,
+          mkbTitles,
+          touchTitles,
+          allTitles: titles,
+          genreSections,
+          genreMap,
+        },
+        handleSelectCategories,
+        handleShowSection,
+      ),
     [
       t,
       RecentTitles,
@@ -1312,7 +1319,6 @@ function CloudScreen({navigation}) {
           value={keyword}
           onChangeText={text => {
             setKeyword(text);
-            setCurrentPage(1);
             if (text.length > 0) {
               setCurrent(3);
               setCustomSection(null);
@@ -1327,7 +1333,6 @@ function CloudScreen({navigation}) {
             hitSlop={{top: 10, bottom: 10, left: 10, right: 10}}
             onPress={() => {
               setKeyword('');
-              setCurrentPage(1);
             }}>
             ✕
           </Text>
@@ -1364,7 +1369,6 @@ function CloudScreen({navigation}) {
                     // a stale keyword silently filtered the home
                     // sections otherwise.
                     setKeyword('');
-                    setCurrentPage(1);
                     setView('home');
                   }}
                 />
@@ -1411,10 +1415,6 @@ function CloudScreen({navigation}) {
                 autoFocus={keyword.length > 0}
                 onChangeText={text => {
                   setKeyword(text);
-                  // Any change to the search restarts paging at page 1:
-                  // the accumulated page count belongs to the old
-                  // keyword's result set.
-                  setCurrentPage(1);
                   if (text.length > 0 && current !== 3) {
                     // Searching always covers the whole library, like
                     // the website — not just the open section.
@@ -1433,7 +1433,6 @@ function CloudScreen({navigation}) {
                   hitSlop={{top: 10, bottom: 10, left: 10, right: 10}}
                   onPress={() => {
                     setKeyword('');
-                    setCurrentPage(1);
                   }}>
                   ✕
                 </Text>
@@ -1509,7 +1508,20 @@ function CloudScreen({navigation}) {
           is still on screen it stays suppressed; the v6.3.27
           failure drop retracts the serve first and this view
           takes its place, so no stale catalogue ever sits
-          behind or beneath it. */}
+          behind or beneath it.
+          B-7 (named, deliberately): a concluded-false re-check
+          that lands while a streaming token is PRESENT does not
+          reach this view — the main UI above keeps rendering
+          with that token. That is a fifth, intentional state
+          ("token-gated catalogue under a failed re-check"), not
+          an oversight: the v6.3.27 delta review (Finding 1)
+          decided a transient failure later in a healthy session
+          never retracts a token-gated catalogue, and perfProfile
+          scenario L pins exactly that. The tokenless concluded-
+          false case — the one that used to strand the tab here
+          with a dead token — is closed by doAuthCheck clearing
+          the streaming tokens on its own concluded-false
+          resolutions (B-7's fix proper, above). */}
       {isSignedOut && !xCloudToken && !preTokenContent && (
         <View style={styles.container}>
           <View>

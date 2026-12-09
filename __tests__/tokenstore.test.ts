@@ -128,8 +128,9 @@ describe('TokenStore.loadAsync keychain migration (P2-01)', () => {
     // ...and both plaintext copies are gone.
     expect(tokenStorage.getString(STORE_KEY)).toBeUndefined();
     expect(storage.getString(STORE_KEY)).toBeUndefined();
-    // A later sync load() must not wipe the keychain-loaded state.
-    store.load();
+    // (The legacy sync load() that used to be re-checked here was
+    // deleted in the A-03 pass: it had no production callers and
+    // bypassed the keychain.)
     expect(store.getUserToken()).toBeDefined();
   });
 
@@ -169,7 +170,9 @@ describe('TokenStore.save (P2-01 fallback, P5-08 never throws)', () => {
     store.loadJson(storedJson());
 
     mockKeychainFail.set = true;
-    await expect(store.save()).resolves.toBeUndefined();
+    // A-04: save() now resolves with the persistence result — the
+    // MMKV fallback landed, so this is true.
+    await expect(store.save()).resolves.toBe(true);
 
     expect(store.getPersistenceMode()).toBe('mmkv');
     const persisted = tokenStorage.getString(STORE_KEY);
@@ -187,7 +190,10 @@ describe('TokenStore.save (P2-01 fallback, P5-08 never throws)', () => {
     tokenStorage.set = () => {
       throw new Error('disk full');
     };
-    await expect(store.save()).resolves.toBeUndefined();
+    // A-04: with the keychain already failing (mmkv mode) and the
+    // MMKV write throwing too, save() still never throws — it
+    // resolves false so rotation points can surface the loss.
+    await expect(store.save()).resolves.toBe(false);
     await expect(store.clearTokenUpdateTime()).resolves.toBeUndefined();
   });
 });
@@ -272,6 +278,104 @@ describe('TokenStore stored-data guards (P5-17)', () => {
     expect(() => token.getUserHash()).not.toThrow();
     expect(token.getUserHash()).toBe(false);
     expect(token.getGamertag()).toBe(false);
+  });
+});
+
+describe('TokenStore keychain retry after fallback (A-01)', () => {
+  it('retries the keychain on the next save and moves back out of the plaintext fallback', async () => {
+    // Land in MMKV fallback mode via a failed migration.
+    const value = storedJson();
+    tokenStorage.set(STORE_KEY, value);
+    mockKeychainFail.set = true;
+    const store = new TokenStore();
+    await store.loadAsync();
+    expect(store.getPersistenceMode()).toBe('mmkv');
+
+    // The keychain heals; the very next save must retry it instead
+    // of sticking to plaintext for the process lifetime.
+    mockKeychainFail.set = false;
+    await expect(store.save()).resolves.toBe(true);
+
+    expect(store.getPersistenceMode()).toBe('keychain');
+    const keychainValue = mockKeychainData.get(KEYCHAIN_SERVICE);
+    expect(keychainValue).toBeDefined();
+    expect(JSON.parse(keychainValue).userToken.refresh_token).toBe(
+      'REFRESH',
+    );
+    // The plaintext copies are gone once the secure store holds
+    // the current value again.
+    expect(tokenStorage.getString(STORE_KEY)).toBeUndefined();
+    expect(storage.getString(STORE_KEY)).toBeUndefined();
+  });
+});
+
+describe('TokenStore secure-read failure distinction (A-02)', () => {
+  it('flags a load where every keychain read threw, distinct from "no entry"', async () => {
+    mockKeychainFail.get = true;
+
+    const store = new TokenStore();
+    await store.loadAsync();
+
+    // Nothing could be loaded — but the store must NOT present
+    // this as a plain signed-out state.
+    expect(store.getUserToken()).toBeUndefined();
+    expect(store.hasSecureReadFailure()).toBe(true);
+  });
+
+  it('does not flag a load that simply found no entry anywhere', async () => {
+    const store = new TokenStore();
+    await store.loadAsync();
+
+    expect(store.getUserToken()).toBeUndefined();
+    expect(store.hasSecureReadFailure()).toBe(false);
+  });
+
+  it('still loads the MMKV copy when the keychain read fails, and flags the failure', async () => {
+    const value = storedJson();
+    tokenStorage.set(STORE_KEY, value);
+    mockKeychainFail.get = true;
+
+    const store = new TokenStore();
+    await store.loadAsync();
+
+    expect(store.getUserToken()).toBeDefined();
+    expect(store.getUserToken().data.refresh_token).toBe('REFRESH');
+    expect(store.hasSecureReadFailure()).toBe(true);
+  });
+
+  it('clears the flag on a later healthy load', async () => {
+    mockKeychainFail.get = true;
+    const store = new TokenStore();
+    await store.loadAsync();
+    expect(store.hasSecureReadFailure()).toBe(true);
+
+    mockKeychainFail.get = false;
+    mockKeychainData.set(KEYCHAIN_SERVICE, storedJson());
+    await store.loadAsync();
+    expect(store.hasSecureReadFailure()).toBe(false);
+    expect(store.getUserToken()).toBeDefined();
+  });
+});
+
+describe('TokenStore.updateUserRefreshToken (A-12)', () => {
+  it('swaps only the refresh token, preserving the access token and its expiry', async () => {
+    const store = new TokenStore();
+    await store.loadAsync();
+    store.loadJson(storedJson());
+    const before = store.getUserToken().data;
+
+    expect(store.updateUserRefreshToken('ROTATED-REFRESH')).toBe(true);
+
+    const after = store.getUserToken().data;
+    expect(after.refresh_token).toBe('ROTATED-REFRESH');
+    expect(after.access_token).toBe(before.access_token);
+    expect(after.expires_on).toBe(before.expires_on);
+  });
+
+  it('returns false when there is no user token to update', async () => {
+    const store = new TokenStore();
+    await store.loadAsync();
+    expect(store.updateUserRefreshToken('ROTATED-REFRESH')).toBe(false);
   });
 });
 

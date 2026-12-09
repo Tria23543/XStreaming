@@ -45,6 +45,14 @@ jest.mock('../src/utils/debug', () => ({
   }),
 }));
 
+// A-05 remainder: the pinning gate Authentication awaits before a
+// check's first flow. Controllable so the gate test below can hold
+// it open and watch the flow wait.
+const mockWhenPinningReady: any = jest.fn(async () => true);
+jest.mock('../src/security/pinning', () => ({
+  whenPinningReady: (...args: any[]) => mockWhenPinningReady(...args),
+}));
+
 const Authentication = require('../src/Authentication').default;
 const {computeCooldownMs} = require('../src/Authentication');
 const {clearRateLimit} = require('../src/utils/rateLimit');
@@ -168,6 +176,47 @@ describe('checkAuthentication single-flight across the async load (review B1)', 
     releaseLoad(true);
     await expect(first).resolves.toBe(true);
     await expect(second).resolves.toBe(true);
+    expect(completed).toHaveBeenCalledTimes(1);
+  });
+});
+
+// Kept last: it replaces the whenPinningReady mock implementation,
+// and clearAllMocks does not restore implementations.
+describe('pinning gate (A-05 remainder)', () => {
+  it('checkAuthentication awaits whenPinningReady before starting the flow, and proceeds even when pinning failed', async () => {
+    let releasePinning: (value: boolean) => void = () => {};
+    mockWhenPinningReady.mockImplementation(
+      () =>
+        new Promise<boolean>(resolve => {
+          releasePinning = resolve;
+        }),
+    );
+    // The B1 describe above replaced loadAsync with a held-open
+    // promise; restore the plain resolving load for this test.
+    mockTokenStoreInstance.loadAsync.mockImplementation(async () => true);
+    mockXalInstance.refreshTokens.mockResolvedValue(undefined);
+    mockXalInstance.getStreamingToken.mockResolvedValue({
+      xCloudToken: {fake: 'cloud'},
+    });
+    mockXalInstance.getWebToken.mockResolvedValue({fake: 'web'});
+
+    const completed = jest.fn();
+    const auth = new Authentication(completed, jest.fn());
+    const check = auth.checkAuthentication();
+
+    // Let the token load and the branch decisions run: the check
+    // must now be parked on the pinning gate — no flow, no token
+    // endpoint touched yet.
+    await new Promise(r => setTimeout(r, 20));
+    expect(mockWhenPinningReady).toHaveBeenCalledTimes(1);
+    expect(mockXalInstance.refreshTokens).not.toHaveBeenCalled();
+
+    // Pinning could not be enabled (false): sign-in proceeds
+    // regardless — the gate orders the first call, it does not
+    // veto it.
+    releasePinning(false);
+    await expect(check).resolves.toBe(true);
+    expect(mockXalInstance.refreshTokens).toHaveBeenCalledTimes(1);
     expect(completed).toHaveBeenCalledTimes(1);
   });
 });

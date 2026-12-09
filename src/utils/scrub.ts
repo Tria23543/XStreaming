@@ -19,6 +19,16 @@ const AUTH_WORD_PATTERN = /\b(?:authorization|bearer)\b[^"',]*/gi;
 // and hyphens break runs, so ordinary URLs and product ids
 // (12 chars) in server messages survive untouched.
 const OPAQUE_PATTERN = /[A-Za-z0-9_+/=-]{40,}/g;
+// Short opaque fragments (audit A-13): a uhs (the user-hash claim
+// echoed in server messages) is shorter than OPAQUE_PATTERN's 40
+// contiguous characters and used to survive into the diagnostics
+// text. The shape required here is deliberately narrow — at least
+// 16 token-charset characters containing BOTH a letter and a
+// digit — so ordinary words (letters only), numeric ids (digits
+// only), short identifiers like "oauth20_token" (13 chars) and
+// date fragments stay readable, while a mixed alphanumeric token
+// fragment does not.
+const UHS_PATTERN = /(?=[A-Za-z0-9_-]*\d)(?=[A-Za-z0-9_-]*[A-Za-z])[A-Za-z0-9_-]{16,}/g;
 
 export function scrubSensitiveText(text: unknown): string {
   if (text === null || text === undefined) {
@@ -28,6 +38,7 @@ export function scrubSensitiveText(text: unknown): string {
   out = out.replace(JWT_PATTERN, '[redacted]');
   out = out.replace(COMPOSITE_PATTERN, '[redacted]');
   out = out.replace(AUTH_WORD_PATTERN, '[redacted]');
+  out = out.replace(UHS_PATTERN, '[redacted]');
   out = out.replace(OPAQUE_PATTERN, '[redacted]');
   return out;
 }
@@ -52,6 +63,7 @@ export function containsSensitiveText(text: unknown): boolean {
     fresh(JWT_PATTERN).test(s) ||
     fresh(COMPOSITE_PATTERN).test(s) ||
     fresh(AUTH_WORD_PATTERN).test(s) ||
+    fresh(UHS_PATTERN).test(s) ||
     fresh(OPAQUE_PATTERN).test(s)
   );
 }

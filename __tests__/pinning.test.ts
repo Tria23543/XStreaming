@@ -22,7 +22,12 @@ jest.mock('react-native-ssl-public-key-pinning', () => ({
   isSslPinningAvailable: () => mockAvailable(),
 }));
 
-import {PINNING_OPTIONS, initPinning, getPinningErrors} from '../src/security/pinning';
+import {
+  PINNING_OPTIONS,
+  initPinning,
+  whenPinningReady,
+  getPinningErrors,
+} from '../src/security/pinning';
 
 const TIER1_HOSTS = [
   'login.live.com',
@@ -90,6 +95,16 @@ describe('initPinning', () => {
     await expect(initPinning()).resolves.toBe(true);
     expect(mockInitialize.mock.calls.length).toBe(before);
     expect(mockInitialize).toHaveBeenCalledWith(PINNING_OPTIONS);
+  });
+
+  it('whenPinningReady resolves with the shared initialisation outcome (A-05)', async () => {
+    // The initPinning describes above have already latched a
+    // successful init; the gate promise must resolve true without
+    // starting a second native initialisation.
+    const before = mockInitialize.mock.calls.length;
+    await expect(whenPinningReady()).resolves.toBe(true);
+    await expect(whenPinningReady()).resolves.toBe(true);
+    expect(mockInitialize.mock.calls.length).toBe(before);
   });
 
   it('records listener-reported pin failures for diagnostics', async () => {
