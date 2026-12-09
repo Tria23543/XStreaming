@@ -245,8 +245,23 @@ jest.mock('react-native-svg', () => {
 });
 
 jest.mock('react-native-webview', () => {
+  // v6.3.25: a class stand-in, not a plain View — Stream.jsx keeps a
+  // ref to the WebView and calls postMessage()/requestFocus() on it
+  // (postData2Webview, the mount focus timer). A host View instance
+  // has neither method, so the Disconnect path (requestExit ->
+  // postData2Webview('disconnect')) would throw in the harness while
+  // working on device. The class records the imperative calls so
+  // tests can also assert what was posted.
+  const {Component} = require('react');
   const {View: V} = require('react-native');
-  return {WebView: (props: any) => <V {...props} />};
+  class WebView extends Component<any> {
+    postMessage = jest.fn();
+    requestFocus = jest.fn();
+    render() {
+      return <V {...this.props} />;
+    }
+  }
+  return {WebView};
 });
 
 jest.mock('react-native-fast-image', () => {
@@ -350,6 +365,13 @@ import {NativeModules} from 'react-native';
 (NativeModules as any).GamepadManager = {
   addListener: jest.fn(),
   removeListeners: jest.fn(),
+};
+// CustomGamepad.jsx destructures NativeModules.FullScreenManager at
+// module scope and calls immersiveModeOn/Off in its mount effect —
+// same stub treatment (v6.3.25, for the CustomGamepad exit test).
+(NativeModules as any).FullScreenManager = {
+  immersiveModeOn: jest.fn(),
+  immersiveModeOff: jest.fn(),
 };
 
 // Required AFTER the mocks and the stub above so the module graph
@@ -486,6 +508,240 @@ describe('Navigation behaviour (@react-navigation 7)', () => {
     });
     expect(stackState().routes.map((r: any) => r.name)).toEqual(['Main']);
     expect(stackState().index).toBe(0);
+
+    await act(async () => {
+      renderer!.unmount();
+    });
+  });
+});
+
+// v6.3.25: device regression — in v6.3.24, tapping Disconnect in a
+// stream left the WebView's "Disconnecting..." spinner up forever.
+// Root cause (proven from the installed @react-navigation sources):
+// Stream's handleExit ends with
+//   navigation.navigate({name: 'Home', params: {needRefresh: true}})
+// and 'Home' lives in the Tab navigator nested inside the stack's
+// 'Main' route — no ancestor of Stream owns it. @react-navigation
+// core 6 (useOnAction) offered an action no ancestor could handle to
+// CHILD navigators unconditionally, so the Tab navigator handled it
+// and focus followed. Core 7 gates that downward bubbling behind
+// `action.target` being set, the deprecated NAVIGATE_DEPRECATED
+// action type, or the NavigationContainer prop
+// `navigationInChildEnabled` (default false; the app does not set
+// it, and @react-navigation/native does not set it either). The
+// targetless NAVIGATE that navigate() dispatches is therefore
+// silently unhandled in production: stopStream settles, the timers
+// fire, and the navigation simply never happens — the user stays on
+// the Stream screen in front of the dead stream page.
+// Login.jsx's post-login redirect used the identical pattern
+// (navigate({name: 'Home', params: {xalUrl}, merge: true}) from the
+// Login stack screen) and was broken by the same mechanism.
+// The fix navigates the v7 way — to the owning route with nested
+// screen params: navigate('Main', {screen: 'Home', params}).
+// These tests drive the REAL App + navigators + screens through
+// both flows and fail on the pre-fix code at the final assertions:
+// the stack still shows the Stream (resp. Login) route.
+describe('Exit-to-Home flows (navigation 7 regression)', () => {
+  jest.setTimeout(30000);
+
+  const wait = async (ms: number) => {
+    await act(async () => {
+      await new Promise(resolve => setTimeout(resolve, ms));
+    });
+  };
+
+  it('Stream: Disconnect leaves the stream and lands on Home with needRefresh', async () => {
+    let renderer: TestRenderer.ReactTestRenderer | undefined;
+    await act(async () => {
+      renderer = TestRenderer.create(<App />);
+    });
+    await wait(50);
+    const root = renderer!.root;
+
+    const HomeScreen = require('../src/pages/Home').default;
+    const tabNav = root.findByType(HomeScreen).props.navigation;
+    const stackNav = tabNav.getParent();
+    const stackState = () => stackNav.getState();
+    const tabState = () => tabNav.getState();
+
+    // Enter a stream the way the app does.
+    await act(async () => {
+      stackNav.navigate('Stream', {
+        sessionId: 'disconnect-test',
+        streamType: 'cloud',
+      });
+    });
+    expect(stackState().routes.map((r: any) => r.name)).toEqual([
+      'Main',
+      'Stream',
+    ]);
+    expect(stackState().index).toBe(1);
+
+    // Let the stream screen settle (its mount chain shows the
+    // WebView at ~1.3 s) so the ref postData2Webview uses is live,
+    // mirroring the device state when Disconnect is tapped.
+    await wait(1800);
+
+    const StreamScreen = require('../src/pages/Stream').default;
+    const stream = root.findByType(StreamScreen);
+    const {IconButton, List} = require('react-native-paper');
+
+    // Open the quick menu (the floating hamburger button).
+    const menuButtons = stream
+      .findAllByType(IconButton)
+      .filter((b: any) => b.props.icon === 'menu');
+    expect(menuButtons.length).toBe(1);
+    await act(async () => {
+      menuButtons[0].props.onPress();
+    });
+
+    // Tap Disconnect: requestExit posts 'disconnect' to the WebView
+    // and arms the 2 s fallback timer that runs handleExit (the
+    // mocked WebView never answers with streamingClosed, so the
+    // fallback is the path under test — it ends in the same
+    // handleExit -> navigate as the alert-Confirm path).
+    const disconnectItems = root
+      .findAllByType(List.Item)
+      .filter((i: any) => i.props.title === 'Disconnect');
+    expect(disconnectItems.length).toBe(1);
+    await act(async () => {
+      disconnectItems[0].props.onPress();
+    });
+
+    // 2 s fallback + handleExit's 500 ms navigation timer + slack.
+    await wait(3200);
+
+    // The exit must complete: Stream popped, Main focused, and the
+    // Home tab holding the needRefresh param handleExit sent.
+    expect(stackState().routes.map((r: any) => r.name)).toEqual(['Main']);
+    expect(stackState().index).toBe(0);
+    expect(tabState().index).toBe(0);
+    expect(tabState().routes[0].params?.needRefresh).toBe(true);
+
+    await act(async () => {
+      renderer!.unmount();
+    });
+  });
+
+  it('Login: the ms-xal redirect lands on Home with the xalUrl param', async () => {
+    let renderer: TestRenderer.ReactTestRenderer | undefined;
+    await act(async () => {
+      renderer = TestRenderer.create(<App />);
+    });
+    await wait(50);
+    const root = renderer!.root;
+
+    const HomeScreen = require('../src/pages/Home').default;
+    const tabNav = root.findByType(HomeScreen).props.navigation;
+    const stackNav = tabNav.getParent();
+    const stackState = () => stackNav.getState();
+    const tabState = () => tabNav.getState();
+
+    await act(async () => {
+      stackNav.navigate('Login', {
+        authUrl: 'https://login.live.com/oauth20_authorize.srf?client_id=test',
+      });
+    });
+    expect(stackState().routes.map((r: any) => r.name)).toEqual([
+      'Main',
+      'Login',
+    ]);
+    // Let the params effect set authUrl so the WebView renders.
+    await wait(300);
+
+    const LoginScreen = require('../src/pages/Login').default;
+    const login = root.findByType(LoginScreen);
+    const {WebView} = require('react-native-webview');
+    const webview = login.findByType(WebView);
+    const redirectUrl = 'ms-xal-000000004c20a908://auth?code=test-code';
+    await act(async () => {
+      webview.props.onNavigationStateChange({url: redirectUrl});
+    });
+
+    // The redirect must complete: Login popped, Main focused, and
+    // the Home tab holding the xalUrl the redirect carried.
+    expect(stackState().routes.map((r: any) => r.name)).toEqual(['Main']);
+    expect(stackState().index).toBe(0);
+    expect(tabState().routes[0].params?.xalUrl).toBe(redirectUrl);
+
+    await act(async () => {
+      renderer!.unmount();
+    });
+  });
+
+  // The independent review's catch: CustomGamepad is reachable ONLY
+  // from VirtualGamepadSettings, and its Save/Delete/Exit-without-
+  // saving actions navigate('VirtualGamepadSettings') to LEAVE the
+  // editor. That relied on the other half of the v6 behaviour —
+  // the stack's pop-to-existing: v6 found the existing settings
+  // route and sliced back to it. V7 pushes a duplicate instead
+  // (['Main','VirtualGamepadSettings','CustomGamepad',
+  // 'VirtualGamepadSettings']), so Back from the "returned" settings
+  // screen lands in the editor again and every edit->save cycle
+  // grows the stack. The fix passes {pop: true} at those three
+  // sites. This test drives the real flow: settings -> editor ->
+  // menu -> Save, and asserts the editor is gone afterwards.
+  it('CustomGamepad: Save returns to the existing VirtualGamepadSettings (no duplicate)', async () => {
+    let renderer: TestRenderer.ReactTestRenderer | undefined;
+    await act(async () => {
+      renderer = TestRenderer.create(<App />);
+    });
+    await wait(50);
+    const root = renderer!.root;
+
+    const HomeScreen = require('../src/pages/Home').default;
+    const tabNav = root.findByType(HomeScreen).props.navigation;
+    const stackNav = tabNav.getParent();
+    const stackState = () => stackNav.getState();
+
+    await act(async () => {
+      stackNav.navigate('VirtualGamepadSettings');
+    });
+    await act(async () => {
+      stackNav.navigate('CustomGamepad', {name: 'TestLayout'});
+    });
+    expect(stackState().routes.map((r: any) => r.name)).toEqual([
+      'Main',
+      'VirtualGamepadSettings',
+      'CustomGamepad',
+    ]);
+    expect(stackState().index).toBe(2);
+
+    // The editor's delayed init (500 ms) must complete: Save is
+    // gated on ready && title.
+    await wait(900);
+
+    const CustomGamepadScreen =
+      require('../src/pages/CustomGamepad').default;
+    const editor = root.findByType(CustomGamepadScreen);
+    const {IconButton, List} = require('react-native-paper');
+
+    // Open the editor's action menu (its hamburger button carries
+    // accessibilityLabel 'Save').
+    const menuButtons = editor
+      .findAllByType(IconButton)
+      .filter((b: any) => b.props.icon === 'menu');
+    expect(menuButtons.length).toBe(1);
+    await act(async () => {
+      menuButtons[0].props.onPress();
+    });
+
+    const saveItems = root
+      .findAllByType(List.Item)
+      .filter((i: any) => i.props.title === 'Save');
+    expect(saveItems.length).toBe(1);
+    await act(async () => {
+      saveItems[0].props.onPress();
+    });
+    await wait(300);
+
+    // Back at the EXISTING settings route — editor popped, no
+    // duplicate settings route pushed on top of it.
+    expect(stackState().routes.map((r: any) => r.name)).toEqual([
+      'Main',
+      'VirtualGamepadSettings',
+    ]);
+    expect(stackState().index).toBe(1);
 
     await act(async () => {
       renderer!.unmount();

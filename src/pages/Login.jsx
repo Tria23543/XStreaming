@@ -74,11 +74,26 @@ function LoginScreen({navigation, route}) {
       return;
     }
     redirectHandled.current = true;
-    navigation.navigate({
-      name: 'Home',
-      params: {xalUrl: url},
-      merge: true,
-    });
+    // v6.3.25: same navigation-7 fix as Stream's handleExit — the
+    // old navigate({name: 'Home', ...}) named a screen that lives in
+    // the Tab navigator nested inside 'Main'; core 7 no longer
+    // offers such targetless actions to child navigators, so the
+    // redirect was silently unhandled and the login screen stayed
+    // up after a completed sign-in. Navigate via the owning routes
+    // instead; the nested action sets the Home route's params to
+    // {xalUrl} (it replaces rather than merges — equivalent here,
+    // and to the old merge:true form, because Home's params carry
+    // only the single key each exit/redirect flow sets). {pop: true}
+    // because v7's StackRouter otherwise PUSHES a second 'Main'
+    // route instead of returning to the existing one.
+    navigation.navigate(
+      'Main',
+      {
+        screen: 'Home',
+        params: {xalUrl: url},
+      },
+      {pop: true},
+    );
   };
 
   if (authUrl !== '' && loadError) {

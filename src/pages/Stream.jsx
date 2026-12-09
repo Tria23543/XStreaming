@@ -487,10 +487,33 @@ function StreamScreen({navigation, route}) {
         exitedRef.current = true;
         setIsExiting(false);
         Orientation.unlockAllOrientations();
-        navigation.navigate({
-          name: 'Home',
-          params: {needRefresh: true},
-        });
+        // v6.3.25: navigate to Home via its owning routes — 'Main'
+        // (this stack's route) with the nested screen 'Home' (the
+        // tab inside Main). The pre-v6.3.24 form,
+        // navigate({name: 'Home', ...}), named the tab directly
+        // from this stack screen; that only worked because
+        // @react-navigation/core 6 offered actions no ancestor could
+        // handle to CHILD navigators unconditionally. Core 7 gates
+        // that downward bubbling (targetless NAVIGATE actions are no
+        // longer offered to children unless the deprecated
+        // navigationInChildEnabled container prop is set), so the
+        // action was silently unhandled and the exit hung on the
+        // WebView's "Disconnecting..." spinner. The nested form is
+        // handled by this stack's own router and delivers
+        // needRefresh to the Home tab route exactly as before. The
+        // {pop: true} option is required for the same reason: v7's
+        // StackRouter treats a plain NAVIGATE to an existing
+        // non-current route as a PUSH (it would stack a second
+        // 'Main' on top of the stream); pop slices back to the
+        // existing Main route instead. See FIXES-V6325-2026-12-09.md.
+        navigation.navigate(
+          'Main',
+          {
+            screen: 'Home',
+            params: {needRefresh: true},
+          },
+          {pop: true},
+        );
       }, 500);
     };
     if (!streamApi) {

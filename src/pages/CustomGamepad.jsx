@@ -145,7 +145,17 @@ function CustomGamepadScreen({navigation, route}) {
       return;
     }
     saveSettings(title, buttons);
-    navigation.navigate('VirtualGamepadSettings');
+    // v6.3.25: {pop: true} — this navigate LEAVES the editor for
+    // the VirtualGamepadSettings route already underneath it.
+    // @react-navigation 6 popped back to that existing route; 7's
+    // StackRouter pushes a duplicate without pop (Back from the
+    // "returned" settings screen then lands in the editor again,
+    // and every edit->save cycle grows the stack). Same fix as
+    // Stream/Login in FIXES-V6325-2026-12-09.md; handleDelete and
+    // the ExitWithoutSaving item below use it too.
+    navigation.navigate('VirtualGamepadSettings', undefined, {
+      pop: true,
+    });
   };
 
   const handleReset = () => {
@@ -171,7 +181,11 @@ function CustomGamepadScreen({navigation, route}) {
       saveUserSettings(userSettings);
     }
     deleteSetting(title);
-    navigation.navigate('VirtualGamepadSettings');
+    // v6.3.25: pop back to the existing settings route (see
+    // handleSave above).
+    navigation.navigate('VirtualGamepadSettings', undefined, {
+      pop: true,
+    });
   };
 
   const renderWarningModal = () => {
@@ -269,7 +283,13 @@ function CustomGamepadScreen({navigation, route}) {
                 <List.Item
                   title={t('ExitWithoutSaving')}
                   background={background}
-                  onPress={() => navigation.navigate('VirtualGamepadSettings')}
+                  onPress={() =>
+                    // v6.3.25: pop back to the existing settings
+                    // route (see handleSave above).
+                    navigation.navigate('VirtualGamepadSettings', undefined, {
+                      pop: true,
+                    })
+                  }
                 />
               </List.Section>
             </Card.Content>
