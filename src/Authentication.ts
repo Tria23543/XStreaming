@@ -287,6 +287,52 @@ export default class Authentication {
     return promise;
   }
 
+  // Fetch the streaming tokens and the web token and complete the
+  // flow with them. The two mints are INDEPENDENT — both derive
+  // from the token store's Sisu token and write to separate Xal
+  // cache slots — but they used to run strictly one after the
+  // other, so the sign-in's critical path paid both round trips
+  // serially (v6.3.26 profile: XSTS + GSSV + XSTS in sequence
+  // before Home could fetch anything). They now run in parallel;
+  // the completion/failure semantics are unchanged: the first
+  // rejection fails the flow via the single catch below (a late
+  // success on the other mint can no longer complete THIS flow —
+  // the generation guards see to that — though its token still
+  // lands in the Xal cache for the next flow, which is benign),
+  // and the xhome partial-failure text is computed from the
+  // streaming result as before.
+  _fetchTokensAndComplete(generation: number) {
+    Promise.all([
+      this._xal.getStreamingToken(this._tokenStore),
+      this._xal.getWebToken(this._tokenStore),
+    ])
+      .then(([streamingTokens, webToken]) => {
+        // P1-06: a missing xHomeToken here is a partial success,
+        // not a failure — complete the flow, but keep the xhome
+        // failure visible via the partial-error text.
+        const partialErrorText = this._xhomePartialErrorText(streamingTokens);
+        this._notifyCompleted(
+          streamingTokens,
+          webToken,
+          generation,
+          partialErrorText,
+        );
+      })
+      .catch(error => {
+        // Log messages only, never whole error objects: an axios
+        // error carries its request config (payload + auth header),
+        // which for these calls means live tokens.
+        log.error(
+          '[startSilentFlow] Silent flow error:',
+          (error && error.message) || error,
+        );
+        // Never clear the token store on a silent-flow failure: a
+        // transient network error must not destroy a saved login. The
+        // failure is surfaced so the UI can offer a fresh login instead.
+        this._notifyFailed(error, generation);
+      });
+  }
+
   /**
    * 静默刷新流程
    * 1. 如果距离上次刷新少于 1 小时，则直接获取 streaming/web token
@@ -318,33 +364,7 @@ export default class Authentication {
 
     if (timeSinceUpdate < oneHour && hasUsableSisu) {
       log.info('[startSilentFlow] Skipping refreshTokens');
-      this._xal
-        .getStreamingToken(this._tokenStore)
-        .then(streamingTokens => {
-          // P1-06: a missing xHomeToken here is a partial success,
-          // not a failure — complete the flow, but keep the xhome
-          // failure visible via the partial-error text.
-          const partialErrorText =
-            this._xhomePartialErrorText(streamingTokens);
-          return this._xal.getWebToken(this._tokenStore).then(webToken => {
-            this._notifyCompleted(
-              streamingTokens,
-              webToken,
-              generation,
-              partialErrorText,
-            );
-          });
-        })
-        .catch(error => {
-          // Log messages only, never whole error objects: an axios
-          // error carries its request config (payload + auth header),
-          // which for these calls means live tokens.
-          log.error('[startSilentFlow] Silent flow error:', (error && error.message) || error);
-          // Never clear the token store on a silent-flow failure: a
-          // transient network error must not destroy a saved login. The
-          // failure is surfaced so the UI can offer a fresh login instead.
-          this._notifyFailed(error, generation);
-        });
+      this._fetchTokensAndComplete(generation);
       return;
     }
 
@@ -353,37 +373,7 @@ export default class Authentication {
       .refreshTokens(this._tokenStore)
       .then(() => {
         log.info('[startSilentFlow] Tokens have been refreshed');
-
-        this._xal
-          .getStreamingToken(this._tokenStore)
-          .then(streamingTokens => {
-            const partialErrorText =
-              this._xhomePartialErrorText(streamingTokens);
-            this._xal
-              .getWebToken(this._tokenStore)
-              .then(webToken => {
-                this._notifyCompleted(
-                  streamingTokens,
-                  webToken,
-                  generation,
-                  partialErrorText,
-                );
-              })
-              .catch(webError => {
-                log.error(
-                  '[startSilentFlow] getWebToken after refresh error:',
-                  (webError && webError.message) || webError,
-                );
-                this._notifyFailed(webError, generation);
-              });
-          })
-          .catch(streamError => {
-            log.error(
-              '[startSilentFlow] getStreamingToken after refresh error:',
-              (streamError && streamError.message) || streamError,
-            );
-            this._notifyFailed(streamError, generation);
-          });
+        this._fetchTokensAndComplete(generation);
       })
       .catch(refreshError => {
         log.error('[startSilentFlow] refreshTokens failed:', (refreshError && refreshError.message) || refreshError);
