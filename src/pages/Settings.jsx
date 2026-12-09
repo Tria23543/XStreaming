@@ -9,6 +9,7 @@ import RNRestart from 'react-native-restart';
 import CookieManager from '@react-native-cookies/cookies';
 import {useTranslation} from 'react-i18next';
 import {clearCatalogCache} from '../store/catalogCache';
+import {clearStartupData} from '../store/startupSnapshot';
 import {clearPlanCache} from '../subscription/planCache';
 import {debugFactory} from '../utils/debug';
 
@@ -92,6 +93,12 @@ function SettingsScreen({navigation}) {
             // flags; a different account signing in next must not
             // inherit them.
             clearCatalogCache();
+            // v6.3.27: the startup snapshot + session marker are
+            // this account's last-known profile/consoles and its
+            // stored-session attestation — they go with the rest
+            // of the session's durable state, so the next account
+            // never cold-starts into this one's data.
+            clearStartupData();
             // The plan banner's cached result belongs to this
             // session too (keyed by account hash, but a re-login
             // should re-check rather than inherit it).
