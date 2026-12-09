@@ -29,6 +29,7 @@ export default {
     'Disconnect and power off': '斷開連接並關機',
     NoXGP:
       '你沒有開通XGPU或所在地區沒有XGPU權限，請檢查賬號權限或到設置中修改地區重試。',
+    NotSignedIn: '您尚未登入。登入後即可瀏覽雲端遊戲庫並開始遊玩。',
     NoConsoles:
       '賬號下沒有找到主機，如果你有xbox主機，請確保主機開啟了遠程遊玩功能，並且使用官方xbox App可以查看到該主機。',
     Recently: '最近遊玩',
