@@ -1,9 +1,10 @@
 /* DOM harness: runs the REAL web/app.js in jsdom against the stub
- * keeper over real HTTP. Asserts the behaviours the device proved
- * in the app: instant snapshot paint, red banner for the empty
- * entitlements response, signed-out views (v6.3.28), settled
- * settings defaults, and the stream signalling sequence against
- * the stub GSSV endpoints.
+ * keeper over real HTTP. Asserts the app-parity behaviours: instant
+ * snapshot paint, plan banner states, signed-out views, the full
+ * settings surface with settled defaults, catalogue sections and
+ * badges, friends/achievements, title detail, and the stream
+ * screen (connecting -> connected, perf strip, quick menu, virtual
+ * gamepad, disconnect).
  * Usage: node dom-harness.mjs <baseUrl> <mode>
  *   mode: signedin | signedout | snapshot
  */
@@ -14,7 +15,7 @@ const { JSDOM, requestInterceptor } = pkg;
  * harness simulates its messages instead, so its subresources are
  * stubbed out. Everything else (the app itself) loads for real. */
 const noStreamBundle = requestInterceptor(async (request) => {
-  if (request.url.includes('/stream/')) return new Response('');
+  if (request.url.includes('/player/') || request.url.includes('/stream/')) return new Response('');
   return undefined;
 });
 
@@ -26,6 +27,15 @@ const ok = (cond, name) => {
   if (!cond) failures.push(name);
 };
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+async function waitFor(fn, name, timeout = 20000) {
+  const start = Date.now();
+  while (Date.now() - start < timeout) {
+    if (fn()) return true;
+    await sleep(200);
+  }
+  ok(false, name + ' (timed out)');
+  return false;
+}
 
 const htmlRes = await fetch(base);
 let html = await htmlRes.text();
@@ -49,9 +59,13 @@ const dom = new JSDOM(html, {
     if (mode === 'snapshot') {
       window.localStorage.setItem('xs.snapshot.v1', JSON.stringify({
         owner: 'StubGamer',
-        profile: { gamertag: 'StubGamer', gamerscore: '12345', pic: '' },
+        profile: { gamertag: 'StubGamer', displayName: 'Stub Gamer', gamerscore: '12345', pic: '' },
         consoles: [{ id: 'C0', name: 'Snapshot Console', consoleType: 'XboxSeriesX', powerState: 'Off' }],
-        catalog: [{ id: 'SNAP1', title: 'Snapshot Game', image: '' }],
+        catalogData: {
+          titles: [{ productId: 'SNAP1', ProductTitle: 'Snapshot Game', PublisherName: 'Snap',
+            Categories: [], details: { hasEntitlement: true } }],
+          sections: { popular: [], leaving: [], mkb: [], touch: [], newIds: [], recentIds: [] },
+        },
         savedAt: Date.now(),
       }));
     }
@@ -60,65 +74,161 @@ const dom = new JSDOM(html, {
 const { window } = dom;
 const doc = window.document;
 
-// app.js is a module script; give it time to load + boot.
-await sleep(3500);
-
 const text = (sel) => { const n = doc.querySelector(sel); return n ? n.textContent : ''; };
-const allText = doc.body.textContent;
+const allText = () => doc.body.textContent;
+const visible = (id) => doc.querySelector('#view-' + id).classList.contains('visible');
+const nav = (view) => doc.querySelector(`.tabs [data-view="${view}"]`).click();
+const frameWin = () => doc.querySelector('#playerFrame').contentWindow;
+const playerMsg = (data) => window.dispatchEvent(new window.MessageEvent('message', {
+  data, source: frameWin(),
+}));
+
+await sleep(1500);
 
 if (mode === 'signedin') {
-  ok(text('#sidebarProfile').includes('StubGamer'), 'sidebar shows gamertag');
-  ok(allText.includes('Living Room Xbox') && allText.includes('Bedroom Xbox'), 'consoles render');
-  // Banner: stub plan = {entitlements:{}} -> red none state.
-  doc.querySelector('[data-nav="xcloud"]').click();
-  await sleep(300);
-  ok(allText.includes('No active Game Pass plan'), 'red banner title for empty entitlements');
-  ok(allText.includes('Not subscribed'), 'red banner subtitle');
-  ok(allText.includes('Stub Racing'), 'catalogue hydrated titles render');
-  ok(!allText.includes('You are not signed in'), 'no signed-out view while signed in');
-  // Settings defaults = settled values.
-  doc.querySelectorAll('[data-nav="settings"]')[0].click();
-  await sleep(200);
-  const selects = [...doc.querySelectorAll('#settingsBody select')].map(s => s.value);
-  ok(selects.includes('1080P(HQ)'), 'settings default resolution 1080P(HQ)');
-  ok(selects.includes('Korea'), 'settings default region Korea');
-  ok(selects.includes('Central India'), 'settings default signal server Central India');
-  ok(selects.includes('Auto'), 'settings codec Auto present');
-  ok(allText.includes('kept on this device only'), 'no-sync note present');
-  // Stream: click a game tile, then simulate the player's xcloudReady.
-  doc.querySelectorAll('[data-nav="xcloud"]')[0].click();
-  await sleep(200);
-  const tile = doc.querySelector('.game-tile');
-  ok(!!tile, 'game tile exists');
+  await waitFor(() => text('#sidebarProfile').includes('StubGamer'), 'sidebar shows gamertag');
+  ok(true, 'sidebar shows gamertag');
+  await waitFor(() => allText().includes('Living Room Xbox'), 'consoles render');
+  ok(allText().includes('Bedroom Xbox'), 'second console renders');
+  ok(allText().includes('Powered on'), 'console power state text (On -> Powered on)');
+  ok(allText().includes('Start stream'), 'console card has Start stream');
+
+  // Xcloud: banner + sections + badges.
+  nav('xcloud');
+  if (process.env.EXPECT_PLAN === 'active') {
+    await waitFor(() => allText().includes('Active'), 'green banner for active plan');
+    ok(allText().includes('Ends'), 'green banner shows end date');
+    ok(!allText().includes('No active Game Pass plan'), 'no red banner for active plan');
+  } else {
+    await waitFor(() => allText().includes('No active Game Pass plan'), 'red banner for empty entitlements');
+    ok(allText().includes('Not subscribed'), 'red banner subtitle');
+  }
+  await waitFor(() => allText().includes('Stub Racing'), 'catalogue titles render');
+  ok(allText().includes('Jump back in'), 'Jump back in section (MRU)');
+  ok(allText().includes('Included in your subscription'), 'Included section');
+  ok(allText().includes('Most popular'), 'Most popular section');
+  ok(allText().includes('Stream your own game'), 'Own games section');
+  ok(allText().includes('GAME PASS'), 'GP badge renders');
+  ok(allText().includes('OWNED'), 'OWNED badge renders');
+  ok(allText().includes('FREE'), 'FREE badge renders');
+  ok(!allText().includes('You are not signed in'), 'no signed-out view while signed in');
+
+  // Title detail -> Start game.
+  const tile = [...doc.querySelectorAll('.game-tile')]
+    .find(t => t.textContent.includes('Stub Racing'));
+  ok(!!tile, 'Stub Racing tile exists');
   tile.click();
   await sleep(300);
-  ok(doc.querySelector('#view-stream').classList.contains('visible'), 'stream view opens');
-  window.dispatchEvent(new window.MessageEvent('message', {
-    data: JSON.stringify({ type: 'xcloudReady' }),
-  }));
-  await sleep(2500);
-  ok(text('#streamStatus') === '' || text('#streamStatus').length >= 0, 'signalling ran without hanging (status: "' + text('#streamStatus') + '")');
-  // Disconnect via quick menu.
-  doc.querySelector('#quickMenuBtn').click();
-  doc.querySelector('[data-qm="disconnect"]').click();
-  await sleep(800);
-  ok(doc.querySelector('#view-xcloud').classList.contains('visible'), 'disconnect returns to Xcloud');
+  ok(visible('title'), 'title detail opens');
+  ok(allText().includes('Included in your subscription'), 'title detail entitlement line');
+  const startBtn = [...doc.querySelectorAll('#titleBody button')]
+    .find(b => b.textContent === 'Start game');
+  ok(!!startBtn, 'Start game button present');
+
+  // Stream screen.
+  startBtn.click();
+  await sleep(300);
+  ok(visible('stream'), 'stream view opens');
+  ok(!doc.querySelector('#streamConnecting').hidden, 'connecting state shows');
+  playerMsg({ type: 'readyToLoad' });
+  await sleep(300);
+  playerMsg({ type: 'message', data: { type: 'connectionstate', state: 'connected' } });
+  await sleep(300);
+  ok(doc.querySelector('#streamConnecting').hidden, 'connecting hides on connected');
+  ok(text('#streamToast').includes('Connected'), 'Connected toast');
+  ok(!doc.querySelector('#tipsModal').hidden, 'first-connect tips modal shows');
+  doc.querySelector('#tipsConfirm').click();
+  ok(doc.querySelector('#tipsModal').hidden, 'tips modal dismisses');
+  const pad = doc.querySelector('#virtualPad');
+  ok(!pad.hidden, 'virtual gamepad visible (app default on)');
+  const padText = pad.textContent;
+  ok(padText.includes('LT') && padText.includes('RT'), 'virtual pad has triggers');
+  ok(padText.includes('Nexus') && padText.includes('Menu') && padText.includes('View'),
+    'virtual pad has Nexus/Menu/View');
+  playerMsg({ type: 'message', data: { type: 'performance', rtt: 42, fps: 60, fl: 3, pl: 0, br: 20, decode: 5 } });
+  await sleep(200);
+  ok(text('#perfStrip').includes('RTT: 42'), 'perf strip RTT');
+  ok(text('#perfStrip').includes('1080P(HQ) (HQ)'), 'perf strip resolution label');
+  ok(text('#perfStrip').includes('Bitrate: 20'), 'perf strip bitrate');
+  // Quick menu: app order, cloud-mode items only.
+  doc.querySelector('#btnQuickMenu').click();
+  await sleep(200);
+  const qm = [...doc.querySelectorAll('#quickMenuPanel .qm-item')].map(b => b.textContent);
+  ok(qm[0] === 'Toggle Stats', 'quick menu first item Toggle Stats');
+  ok(qm.includes('Aspect ratio: Fit'), 'quick menu aspect Fit');
+  ok(qm.includes('Resolution: 1080P HQ (next stream)'), 'quick menu resolution HQ');
+  ok(qm.includes('Toggle Virtual Gamepad'), 'quick menu virtual gamepad toggle');
+  ok(qm.includes('Press Nexus'), 'quick menu Press Nexus');
+  ok(!qm.includes('Send text'), 'no Send text in cloud mode');
+  ok(qm[qm.length - 2] === 'Disconnect' && qm[qm.length - 1] === 'Cancel',
+    'quick menu ends Disconnect/Cancel');
+  [...doc.querySelectorAll('#quickMenuPanel .qm-item')]
+    .find(b => b.textContent === 'Disconnect').click();
+  await sleep(300);
+  ok(visible('xcloud'), 'disconnect returns to Xcloud');
+
+  // Friends.
+  nav('consoles');
+  await sleep(200);
+  [...doc.querySelectorAll('#consolesBody button')]
+    .find(b => b.textContent === 'Friends').click();
+  await waitFor(() => allText().includes('StubFriend'), 'friends list renders');
+  ok(allText().includes('Playing Stub Racing'), 'friend presence text');
+
+  // Achievements + detail.
+  doc.querySelector('#view-friends [data-back]').click();
+  await sleep(200);
+  [...doc.querySelectorAll('#consolesBody button')]
+    .find(b => b.textContent === 'Achievements').click();
+  await waitFor(() => allText().includes('Score: 250/1000'), 'achievements history renders');
+  ok(allText().includes('25%'), 'achievement percent');
+  doc.querySelector('.ach-card').click();
+  await waitFor(() => allText().includes('First Win'), 'achievement detail renders');
+  ok(allText().includes('Champion'), 'locked achievement renders');
+
+  // Settings: the full app surface + settled defaults.
+  nav('settings');
+  await sleep(300);
+  const settingsText = text('#settingsBody');
+  for (const label of ['Theme', 'Preferred language of game', 'Resolution',
+    'Video stream format', 'Host stream bitrate', 'Cloud stream bitrate', 'Codec',
+    'Show performance', 'Performance show style', 'Picture settings', 'Vibration',
+    'Vibration mode', 'Vibration intensity', 'Joystick dead zone',
+    'Joystick edge compensation', 'Virtual gamepad', 'Virtual Opacity',
+    'Customize virtual buttons', 'Audio bitrate', 'Set region',
+    'Signal server (xCloud)', 'Power on when streaming', 'IPv6',
+    'Signal server (xHome)', 'About', 'Feedback', 'Logout']) {
+    ok(settingsText.includes(label), 'settings row: ' + label);
+  }
+  const selects = [...doc.querySelectorAll('#settingsBody select')].map(s => s.value);
+  ok(selects.includes('1080P(HQ)'), 'settings default resolution 1080P(HQ)');
+  ok(selects.includes('168.126.63.1'), 'settings default region Korea IP');
+  ok(selects.includes('Central India'), 'settings default signal server Central India');
+  ok(selects.includes('true'), 'boolean select present (show performance default on)');
+  ok(!allText().includes('kept on this device only'), 'removed settings note stays removed');
+  ok(!allText().includes('Sign-in happens on Microsoft'), 'removed sign-in paragraph stays removed');
 }
 
 if (mode === 'signedout') {
-  ok(allText.includes('You are not signed in. Sign in to browse the cloud game library and start playing.'),
+  await sleep(1500);
+  ok(allText().includes('You are not signed in. Sign in to browse the cloud game library and start playing.'),
     'Xcloud signed-out view (v6.3.28 text)');
-  ok(allText.includes('You are not signed in. Sign in to see your consoles.'),
-    'Consoles signed-out view');
-  ok(!allText.includes('not activated XGPU'), 'no misleading XGPU error');
-  ok(!allText.includes('No active Game Pass plan'), 'no banner while signed out (unknown renders nothing)');
+  ok(allText().includes('No consoles found on your account.'),
+    'Consoles signed-out view shows the app NoConsoles text');
+  ok(!allText().includes('not activated XGPU'), 'no misleading XGPU error');
+  ok(!allText().includes('No active Game Pass plan'), 'no banner while signed out (unknown renders nothing)');
+  nav('settings');
+  await sleep(300);
+  ok(!text('#settingsBody').includes('Logout'), 'no Logout row while signed out');
+  ok(text('#settingsBody').includes('About'), 'About row present while signed out');
+  ok(!allText().includes('kept on this device only'), 'removed settings note stays removed');
 }
 
 if (mode === 'snapshot') {
-  // Snapshot paints before/without network truth: the stub is
-  // signed-in with DIFFERENT data; snapshot content must appear
-  // first (it renders at boot), then be replaced by fresh data.
-  ok(allText.includes('Snapshot Console') || allText.includes('Living Room Xbox'),
+  await sleep(1200);
+  ok(allText().includes('Snapshot Game') || allText().includes('Stub Racing'),
+    'snapshot or fresh catalogue visible after boot');
+  ok(allText().includes('Snapshot Console') || allText().includes('Living Room Xbox'),
     'snapshot or fresh consoles visible after boot');
 }
 

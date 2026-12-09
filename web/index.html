@@ -1,9 +1,9 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="dark">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="color-scheme" content="dark">
+<meta name="color-scheme" content="dark light">
 <title>XStreaming Web</title>
 <link rel="stylesheet" href="./app.css">
 </head>
@@ -11,29 +11,57 @@
 <div id="app">
   <aside id="sidebar">
     <div class="brand"><span class="brand-mark">▶</span> XStreaming</div>
-    <nav>
-      <button class="nav-item" data-nav="consoles"><span class="nav-ico">🎮</span> Consoles</button>
-      <button class="nav-item" data-nav="xcloud"><span class="nav-ico">☁</span> Xcloud</button>
-      <button class="nav-item" data-nav="settings"><span class="nav-ico">⚙</span> Settings</button>
-    </nav>
     <div class="sidebar-profile" id="sidebarProfile"></div>
   </aside>
 
   <main id="main">
-    <!-- Consoles -->
+    <!-- Consoles (the app's Home tab) -->
     <section class="view" id="view-consoles">
       <header class="view-head"><h1>Consoles</h1></header>
       <div id="consolesBody"></div>
     </section>
 
+    <!-- Friends -->
+    <section class="view" id="view-friends">
+      <header class="view-head"><button class="ghost back-btn" data-back>←</button><h1>Friends</h1></header>
+      <div id="friendsBody"></div>
+    </section>
+
+    <!-- Achievements -->
+    <section class="view" id="view-achievements">
+      <header class="view-head"><button class="ghost back-btn" data-back>←</button><h1>Achievements</h1></header>
+      <div id="achBody"></div>
+    </section>
+
+    <!-- Achievement detail -->
+    <section class="view" id="view-achievement">
+      <header class="view-head"><button class="ghost back-btn" data-back>←</button><h1 id="achDetailTitle">Achievements</h1></header>
+      <div id="achDetailBody"></div>
+    </section>
+
     <!-- Xcloud -->
     <section class="view" id="view-xcloud">
-      <header class="view-head">
-        <h1>Xcloud</h1>
+      <header class="view-head"><h1 id="xcloudTitle">Xcloud</h1></header>
+      <div class="search-row">
         <input id="searchBox" type="search" placeholder="Search games" autocomplete="off">
-      </header>
+        <button id="searchClear" class="ghost" hidden aria-label="Clear search">✕</button>
+      </div>
       <div id="bannerSlotXcloud"></div>
       <div id="xcloudBody"></div>
+      <div class="fab-wrap" id="xcloudFab" hidden>
+        <div class="fab-menu" id="xcloudFabMenu" hidden>
+          <button data-fab="0">Recently</button>
+          <button data-fab="1">Newest</button>
+          <button data-fab="2">Own</button>
+          <button data-fab="3">All</button>
+        </div>
+        <button class="fab-btn" id="xcloudFabBtn" aria-label="Categories">▦</button>
+      </div>
+    </section>
+
+    <!-- Title detail -->
+    <section class="view" id="view-title">
+      <div id="titleBody"></div>
     </section>
 
     <!-- Settings -->
@@ -43,28 +71,116 @@
       <div id="settingsBody"></div>
     </section>
 
+    <!-- Picture settings -->
+    <section class="view" id="view-picture">
+      <header class="view-head"><button class="ghost back-btn" data-back>←</button><h1>Picture settings</h1></header>
+      <div id="pictureBody"></div>
+    </section>
+
+    <!-- Virtual gamepad layouts -->
+    <section class="view" id="view-gplayouts">
+      <header class="view-head"><button class="ghost back-btn" data-back>←</button><h1>Customize virtual buttons</h1>
+        <button class="ghost" id="gpAddBtn" aria-label="Add layout">＋</button></header>
+      <div id="gpLayoutsBody"></div>
+    </section>
+
+    <!-- Virtual gamepad layout editor -->
+    <section class="view" id="view-gpeditor">
+      <div id="gpEditorBody"></div>
+    </section>
+
+    <!-- About -->
+    <section class="view" id="view-about">
+      <header class="view-head"><button class="ghost back-btn" data-back>←</button><h1>About</h1></header>
+      <div class="static-page">
+        <h2>About XStreaming</h2>
+        <p>XStreaming is a client mainly used for playing Xbox cloud games and host games.</p>
+        <h3>Open source projects</h3>
+        <p><a href="https://github.com/Geocld/XStreaming" target="_blank" rel="noopener">XStreaming</a> - Thanks to Geocld for the open-source XStreaming project.</p>
+        <p><a href="https://github.com/unknownskl/xbox-xcloud-player" target="_blank" rel="noopener">xbox-xcloud-player</a> - Thanks to unknownskl for the open-source player project.</p>
+        <p><a href="https://github.com/redphx/better-xcloud" target="_blank" rel="noopener">Better xCloud</a> - Thanks to redphx for the open-source Better xCloud project.</p>
+        <h3>Thanks</h3>
+        <p>Thanks to users "Z Y", "T", "B站的网友", "A" and many more for their support.</p>
+        <p>Thanks to the QQ group friends for their testing and feedback.</p>
+      </div>
+    </section>
+
+    <!-- Feedback -->
+    <section class="view" id="view-feedback">
+      <header class="view-head"><button class="ghost back-btn" data-back>←</button><h1>Feedback</h1></header>
+      <div class="static-page">
+        <h3>Community</h3>
+        <p><a href="https://qm.qq.com/q/GF7wF3xVJe" target="_blank" rel="noopener">QQ group: 964721224</a></p>
+        <p><a href="https://github.com/Geocld/XStreaming/issues" target="_blank" rel="noopener">Github issues</a></p>
+        <h3>Support the author</h3>
+        <p>If this project is helpful to you, please consider supporting the author.</p>
+        <p><a href="https://www.buymeacoffee.com/geocld" target="_blank" rel="noopener">Buy me a coffee</a></p>
+        <p><a href="https://afdian.com/a/Geocld" target="_blank" rel="noopener">爱发电</a></p>
+        <img class="sponsor-img" src="./assets/wx_sponsor.png" alt="WeChat sponsor QR code">
+      </div>
+    </section>
+
     <!-- Stream -->
     <section class="view" id="view-stream">
+      <header class="view-head">
+        <button class="ghost back-btn">←</button>
+        <h1 id="streamTitle">Stream</h1>
+        <button class="ghost" id="btnQuickMenu">Quick menu</button>
+        <button class="ghost danger" id="btnStreamDisconnect">Disconnect</button>
+      </header>
       <div id="streamWrap">
-        <iframe id="player" src="./stream/index.html" allow="autoplay; fullscreen; gamepad" title="Stream"></iframe>
-        <div id="streamStatus" class="stream-status">Connecting…</div>
-        <div id="perfStrip" class="perf-strip" hidden></div>
-        <button id="quickMenuBtn" class="quick-menu" aria-label="Stream menu">☰</button>
-        <div id="quickMenu" class="quick-menu-panel" hidden>
-          <button data-qm="perf">Show performance</button>
-          <button data-qm="gamepad">Hide gamepad</button>
-          <button data-qm="refresh">Refresh video</button>
-          <button data-qm="disconnect" class="danger">Disconnect</button>
+        <iframe id="playerFrame" title="Stream player" allow="autoplay; fullscreen; gamepad"></iframe>
+        <div id="streamConnecting" class="stream-status">Connecting…</div>
+        <div id="streamFailed" class="stream-status" hidden>
+          <p>The stream page failed to load. Please go back and try again.</p>
+          <button class="primary" onclick="document.querySelector('#btnStreamDisconnect').click()">Disconnect</button>
         </div>
-        <div id="gamepadOverlay"></div>
+        <div id="perfStrip" class="perf-strip" hidden></div>
+        <div id="virtualPad" hidden></div>
+        <div id="quickMenuPanel" class="quick-menu-panel" hidden></div>
+        <div id="streamToast" class="stream-toast" hidden></div>
+
+        <div id="tipsModal" class="stream-modal" hidden>
+          <div class="modal-card">
+            <p>For a better gaming experience, we recommend using a controller to play. Controller vibration and trigger effects are only available on iOS 14 and above.</p>
+            <button class="primary" id="tipsConfirm">Confirm</button>
+          </div>
+        </div>
+
+        <div id="displayModal" class="stream-modal" hidden>
+          <div class="modal-card">
+            <h3>Display</h3>
+            <div id="displayEditorHost"></div>
+            <button class="ghost" id="btnDisplayClose">Back</button>
+          </div>
+        </div>
+
+        <div id="textModal" class="stream-modal" hidden>
+          <div class="modal-card">
+            <h3>Send text</h3>
+            <input id="textInput" type="text" autocomplete="off">
+            <div class="dialog-actions">
+              <button class="primary" id="btnSendText">Send</button>
+              <button class="ghost" id="btnTextCancel">Cancel</button>
+            </div>
+          </div>
+        </div>
+
+        <div id="alertModal" class="stream-modal" hidden>
+          <div class="modal-card">
+            <h3 id="alertTitle">Warning</h3>
+            <p id="alertMsg"></p>
+            <button class="primary" id="alertOk">Confirm</button>
+          </div>
+        </div>
       </div>
     </section>
   </main>
 
-  <nav id="tabbar">
-    <button class="nav-item" data-nav="consoles"><span class="nav-ico">🎮</span> Consoles</button>
-    <button class="nav-item" data-nav="xcloud"><span class="nav-ico">☁</span> Xcloud</button>
-    <button class="nav-item" data-nav="settings"><span class="nav-ico">⚙</span> Settings</button>
+  <nav class="tabs">
+    <button data-view="consoles">Consoles</button>
+    <button data-view="xcloud">Xcloud</button>
+    <button data-view="settings">Settings</button>
   </nav>
 </div>
 
@@ -72,12 +188,6 @@
 <dialog id="signinDialog">
   <h2>Sign in</h2>
   <div id="signinStep1">
-    <p>Sign-in happens on Microsoft's own page. This web version uses
-    the same Microsoft sign-in as the app, which ends on an address
-    your browser can't open — so after signing in, copy the address
-    from the page you land on and paste it below. You only do this
-    once in a long while; the site renews your session by itself
-    afterwards.</p>
     <button id="btnOpenMicrosoft" class="primary">Open Microsoft sign-in</button>
   </div>
   <div id="signinStep2" hidden>
@@ -91,12 +201,18 @@
   </div>
 </dialog>
 
-<script>
-  // Deployment shape: the keeper lives at /api/passkeeper.php next
-  // to this page (see server/README.md). Local test harnesses may
-  // override window.XS_KEEPER before this script loads.
-  window.XS_KEEPER = window.XS_KEEPER || './api/passkeeper.php';
-</script>
+<!-- Add gamepad layout dialog -->
+<dialog id="gpNameDialog">
+  <h2>New layout</h2>
+  <label for="gpNameInput">Layout name</label>
+  <input id="gpNameInput" type="text" autocomplete="off">
+  <p class="signin-error" id="gpNameError" hidden></p>
+  <div class="dialog-actions">
+    <button id="gpNameConfirm" class="primary">Confirm</button>
+    <button id="gpNameCancel">Cancel</button>
+  </div>
+</dialog>
+
 <script type="module" src="./app.js"></script>
 </body>
 </html>

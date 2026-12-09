@@ -951,7 +951,7 @@ function session_valid(): bool
         && hash_equals((string) ($vault['generation'] ?? ''), (string) $rec['generation']);
 }
 
-function session_destroy(): void
+function keeper_session_destroy(): void
 {
     $id = session_id_from_cookie();
     if ($id !== null) {
@@ -972,7 +972,7 @@ function session_destroy_all(): void
     foreach (glob(data_dir() . '/sess_*.json') ?: [] as $f) {
         shred_file($f);
     }
-    session_destroy();
+    keeper_session_destroy();
 }
 
 function require_session(): void
@@ -1140,7 +1140,20 @@ function action_complete(): void
 
 function action_session(): void
 {
-    json_out(['signedIn' => session_valid()]);
+    $out = ['signedIn' => session_valid()];
+    if ($out['signedIn']) {
+        // The user's own Xbox user id — a public identifier, not
+        // token material (it appears in profile URLs). The page
+        // needs it to build the achievements API paths, which embed
+        // the xuid; it is read from the stored Sisu authorization
+        // token's claims, so no extra mint happens for this check.
+        $vault = vault_load();
+        $xid = $vault['sisuToken']['AuthorizationToken']['DisplayClaims']['xui'][0]['xid'] ?? null;
+        if (is_string($xid) && $xid !== '') {
+            $out['xuid'] = $xid;
+        }
+    }
+    json_out($out);
 }
 
 function action_plan(): void
