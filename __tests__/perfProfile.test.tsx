@@ -46,15 +46,33 @@ type ReqEntry = {method: string; url: string; start: number; end: number};
 const mockTransport = {
   latencyMs: 40,
   failOauth: false,
+  // v6.3.28 scenario O: while armed, the xcloud GSSV login
+  // requests (primary and f2p fallback) never answer, so the
+  // sign-in flow cannot conclude — the tab's token wait runs
+  // out with no concluded state either way.
+  hangXcloudMint: false,
+  // v6.3.28 scenario P: while armed, the Sisu authenticate
+  // call (the one that produces the sign-in redirect) fails,
+  // so Home's login prompt cannot store a redirect.
+  failSisuAuthenticate: false,
   log: [] as ReqEntry[],
   reset() {
     this.log = [];
     this.failOauth = false;
+    this.hangXcloudMint = false;
+    this.failSisuAuthenticate = false;
   },
   async handle(method: string, url: string, body?: any) {
     const start = Date.now();
     const entry: ReqEntry = {method, url, start, end: start};
     this.log.push(entry);
+    while (
+      this.hangXcloudMint &&
+      (url.includes('xgpuweb.gssv-play-prod') ||
+        url.includes('xgpuwebf2p.gssv-play-prod'))
+    ) {
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
     await new Promise(resolve => setTimeout(resolve, this.latencyMs));
     entry.end = Date.now();
     if (this.failOauth && url.includes('oauth20_token.srf')) {
@@ -62,6 +80,16 @@ const mockTransport = {
       // Microsoft answers the refresh with a 400 invalid_grant.
       const err: any = new Error('Request failed with status code 400');
       err.response = {status: 400, data: {error: 'invalid_grant'}};
+      throw err;
+    }
+    if (
+      this.failSisuAuthenticate &&
+      url === 'https://sisu.xboxlive.com/authenticate'
+    ) {
+      // Scenario P: the Sisu authenticate call fails, so no
+      // sign-in redirect can be produced or stored.
+      const err: any = new Error('Request failed with status code 503');
+      err.response = {status: 503, data: {}};
       throw err;
     }
     return {status: 200, headers: {}, data: mockRoute(url, body), config: {}};
@@ -122,6 +150,15 @@ function mockRoute(url: string, body?: any): any {
   }
   if (url.includes('device.auth.xboxlive.com')) {
     return jwtPart('device-jwt', false);
+  }
+  if (url === 'https://sisu.xboxlive.com/authenticate') {
+    // The Sisu authenticate reply carries the Microsoft OAuth
+    // URL Home's login prompt (and, v6.3.28, the Cloud tab's
+    // sign-in button) navigates to.
+    return {
+      MsaOauthRedirect:
+        'https://login.live.com/oauth20_authorize.srf?mock=1',
+    };
   }
   if (url === 'https://sisu.xboxlive.com/authorize') {
     return {
@@ -626,12 +663,19 @@ async function startScenario(opts: {
   seedSnapshotOwner?: string; // startup snapshot for this owner
   expiredSession?: boolean; // expired blob + revoked refresh token
   claimsUhs?: string; // owner the mocked token mints carry
+  noSession?: boolean; // v6.3.28: nothing in the keychain at all
+  hangXcloudMint?: boolean; // v6.3.28: the xcloud mint never answers
+  failSisuAuthenticate?: boolean; // v6.3.28: no redirect can be stored
 }): Promise<Ctx> {
   jest.resetModules();
   mockTransport.reset();
   mockTransport.latencyMs = opts.latencyMs ?? 40;
+  mockTransport.hangXcloudMint = !!opts.hangXcloudMint;
+  mockTransport.failSisuAuthenticate = !!opts.failSisuAuthenticate;
   mockClaimsUhs = opts.claimsUhs ?? UHS;
-  if (opts.expiredSession) {
+  if (opts.noSession) {
+    mockKeychainBlob = null;
+  } else if (opts.expiredSession) {
     mockKeychainBlob = buildExpiredTokenBlob();
     mockTransport.failOauth = true;
   } else {
@@ -648,13 +692,19 @@ async function startScenario(opts: {
     immersiveModeOn: jest.fn(),
     immersiveModeOff: jest.fn(),
   };
+  // v6.3.28 (review H1): the OAuth state must be FRESH per
+  // call, as the native implementation is (SecRandomCopyBytes):
+  // a constant here would let two different getRedirectUri
+  // fetches share one state, hiding exactly the stale-redirect
+  // redemption mismatch scenario P pins.
+  let randomStateCounter = 0;
   RN.NativeModules.XalManager = {
     nextUUID: () => '00000000-0000-4000-8000-000000000000',
     getKeyX: () => 'perf-key-x',
     getKeyY: () => 'perf-key-y',
     sign: () => 'perf-signature',
     getCodeChallange: () => 'perf-challenge',
-    getRandomState: () => 'perf-state',
+    getRandomState: () => 'perf-state-' + ++randomStateCounter,
   };
 
   if (opts.seedCatalog || opts.seedStaleCatalog) {
@@ -733,6 +783,38 @@ function findText(root: any, text: string): boolean {
       {deep: true},
     ).length > 0
   );
+}
+
+function findTextStartingWith(root: any, prefix: string): boolean {
+  return (
+    root.findAll(
+      (n: any) =>
+        n.props &&
+        typeof n.props.children === 'string' &&
+        n.props.children.startsWith(prefix),
+      {deep: true},
+    ).length > 0
+  );
+}
+
+// The pressable ancestor of the node rendering `text` inside the
+// given subtree (a Paper Button's label sits several layers
+// below the element that carries onPress).
+function findPressableWithText(scope: any, text: string): any {
+  const textNodes = scope.findAll(
+    (n: any) => n.props && n.props.children === text,
+    {deep: true},
+  );
+  for (const node of textNodes) {
+    let cur: any = node;
+    while (cur) {
+      if (cur.props && typeof cur.props.onPress === 'function') {
+        return cur;
+      }
+      cur = cur.parent;
+    }
+  }
+  return null;
 }
 
 // Poll (inside act) until findFn() is true; returns the elapsed
@@ -1346,7 +1428,7 @@ describe('Startup snapshot (v6.3.27)', () => {
     await endScenario(ctx);
   });
 
-  it('K: pre-token serve + session definitively fails -> catalogue dropped, limited state follows (review B1)', async () => {
+  it('K: pre-token serve + session definitively fails -> catalogue dropped, signed-out state follows (review B1; end state corrected in v6.3.28)', async () => {
     const ctx = await startScenario({
       tokenUpdateTime: Date.now(),
       latencyMs: 120,
@@ -1375,19 +1457,33 @@ describe('Startup snapshot (v6.3.27)', () => {
       !findText(ctx.root, 'Cached Game 0001'),
       'K served catalogue dropped on the failure route',
     );
-    // And with the serve retracted, the tab's ordinary no-token
-    // end state — the limited (NoXGP) view — is reachable again
-    // once the 10 s grace expires.
-    const findLimited = () =>
-      ctx.root.findAll(
-        (n: any) =>
-          n.props &&
-          typeof n.props.children === 'string' &&
-          n.props.children.startsWith('You have not activated XGPU'),
-        {deep: true},
-      ).length > 0;
-    await pollUntil(ctx, findLimited, 25000);
-    expectPresent(findLimited(), 'K limited state shown after the drop');
+    // And with the serve retracted, the tab's end state is the
+    // v6.3.28 signed-out view — NOT the limited (NoXGP) view
+    // this scenario asserted before v6.3.28: the check has
+    // CONCLUDED logged-out, so the XGPU-permission text would
+    // be a false claim about the account (Glenda's device
+    // report). The signed-out view also needs no grace wait:
+    // no token can arrive from a concluded check.
+    await pollUntil(
+      ctx,
+      () =>
+        findText(
+          ctx.root,
+          'You are not signed in. Sign in to browse the cloud game library and start playing.',
+        ),
+      25000,
+    );
+    expectPresent(
+      findText(
+        ctx.root,
+        'You are not signed in. Sign in to browse the cloud game library and start playing.',
+      ),
+      'K signed-out view shown after the drop',
+    );
+    expectPresent(
+      !findTextStartingWith(ctx.root, 'You have not activated XGPU'),
+      'K NoXGP text absent for a concluded signed-out state',
+    );
     printTimeline(ctx, 'K Cloud failure drop');
     await endScenario(ctx);
   });
@@ -1530,6 +1626,247 @@ describe('Startup snapshot (v6.3.27)', () => {
     }
     expect(stayedUp).toBe(true);
     printTimeline(ctx, 'L takeover disarms the B1 drop');
+    await endScenario(ctx);
+  });
+});
+
+// ------------------------------------------------------------------
+// v6.3.28: the Cloud tab's four sign-in states. The bug (Glenda,
+// 2026-12-09): after LOGGING OUT she opened the Xcloud tab and,
+// once the token grace expired, got "You have not activated XGPU
+// or do not have XGPU permission in your region" — a false claim
+// about her account; she was simply signed out. The tab's end
+// states are now keyed on the v6.3.27 authChecked flag:
+//   (a) no check concluded yet      -> grace spinner (unchanged)
+//   (b) check concluded signed-out -> signed-out view + Login
+//   (c) not signed out, no token after the grace -> the NoXGP
+//       view + Retry (unchanged; the token may be slow, or its
+//       mint may have failed for a signed-in account)
+//   (d) token present               -> the catalogue (unchanged,
+//       pinned by B1/B2/J above)
+// Scenario K (updated) pins (b) via the failure route; M pins
+// (b) from a cold start with no stored session at all — the
+// post-logout restart Glenda actually performed — including the
+// Login button reaching the login flow; O pins (a) -> (c) -> (d)
+// with the xcloud mint hung past the grace, then released.
+// P pins the review-H1 redemption contract behind the button's
+// fetch path: a redirect CLOUD fetches (because Home's prompt
+// could not store one) must be the very object Home redeems
+// after the WebView return — Home redeems against its
+// _redirect ref, which since v6.3.28 tracks the redux redirect.
+// ------------------------------------------------------------------
+
+const SIGNED_OUT_TEXT =
+  'You are not signed in. Sign in to browse the cloud game library and start playing.';
+const XGPU_TEXT_PREFIX = 'You have not activated XGPU';
+
+describe('Cloud sign-in states (v6.3.28)', () => {
+  jest.setTimeout(90000);
+
+  it('M: no stored session -> Cloud shows the signed-out view (not NoXGP), and its Login button reaches the login flow', async () => {
+    const ctx = await startScenario({
+      tokenUpdateTime: Date.now(),
+      latencyMs: 120,
+      noSession: true,
+    });
+    const RN = require('react-native');
+    jest.spyOn(RN.Alert, 'alert').mockImplementation(() => {});
+    const navAt = Date.now();
+    await ctx.TestRenderer.act(async () => {
+      tabNavOf(ctx).navigate('Cloud');
+    });
+    // The check concludes quickly (no tokens -> no network
+    // rounds on the check itself), and the signed-out view must
+    // appear WITHOUT waiting out the 10 s token grace: no token
+    // can arrive from a concluded check. The 8 s bound sits
+    // strictly inside the grace, so passing it cannot be the
+    // grace path firing.
+    await pollUntil(ctx, () => findText(ctx.root, SIGNED_OUT_TEXT), 8000);
+    expect(Date.now() - navAt).toBeLessThan(8000);
+    expectPresent(
+      findText(ctx.root, SIGNED_OUT_TEXT),
+      'M signed-out view shown for a concluded signed-out state',
+    );
+    expectPresent(
+      !findTextStartingWith(ctx.root, XGPU_TEXT_PREFIX),
+      'M NoXGP text absent — the account was never the problem',
+    );
+    // The sign-in action: Home's prompt has stored the redirect
+    // by now, so the button navigates straight to the Login
+    // screen (root stack), like Home's own Login button.
+    const CloudScreen = require('../src/pages/Cloud').default;
+    const cloudScope = ctx.root.findByType(CloudScreen);
+    const loginButton = findPressableWithText(cloudScope, 'Login');
+    expectPresent(!!loginButton, 'M Login button present on the Cloud tab');
+    await ctx.TestRenderer.act(async () => {
+      loginButton.props.onPress();
+    });
+    const LoginScreen = require('../src/pages/Login').default;
+    await pollUntil(
+      ctx,
+      () => ctx.root.findAllByType(LoginScreen).length > 0,
+      10000,
+    );
+    expectPresent(
+      ctx.root.findAllByType(LoginScreen).length > 0,
+      'M Login screen reached from the Cloud tab',
+    );
+    printTimeline(ctx, 'M Cloud signed-out view');
+    await endScenario(ctx);
+  });
+
+  it('O: xcloud mint hung past the grace -> NoXGP + Retry (not the signed-out view); released, the token lands and the catalogue follows', async () => {
+    const ctx = await startScenario({
+      tokenUpdateTime: Date.now(),
+      latencyMs: 120,
+      hangXcloudMint: true,
+    });
+    const RN = require('react-native');
+    jest.spyOn(RN.Alert, 'alert').mockImplementation(() => {});
+    await ctx.TestRenderer.act(async () => {
+      tabNavOf(ctx).navigate('Cloud');
+    });
+    // State (a): the flow has not concluded and the grace has
+    // not expired — neither end-state text may be up yet.
+    await ctx.TestRenderer.act(async () => {
+      await sleep(600);
+    });
+    expectPresent(
+      !findTextStartingWith(ctx.root, XGPU_TEXT_PREFIX) &&
+        !findText(ctx.root, SIGNED_OUT_TEXT),
+      'O neither end state during the grace wait',
+    );
+    // The grace expires with the mint still hung: the check has
+    // NOT concluded signed-out (it has not concluded at all), so
+    // the tab keeps the pre-v6.3.28 behaviour — the NoXGP view
+    // with its Retry — and must not claim the user is signed
+    // out: their session is fine, the token is just stuck.
+    await pollUntil(
+      ctx,
+      () => findTextStartingWith(ctx.root, XGPU_TEXT_PREFIX),
+      30000,
+    );
+    expectPresent(
+      findTextStartingWith(ctx.root, XGPU_TEXT_PREFIX),
+      'O NoXGP view after the grace with an unconcluded check',
+    );
+    expectPresent(
+      !findText(ctx.root, SIGNED_OUT_TEXT),
+      'O signed-out view absent — no check concluded signed-out',
+    );
+    const CloudScreen = require('../src/pages/Cloud').default;
+    const cloudScope = ctx.root.findByType(CloudScreen);
+    expectPresent(
+      !!findPressableWithText(cloudScope, 'Retry'),
+      'O Retry still offered on the NoXGP view',
+    );
+    // Release the mint: the flow completes, the token lands,
+    // and the tab moves on to the catalogue (state d) — the
+    // NoXGP view must clear.
+    mockTransport.hangXcloudMint = false;
+    await pollUntil(ctx, () => findText(ctx.root, 'Game 0001'), 30000);
+    expectPresent(
+      findText(ctx.root, 'Game 0001'),
+      'O catalogue follows once the token lands',
+    );
+    expectPresent(
+      !findTextStartingWith(ctx.root, XGPU_TEXT_PREFIX),
+      'O NoXGP view cleared by the token',
+    );
+    printTimeline(ctx, 'O hung mint -> limited -> token');
+    await endScenario(ctx);
+  });
+
+  it('P: no stored redirect (Home prompt fetch failed) -> Cloud Login fetches one, and Home redeems THAT object on the WebView return (review H1)', async () => {
+    const ctx = await startScenario({
+      tokenUpdateTime: Date.now(),
+      latencyMs: 120,
+      noSession: true,
+      failSisuAuthenticate: true,
+    });
+    const RN = require('react-native');
+    jest.spyOn(RN.Alert, 'alert').mockImplementation(() => {});
+    const store = require('../src/store').default;
+    // Home's check concludes signed-out, and its promptLogin
+    // tries to fetch a redirect — which fails while the Sisu
+    // arm is on. Wait for that failed attempt to COMPLETE (a
+    // completed authenticate entry in the transport log) so
+    // the precondition is stable, not mid-flight: redux holds
+    // no redirect at all.
+    await pollUntil(
+      ctx,
+      () =>
+        store.getState().authChecked === true &&
+        mockTransport.log.some(
+          e =>
+            e.url === 'https://sisu.xboxlive.com/authenticate' &&
+            e.end > e.start,
+        ),
+      20000,
+    );
+    expect(store.getState().isLogined).toBe(false);
+    expect(store.getState().redirect).toBeNull();
+    // Release the endpoint and go to the Cloud tab: the
+    // signed-out view is up, with no stored redirect behind
+    // its button.
+    mockTransport.failSisuAuthenticate = false;
+    await ctx.TestRenderer.act(async () => {
+      tabNavOf(ctx).navigate('Cloud');
+    });
+    await pollUntil(ctx, () => findText(ctx.root, SIGNED_OUT_TEXT));
+    const CloudScreen = require('../src/pages/Cloud').default;
+    const cloudScope = ctx.root.findByType(CloudScreen);
+    const loginButton = findPressableWithText(cloudScope, 'Login');
+    expectPresent(!!loginButton, 'P Login button present');
+    await ctx.TestRenderer.act(async () => {
+      loginButton.props.onPress();
+    });
+    // The fetch path runs: Cloud's own getRedirectUri stores a
+    // redirect (with a FRESH state — the mocked native now
+    // returns a unique value per call, as the real one does)
+    // and the Login screen opens on its URL.
+    const LoginScreen = require('../src/pages/Login').default;
+    await pollUntil(
+      ctx,
+      () =>
+        !!store.getState().redirect &&
+        ctx.root.findAllByType(LoginScreen).length > 0,
+      20000,
+    );
+    const fetchedState = store.getState().redirect.state;
+    expect(typeof fetchedState).toBe('string');
+    expect(fetchedState.length).toBeGreaterThan(0);
+    // Simulate the WebView return exactly as Login.jsx
+    // performs it — the root-stack navigate to Main/Home with
+    // the xalUrl, pop:true — the URL carrying a code and THE
+    // FETCHED OBJECT's state. Home redeems against its
+    // _redirect ref: only because the ref now tracks redux is
+    // the redeemed object this one, the state matches, and
+    // the interactive flow completes. (Pre-fix, the ref held
+    // null — its prompt fetch had failed — and redemption
+    // threw/mismatched its way back to a fresh login prompt:
+    // isLogined never became true.)
+    const loginNav = ctx.root.findByType(LoginScreen).props.navigation;
+    const xalUrl =
+      'https://login.live.com/oauth20_authorize.srf?code=MOCKCODE&state=' +
+      fetchedState;
+    await ctx.TestRenderer.act(async () => {
+      loginNav.navigate(
+        'Main',
+        {screen: 'Home', params: {xalUrl}},
+        {pop: true},
+      );
+    });
+    await pollUntil(ctx, () => store.getState().isLogined === true, 30000);
+    expectPresent(
+      store.getState().isLogined === true,
+      'P Cloud-fetched redirect redeemed — sign-in completed',
+    );
+    expectPresent(
+      !findText(ctx.root, SIGNED_OUT_TEXT),
+      'P signed-out view gone after the completed sign-in',
+    );
+    printTimeline(ctx, 'P Cloud fetch -> Home redemption');
     await endScenario(ctx);
   });
 });

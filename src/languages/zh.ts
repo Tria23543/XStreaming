@@ -31,6 +31,7 @@ export default {
     'Disconnect and power off': '断开连接并关机',
     NoXGP:
       '你没有开通XGPU或所在地区没有XGPU权限，请检查账号权限或到设置中修改地区重试。',
+    NotSignedIn: '您尚未登录。登录后即可浏览云游戏库并开始游玩。',
     Recently: '最近游玩',
     Newest: '新入库',
     Own: '自有库',

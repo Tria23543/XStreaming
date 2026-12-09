@@ -94,6 +94,23 @@ function HomeScreen({navigation, route}) {
 
   const redirect = useSelector(state => state.redirect);
   const _redirect = React.useRef(redirect);
+  // v6.3.28 (review H1): the ref must TRACK redux, not just
+  // start from it. The return-from-Login branch below redeems
+  // the auth code with _redirect.current, and Xal rejects the
+  // redemption when its state differs from the state in the
+  // URL the WebView was opened with. That redirect object is
+  // dispatched as SET_REDIRECT by promptLogin — and, since
+  // v6.3.28, by the Cloud tab's sign-in fetch, which cannot
+  // write this file's ref: without the sync, a Cloud-fetched
+  // redirect could never be redeemed (stale-ref state
+  // mismatch, or a null deref when no prompt fetch ever
+  // landed). Assigning during render is the same latest-value
+  // pattern as consolesRef/profileRef above, and it cannot
+  // clobber a fresher ref: promptLogin assigns the ref and
+  // dispatches the SAME object in adjacent statements, so a
+  // render can only re-assign that object or a newer
+  // dispatched one.
+  _redirect.current = redirect;
 
   const isLogined = useSelector(state => state.isLogined);
   const _isLogined = React.useRef(isLogined);

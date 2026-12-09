@@ -13,7 +13,7 @@ import {
 } from 'react-native';
 import {Text, Appbar, FAB, Button, useTheme} from 'react-native-paper';
 import NetInfo from '@react-native-community/netinfo';
-import {useSelector} from 'react-redux';
+import {useSelector, useDispatch} from 'react-redux';
 import {useIsFocused} from '@react-navigation/native';
 import TitleItem, {getTitleBadge} from '../components/TitleItem';
 import FastImage from 'react-native-fast-image';
@@ -59,6 +59,11 @@ function CloudScreen({navigation}) {
   // check concluded NOT logged in" (the serve must go).
   const isLogined = useSelector(state => state.isLogined);
   const authChecked = useSelector(state => state.authChecked);
+  // The stored sign-in redirect (Home's promptLogin keeps it in
+  // redux): the signed-out view's Login button navigates with it,
+  // exactly as Home's standalone Login button does.
+  const redirect = useSelector(state => state.redirect);
+  const dispatch = useDispatch();
 
   const [current, setCurrent] = React.useState(3);
   const [numColumns, setNumColumns] = React.useState(2);
@@ -153,9 +158,22 @@ function CloudScreen({navigation}) {
   const xCloudToken = streamingTokens.xCloudToken;
   xCloudTokenRef.current = xCloudToken;
   webTokenRef.current = webToken;
+  // v6.3.28: a CONCLUDED signed-out state (a sign-in check ran
+  // and the session is definitively not logged in) is its own
+  // end state, distinct from limited below. Until now it fell
+  // through to the limited view once the grace expired, telling
+  // a signed-out user their account lacked XGPU permission —
+  // Glenda's report: she had simply logged out. The distinction
+  // is exactly the v6.3.27 authChecked flag: isLogined alone is
+  // false both before any check and after a failed one.
+  const isSignedOut = authChecked && !isLogined;
   // Derived, not state: limited means the grace period passed and
-  // there is STILL no streaming token.
-  const isLimited = !xCloudToken && tokenWaitExpired && !preTokenContent;
+  // there is STILL no streaming token — for a user who is not
+  // known to be signed out (signed in, or no check concluded
+  // yet): the token may simply be slow or its mint may have
+  // failed, which is what the NoXGP text + Retry are for.
+  const isLimited =
+    !xCloudToken && tokenWaitExpired && !preTokenContent && !isSignedOut;
 
   // Grace period for the token: while there is no streaming token,
   // count 10 seconds before the tab may call itself limited. If the
@@ -206,6 +224,103 @@ function CloudScreen({navigation}) {
     setWaitCycle(c => c + 1);
     doAuthCheck();
   }, [doAuthCheck]);
+
+  // v6.3.28: the signed-out view's sign-in action — the same
+  // route Home's standalone Login button takes (navigate to the
+  // root stack's Login screen with the stored redirect's OAuth
+  // URL; the action bubbles UP to the root stack, which is the
+  // direction navigation 7 still honours — v6.3.25's fix was
+  // about the reverse, downward direction). When no redirect
+  // has been stored yet (Home's prompt has not run, or its
+  // fetch failed), fetch one on demand through the shared
+  // Authentication instance — the same getRedirectUri call
+  // Home's promptLogin makes — and dispatch it as SET_REDIRECT
+  // before navigating. Dispatching is what makes the fetched
+  // object redeemable: Home redeems the returning auth code
+  // against its _redirect ref, which since this version tracks
+  // the redux redirect (see Home.jsx), so the object redeemed
+  // is exactly the one whose URL was opened here.
+  const [signingIn, setSigningIn] = React.useState(false);
+  // The double-tap guard is a ref, not the state above (review
+  // L3): two taps inside one render batch would both read the
+  // not-yet-committed state, while the ref is set synchronously
+  // — the same pattern as Home's promptInFlightRef. The state
+  // only drives the button's loading/disabled visuals.
+  const signingInRef = React.useRef(false);
+  const handleSignIn = React.useCallback(() => {
+    const storedUrl = redirect?.sisuAuth?.MsaOauthRedirect;
+    if (storedUrl) {
+      navigation.navigate('Login', {authUrl: storedUrl});
+      return;
+    }
+    if (signingInRef.current) {
+      return;
+    }
+    const xal = authentication && authentication._xal;
+    if (!xal || !xal.getRedirectUri) {
+      // Belt-and-braces (review L1): the check that concluded
+      // signed-out normally leaves an Authentication instance
+      // in redux, so this is nearly unreachable — but the
+      // button must never be dead. With an instance, re-run
+      // the shared check (Home's prompt owns the outcome);
+      // without one, take the user to the Consoles tab, whose
+      // sign-in prompt and Login button are the app's primary
+      // route into the flow. (A plain sibling tab switch —
+      // none of the navigation-7 downward-bubbling concerns
+      // of the v6.3.25 fixes applies to it.)
+      if (authentication) {
+        doAuthCheck();
+      } else {
+        navigation.navigate('Home');
+      }
+      return;
+    }
+    signingInRef.current = true;
+    setSigningIn(true);
+    xal
+      .getRedirectUri()
+      .then(redirectObj => {
+        dispatch({type: 'SET_REDIRECT', payload: redirectObj});
+        const authUrl = redirectObj?.sisuAuth?.MsaOauthRedirect;
+        if (authUrl) {
+          navigation.navigate('Login', {authUrl: authUrl});
+        } else {
+          Alert.alert(
+            t('Error'),
+            t(
+              'Currently no network connection, please connect and try again',
+            ),
+          );
+        }
+      })
+      .catch(e => {
+        // Mirror Home's promptLogin catch (review L2): the
+        // offline wording only when the device is actually
+        // offline; a connected failure (a Sisu 5xx, say)
+        // surfaces its real error instead of blaming the
+        // connection.
+        NetInfo.fetch()
+          .then(state => {
+            if (state.isConnected === false) {
+              Alert.alert(
+                t('Error'),
+                t(
+                  'Currently no network connection, please connect and try again',
+                ),
+              );
+            } else {
+              Alert.alert(t('Error'), (e && e.message) || String(e));
+            }
+          })
+          .catch(() => {
+            Alert.alert(t('Error'), (e && e.message) || String(e));
+          });
+      })
+      .finally(() => {
+        signingInRef.current = false;
+        setSigningIn(false);
+      });
+  }, [redirect, authentication, navigation, dispatch, doAuthCheck, t]);
 
   // Recover automatically the moment connectivity returns while the
   // tab is still tokenless. This deliberately does NOT restart the
@@ -1387,6 +1502,30 @@ function CloudScreen({navigation}) {
         </>
       )}
 
+      {/* v6.3.28: the signed-out end state. Renders the moment
+          a sign-in check has concluded logged-out — no grace
+          wait: no token can arrive from a concluded check, so
+          there is nothing to wait for. While a pre-token serve
+          is still on screen it stays suppressed; the v6.3.27
+          failure drop retracts the serve first and this view
+          takes its place, so no stale catalogue ever sits
+          behind or beneath it. */}
+      {isSignedOut && !xCloudToken && !preTokenContent && (
+        <View style={styles.container}>
+          <View>
+            <Text style={styles.tips}>{t('NotSignedIn')}</Text>
+          </View>
+          <Button
+            mode="contained"
+            onPress={handleSignIn}
+            loading={signingIn}
+            disabled={signingIn}
+            style={styles.signInButton}>
+            {t('Login')}
+          </Button>
+        </View>
+      )}
+
       {isLimited && (
         <View style={styles.container}>
           <View>
@@ -1414,11 +1553,14 @@ function CloudScreen({navigation}) {
         </View>
       )}
 
-      {!xCloudToken && !tokenWaitExpired && !preTokenContent && (
-        <View style={styles.container}>
-          <ActivityIndicator size="large" color="#107C10" />
-        </View>
-      )}
+      {!xCloudToken &&
+        !tokenWaitExpired &&
+        !preTokenContent &&
+        !isSignedOut && (
+          <View style={styles.container}>
+            <ActivityIndicator size="large" color="#107C10" />
+          </View>
+        )}
     </>
   );
 }
@@ -1433,6 +1575,9 @@ const styles = StyleSheet.create({
   tips: {
     textAlign: 'center',
     lineHeight: 30,
+  },
+  signInButton: {
+    marginTop: 16,
   },
   spinnerTextStyle: {
     color: '#107C10',
