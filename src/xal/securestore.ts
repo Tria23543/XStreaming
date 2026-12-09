@@ -40,25 +40,40 @@ function keychainOptions(): Keychain.Options {
   };
 }
 
-// Returns the stored string, or null when there is none OR the read
-// failed (callers cannot and need not distinguish the two: both mean
-// "try the next source"). A failed read is retried once before
-// giving up: a transient keychain error at launch would otherwise
-// present a signed-in user as signed out for that whole launch,
-// even though the stored copy is intact.
-export async function secureGet(): Promise<string | null> {
+export interface SecureGetResult {
+  value: string | null;
+  // True only when every read attempt THREW (audit A-02): the entry
+  // may well exist — the keychain simply could not be read. That is
+  // a different state from "no entry" (value null, readFailed
+  // false), and the load path surfaces it so a failed read is not
+  // presented to the user as signed-out.
+  readFailed: boolean;
+}
+
+// The detailed read behind secureGet(). A failed read is retried
+// once before giving up: a transient keychain error at launch would
+// otherwise present a signed-in user as signed out for that whole
+// launch, even though the stored copy is intact.
+export async function secureGetDetailed(): Promise<SecureGetResult> {
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       const result = await Keychain.getGenericPassword(keychainOptions());
       if (result && typeof result.password === 'string' && result.password) {
-        return result.password;
+        return {value: result.password, readFailed: false};
       }
-      return null;
+      return {value: null, readFailed: false};
     } catch (e: any) {
       log.error('[secureGet] keychain read failed:', e?.message || e);
     }
   }
-  return null;
+  return {value: null, readFailed: true};
+}
+
+// Returns the stored string, or null when there is none OR the read
+// failed (both mean "try the next source" to the existing callers).
+// Callers that need the distinction use secureGetDetailed().
+export async function secureGet(): Promise<string | null> {
+  return (await secureGetDetailed()).value;
 }
 
 // Returns {ok: true} only when the library accepted the write. The

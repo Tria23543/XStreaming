@@ -24,5 +24,9 @@ AppRegistry.registerComponent(appName, () => App);
 // The native initialisation is async, so a request fired in the
 // first moments after launch can still race it and go unpinned —
 // pinning is fully in force from shortly after startup, not from
-// the very first frame.
+// the very first frame. Audit A-05: initPinning now records its
+// attempt as a shared promise — a bootstrap that must not race it
+// awaits whenPinningReady() from src/security/pinning before its
+// first API call; this kick-off stays fire-and-forget so App
+// registration is never gated on it.
 initPinning();

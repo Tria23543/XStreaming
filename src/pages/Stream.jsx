@@ -45,6 +45,168 @@ const log = debugFactory('StreamScreen');
 
 const CONNECTED = 'connected';
 
+// ---------------------------------------------------------------------------
+// C-11: dead-session watchdog.
+//
+// Every RN-side recovery path in this screen used to begin from a
+// message emitted by the stream bundle (streamingClosed /
+// timeoutExit) or from a user action: if the bundle died silently,
+// nothing ever noticed and the user sat on a frozen picture. The
+// watchdog closes that hole: while a session should be live, ANY
+// WebView message (performance stats, connection state, keepalive
+// replies, ...) proves the bundle is alive and re-arms the timer;
+// a full silence window with no message at all surfaces the
+// existing error view.
+//
+// Window choice: the bundle emits performance messages continuously
+// while live, and this screen mirrors them at a 500 ms cadence
+// (see the performance branch of handleWebviewMessage), so a live
+// session is never quiet for more than a second or two. 30 s of
+// TOTAL silence is ~30-60 missed perf beats — far beyond any
+// plausible scheduling hiccup, and short enough that a genuinely
+// dead session is surfaced while the user is still looking at the
+// frozen frame. The watchdog is armed only once the bundle reports
+// 'connected' (provisioning before that legitimately takes up to
+// ~3 minutes of waitState polling with no bundle traffic), and is
+// stopped the moment an exit begins.
+export const STREAM_SILENCE_LIMIT_MS = 30000;
+
+export function createStreamWatchdog({timeoutMs, onDead} = {}) {
+  const limit =
+    typeof timeoutMs === 'number' && timeoutMs > 0
+      ? timeoutMs
+      : STREAM_SILENCE_LIMIT_MS;
+  let timer = null;
+  let running = false;
+  let dead = false;
+  const arm = () => {
+    if (timer) {
+      clearTimeout(timer);
+    }
+    timer = setTimeout(() => {
+      timer = null;
+      if (running && !dead) {
+        dead = true;
+        if (onDead) {
+          onDead();
+        }
+      }
+    }, limit);
+  };
+  return {
+    start() {
+      if (running) {
+        return;
+      }
+      running = true;
+      dead = false;
+      arm();
+    },
+    noteMessage() {
+      if (running && !dead) {
+        arm();
+      }
+    },
+    stop() {
+      running = false;
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    },
+    isRunning() {
+      return running;
+    },
+    isDead() {
+      return dead;
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// C-01: Stream exit guard.
+//
+// Every exit from this screen must go through the deliberate path
+// (handleExit: stop the session, power-off when asked, navigate
+// Home via the owning route with needRefresh). A hardware-back or
+// swipe-back pop bypassed all of that and left only the unmount
+// cleanup's fire-and-forget stopStream. The guard intercepts
+// beforeRemove: an exit that is NOT already deliberate is prevented
+// and re-run through handleExit; the deliberate exit itself (which
+// handleExit flags via isDeliberateExit before its navigate) is
+// allowed through untouched — that distinction is what keeps this
+// from re-creating the v6.3.24/25 navigation hang, where the exit's
+// own pop was blocked/looped.
+export function createStreamExitGuard({isDeliberateExit, runExit} = {}) {
+  return event => {
+    if (isDeliberateExit && isDeliberateExit()) {
+      return;
+    }
+    if (event && typeof event.preventDefault === 'function') {
+      event.preventDefault();
+    }
+    if (runExit) {
+      runExit();
+    }
+  };
+}
+
+// ---------------------------------------------------------------------------
+// C-08: vibration payload validation.
+//
+// Rumble payloads arrive from the bundle as JSON; the old code only
+// existence-checked them, so a missing/non-numeric field became NaN
+// downstream (NaN * 65535 is NaN, and the > 65535 clamps do not
+// catch NaN) and reached the native rumble call, whose contract is
+// (int)duration + motor intensities 0..0xFFFF (GamepadManager.m).
+// Sanitise here: magnitudes are unit floats in [0, 1] (scaled to
+// 0..65535 by the caller), duration a finite non-negative number;
+// anything else becomes 0 (no rumble) instead of NaN.
+export function sanitiseRumbleData(rumbleData) {
+  const finiteOrZero = value =>
+    typeof value === 'number' && Number.isFinite(value) ? value : 0;
+  const magnitude = value =>
+    Math.min(1, Math.max(0, finiteOrZero(value)));
+  const data = rumbleData || {};
+  return {
+    duration: Math.max(0, finiteOrZero(data.duration)),
+    weakMagnitude: magnitude(data.weakMagnitude),
+    strongMagnitude: magnitude(data.strongMagnitude),
+    leftTrigger: magnitude(data.leftTrigger),
+    rightTrigger: magnitude(data.rightTrigger),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// C-10: Stream WebView navigation gate (defence in depth — no token
+// material is ever injected into this WebView; verified in the
+// audit). The stream page is a first-party LOCAL bundle: on Android
+// it loads from file:///android_asset/..., on iOS from the app
+// bundle (a file:// URL). about:blank and data: are the other
+// schemes a local page legitimately navigates to. Anything else is
+// unexpected; it is logged, but still allowed — a false block here
+// would break the stream itself, which is the worse failure.
+export function isStreamBundleUrl(url) {
+  if (typeof url !== 'string') {
+    return false;
+  }
+  return (
+    url.startsWith('file://') ||
+    url.startsWith('about:') ||
+    url.startsWith('data:')
+  );
+}
+
+// C-06: consecutive keepalive failures before the dead-session
+// error view is surfaced. Keepalives are bundle-driven (the bundle
+// asks RN to send one and reports the cadence), a single failure is
+// routinely transient (a network flap mid-stream), and the session
+// normally recovers on the next one — 3 in a row with zero
+// successes between them is a dead session, not a flap. The first
+// of this escalation and the C-11 watchdog to fire wins; both route
+// to surfaceStreamDead, which fires at most once.
+export const KEEPALIVE_FAILURE_LIMIT = 3;
+
 // The gamepad state singleton and its button helpers live in
 // common/gamepadState (extracted, audit P6-12): the native event
 // listener below, the on-screen handlers, and the send-on-change
@@ -155,8 +317,14 @@ function StreamScreen({navigation, route}) {
       }
       if (changed) {
         const next = {...gpState};
-        lastSentGpRef.current = next;
-        postData2Webview('gamepad', next);
+        // C-02: mark the snapshot as sent ONLY when the post
+        // actually happened. The pre-fix order recorded it first,
+        // so a stick/button held during the pre-mount window was
+        // "sent" without ever reaching the WebView and was never
+        // re-sent until it changed again.
+        if (postData2Webview('gamepad', next)) {
+          lastSentGpRef.current = next;
+        }
       }
     }, 16);
   };
@@ -260,6 +428,12 @@ function StreamScreen({navigation, route}) {
     timeoutExitFinishedRef.current = false;
     timeoutExitInFlightRef.current = false;
     streamAliveRef.current = true;
+    // C-01/C-06/C-11 per-session state: a fresh session starts with
+    // no deliberate exit in flight, no keepalive failures and the
+    // dead-session surface un-fired.
+    deliberateExitRef.current = false;
+    keepaliveFailuresRef.current = 0;
+    streamDeadSurfacedRef.current = false;
     const tokens = streamTokensRef.current || {};
     let builtHomeApi = null;
     let builtCloudApi = null;
@@ -332,6 +506,16 @@ function StreamScreen({navigation, route}) {
         clearTimeout(restartTimer.current);
         restartTimer.current = null;
       }
+      // C-05: the handleExit fallback must not fire after unmount
+      // (same reasoning as the other exit timers above).
+      if (exitStopFallbackTimer.current) {
+        clearTimeout(exitStopFallbackTimer.current);
+        exitStopFallbackTimer.current = null;
+      }
+      // C-11: the dead-session watchdog dies with the screen.
+      if (watchdogRef.current) {
+        watchdogRef.current.stop();
+      }
       // P3-13: the delayed button releases and Nexus resets are
       // timers too — without this they fired briefly after unmount
       // into module-level gpState.
@@ -381,6 +565,28 @@ function StreamScreen({navigation, route}) {
     authentication,
   ]);
 
+  // C-01: route ALL exits through the deliberate path. Any removal
+  // that is not already handleExit's own navigate (hardware back,
+  // swipe-back gesture, a pop from elsewhere) is prevented and
+  // re-run through handleExit, so the session stop, the optional
+  // power-off and the needRefresh return all happen exactly as for
+  // the menu Disconnect. handleExit is reached through a ref (the
+  // P3-10 pattern) so the listener never captures a stale closure,
+  // and the guard lets the deliberate exit's own beforeRemove
+  // through via deliberateExitRef — see createStreamExitGuard.
+  React.useEffect(() => {
+    const guard = createStreamExitGuard({
+      isDeliberateExit: () => deliberateExitRef.current,
+      runExit: () => {
+        if (handleExitRef.current) {
+          handleExitRef.current();
+        }
+      },
+    });
+    const unsubscribe = navigation.addListener('beforeRemove', guard);
+    return unsubscribe;
+  }, [navigation]);
+
   const streamApi = route.params?.streamType === 'cloud' ? xCloudApi : xHomeApi;
 
   // const uri = 'file:///android_asset/stream/index.html';
@@ -413,6 +619,47 @@ function StreamScreen({navigation, route}) {
     }
   }, []);
   const exitFallbackTimer = React.useRef(null);
+  // C-05: handleExit's own fallback timer (mirrors
+  // handleTimeoutExit's 3s pattern): if stopStream never settles,
+  // the exit still finishes instead of wedging on this screen.
+  const exitStopFallbackTimer = React.useRef(null);
+  // C-01: true once handleExit has begun a deliberate exit; the
+  // beforeRemove guard reads it to let that exit's own navigate
+  // through. Latest handleExit, for the guard (P3-10 ref pattern).
+  const deliberateExitRef = React.useRef(false);
+  const handleExitRef = React.useRef(null);
+  // C-06/C-11: consecutive keepalive failures, and the shared
+  // "dead session already surfaced" flag both escalations use so
+  // whichever fires first wins and the error view is shown once.
+  const keepaliveFailuresRef = React.useRef(0);
+  const streamDeadSurfacedRef = React.useRef(false);
+  const watchdogRef = React.useRef(null);
+  // C-06/C-11: surface the EXISTING error view (the one WebView
+  // onError shows, with its Disconnect button) for a session that
+  // has gone dead — WebView process death (C-04) sets the same
+  // state directly. Fires at most once per session.
+  const surfaceStreamDead = () => {
+    if (streamDeadSurfacedRef.current) {
+      return;
+    }
+    streamDeadSurfacedRef.current = true;
+    if (watchdogRef.current) {
+      watchdogRef.current.stop();
+    }
+    setWebviewError(true);
+  };
+  if (!watchdogRef.current) {
+    watchdogRef.current = createStreamWatchdog({
+      onDead: () => {
+        log.error(
+          'Stream watchdog: no WebView message for ' +
+            STREAM_SILENCE_LIMIT_MS / 1000 +
+            's while live; surfacing the error view',
+        );
+        surfaceStreamDead();
+      },
+    });
+  }
   const finishExitTimer = React.useRef(null);
   const timeoutExitFallbackTimer = React.useRef(null);
   const restartTimer = React.useRef(null);
@@ -470,12 +717,32 @@ function StreamScreen({navigation, route}) {
     // arriving in that window must already see the flag, or its
     // alert pops over Home and its Confirm runs a second exit.
     exitedRef.current = true;
+    // C-01: this IS the deliberate exit — the beforeRemove guard
+    // must let finishExit's navigate (which pops this route)
+    // through instead of intercepting it as an outside exit.
+    deliberateExitRef.current = true;
+    // C-11: an exit has begun; the watchdog's job is done.
+    if (watchdogRef.current) {
+      watchdogRef.current.stop();
+    }
     if (exitFallbackTimer.current) {
       clearTimeout(exitFallbackTimer.current);
       exitFallbackTimer.current = null;
     }
     setIsExiting(true);
+    // C-05: finishExit can now be reached from three triggers
+    // (stopStream settling either way, or the fallback timer
+    // below); it must run exactly once.
+    let exitFinished = false;
     const finishExit = () => {
+      if (exitFinished) {
+        return;
+      }
+      exitFinished = true;
+      if (exitStopFallbackTimer.current) {
+        clearTimeout(exitStopFallbackTimer.current);
+        exitStopFallbackTimer.current = null;
+      }
       if (needPoweroffRef.current) {
         handlePowerOff();
       }
@@ -520,11 +787,20 @@ function StreamScreen({navigation, route}) {
       finishExit();
       return;
     }
+    // C-05: handleExit gets its own fallback timer, mirroring
+    // handleTimeoutExit's 3s pattern below: stopStream is bounded
+    // only by a 15s axios timeout in another module, and a
+    // never-settling stop must not wedge the exit on this screen.
+    exitStopFallbackTimer.current = setTimeout(finishExit, 3000);
     streamApi
       .stopStream()
       .then(finishExit)
       .catch(() => finishExit());
   };
+
+  // P3-10 pattern, as for the WebView message handler: the C-01
+  // beforeRemove guard always reaches the latest handleExit.
+  handleExitRef.current = handleExit;
 
   const handleTimeoutExit = () => {
     // A previous invocation finished the exit, or one is already in
@@ -536,6 +812,10 @@ function StreamScreen({navigation, route}) {
       return;
     }
     timeoutExitInFlightRef.current = true;
+    // C-11: an exit has begun; the watchdog's job is done.
+    if (watchdogRef.current) {
+      watchdogRef.current.stop();
+    }
     const finishTimeoutExit = () => {
       // The user already left: a stopStream promise settling late
       // must not arm the restart timer now — nothing would clear it,
@@ -581,9 +861,16 @@ function StreamScreen({navigation, route}) {
     }
   };
 
+  // C-02: returns whether the post actually happened — while the
+  // WebView has not mounted yet (webviewRef null, ~1.3s at stream
+  // start) the post is a no-op, and callers that record "sent"
+  // state (the gamepad bridge) must only do so on a real post.
   const postData2Webview = (type, value) => {
-    webviewRef.current &&
-      webviewRef.current.postMessage(JSON.stringify({type, value}));
+    if (!webviewRef.current) {
+      return false;
+    }
+    webviewRef.current.postMessage(JSON.stringify({type, value}));
+    return true;
   };
 
   const handleWebviewMessage = event => {
@@ -595,6 +882,11 @@ function StreamScreen({navigation, route}) {
       return;
     }
     const {type, message} = data || {};
+    // C-11: ANY well-formed message from the bundle proves it is
+    // alive; feed the dead-session watchdog before dispatch.
+    if (watchdogRef.current) {
+      watchdogRef.current.noteMessage();
+    }
     if (type === 'other') {
       // Two-argument form: a lone string becomes the alert TITLE
       // with an empty body, and a non-string message would render
@@ -706,6 +998,12 @@ function StreamScreen({navigation, route}) {
           postData2Webview('sendSDPOfferEnd', sdpDetails);
         })
         .catch(e => {
+          // C-03: a teardown rejection (stopStream during a
+          // deliberate exit) is expected, not a failure to report —
+          // the exit already owns the screen.
+          if (exitedRef.current) {
+            return;
+          }
           Alert.alert(
             t('Warning'),
             '[sendSDPOffer] fail:' + ((e && e.message) || String(e)),
@@ -736,6 +1034,10 @@ function StreamScreen({navigation, route}) {
           postData2Webview('sendIceEnd', candidates);
         })
         .catch(e => {
+          // C-03: same teardown-rejection treatment as SDP above.
+          if (exitedRef.current) {
+            return;
+          }
           Alert.alert(
             t('Warning'),
             '[sendICECandidates] fail:' + ((e && e.message) || String(e)),
@@ -758,6 +1060,8 @@ function StreamScreen({navigation, route}) {
         .then(result => {
           // P2-03: status only, no stringified payload.
           log.info('StartStream keepalive done');
+          // C-06: a success breaks the consecutive-failure run.
+          keepaliveFailuresRef.current = 0;
         })
         .catch(error => {
           // P2-03: message only (the auth layer's rule) — never
@@ -766,9 +1070,30 @@ function StreamScreen({navigation, route}) {
             'Failed to send keepalive. Error:',
             (error && error.message) || String(error),
           );
+          // C-06: escalation — log-only forever meant a dead
+          // session was never surfaced unless the bundle itself
+          // sent a closing message. After KEEPALIVE_FAILURE_LIMIT
+          // consecutive failures, surface the existing error view
+          // (shared with the C-11 watchdog via surfaceStreamDead:
+          // whichever fires first wins, and it fires once).
+          keepaliveFailuresRef.current += 1;
+          if (keepaliveFailuresRef.current >= KEEPALIVE_FAILURE_LIMIT) {
+            log.error(
+              'Keepalive failed ' +
+                keepaliveFailuresRef.current +
+                ' times in a row; treating the session as dead',
+            );
+            surfaceStreamDead();
+          }
         });
     }
     if (type === 'streamingClosed') {
+      // C-11: the session is ending on the bundle's own say-so;
+      // the watchdog must not later mistake the wind-down silence
+      // for a dead session.
+      if (watchdogRef.current) {
+        watchdogRef.current.stop();
+      }
       // A late answer for a session whose exit already navigated
       // Home: its alert would pop over the Home screen and its
       // Confirm would run a second, redundant exit.
@@ -840,10 +1165,13 @@ function StreamScreen({navigation, route}) {
       if (!rumbleData) {
         return;
       }
-      if (rumbleData.strongMagnitude === 0 && rumbleData.weakMagnitude === 0) {
+      // C-08: sanitised values only — a malformed payload yields
+      // silence, never a NaN duration into Vibration.
+      const rumble = sanitiseRumbleData(rumbleData);
+      if (rumble.strongMagnitude === 0 && rumble.weakMagnitude === 0) {
         Vibration.cancel();
       } else {
-        Vibration.vibrate(rumbleData.duration / 10);
+        Vibration.vibrate(rumble.duration / 10);
       }
     }
     if (type === 'nativeVibration') {
@@ -861,10 +1189,15 @@ function StreamScreen({navigation, route}) {
       if (!rumbleData) {
         return;
       }
-      let weakMagnitude = rumbleData.weakMagnitude * 65535;
-      let strongMagnitude = rumbleData.strongMagnitude * 65535;
-      let leftTrigger = rumbleData.leftTrigger * 65535;
-      let rightTrigger = rumbleData.rightTrigger * 65535;
+      // C-08: sanitise first (finite, magnitudes clamped to
+      // [0, 1]) so the scaling below can never produce NaN; the
+      // clamps after the intensity switch then bound the result
+      // to the native side's 0..65535 contract on both ends.
+      const rumble = sanitiseRumbleData(rumbleData);
+      let weakMagnitude = rumble.weakMagnitude * 65535;
+      let strongMagnitude = rumble.strongMagnitude * 65535;
+      let leftTrigger = rumble.leftTrigger * 65535;
+      let rightTrigger = rumble.rightTrigger * 65535;
 
       switch (settings.rumble_intensity) {
         case 1:
@@ -897,8 +1230,23 @@ function StreamScreen({navigation, route}) {
       if (rightTrigger > 65535) {
         rightTrigger = 65535;
       }
+      // C-08: lower clamps too (the sanitiser already bounds the
+      // inputs, but the intensity multipliers must never be able
+      // to push a value below the native contract either).
+      if (weakMagnitude < 0) {
+        weakMagnitude = 0;
+      }
+      if (strongMagnitude < 0) {
+        strongMagnitude = 0;
+      }
+      if (leftTrigger < 0) {
+        leftTrigger = 0;
+      }
+      if (rightTrigger < 0) {
+        rightTrigger = 0;
+      }
       GamepadManager.rumble(
-        rumbleData.duration,
+        rumble.duration,
         weakMagnitude,
         strongMagnitude,
         leftTrigger,
@@ -947,6 +1295,13 @@ function StreamScreen({navigation, route}) {
         setConnectState(message);
       }
       if (message === CONNECTED) {
+        // C-11: the session is live from here — arm the
+        // dead-session watchdog. (Arming earlier would false-fire
+        // during provisioning, which can legitimately run for
+        // minutes with no bundle traffic.)
+        if (watchdogRef.current) {
+          watchdogRef.current.start();
+        }
         if (!connectedToastRef.current) {
           connectedToastRef.current = true;
           setToastText(t('Connected'));
@@ -1084,6 +1439,10 @@ function StreamScreen({navigation, route}) {
     } else {
       setShowVirtualGamepad(true);
       if (settings.gamepad_kernal !== 'Native') {
+        // C-07: clear any live bridge interval before overwriting
+        // the ref — a state-lag double-press in the open branch
+        // used to leak one 16ms interval per extra press.
+        timer.current && clearInterval(timer.current);
         // P3-01: same shared send-on-change bridge as the native
         // kernel (16 ms cap), not a second unconditional interval.
         timer.current = startGamepadBridge();
@@ -1511,6 +1870,41 @@ function StreamScreen({navigation, route}) {
               // A failed stream page used to leave a silent black
               // screen; show an error with a way out instead.
               setWebviewError(true);
+            }}
+            // C-04: WebView PROCESS death is not an onError — iOS
+            // kills the WebContent process and Android kills the
+            // renderer with only these callbacks as notice, leaving
+            // a frozen picture and no prompt. Route both to the
+            // same existing error view onError uses (with its
+            // Disconnect button); no new UI.
+            onRenderProcessGone={syntheticEvent => {
+              const {nativeEvent} = syntheticEvent;
+              console.warn('WebView render process gone: ', nativeEvent);
+              setWebviewError(true);
+            }}
+            onContentProcessDidTerminate={syntheticEvent => {
+              const {nativeEvent} = syntheticEvent;
+              console.warn(
+                'WebView content process terminated: ',
+                nativeEvent,
+              );
+              setWebviewError(true);
+            }}
+            // C-10: navigation gate (defence in depth; see
+            // isStreamBundleUrl). The bundle's own local origin,
+            // about: and data: loads pass silently; anything else
+            // is logged but still allowed, so the gate can never
+            // break the stream itself.
+            onShouldStartLoadWithRequest={request => {
+              const url = (request && request.url) || '';
+              if (isStreamBundleUrl(url)) {
+                return true;
+              }
+              log.info(
+                'Stream WebView load outside the local bundle (allowed, logged for C-10):',
+                url,
+              );
+              return true;
             }}
           />
         )}

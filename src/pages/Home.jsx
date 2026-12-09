@@ -18,11 +18,11 @@ import {getSettings} from '../store/settingStore';
 import Authentication from '../Authentication';
 import WebApi from '../web';
 import {
-  loadStartupSnapshot,
   saveStartupSnapshot,
   saveSessionMarker,
   clearStartupSnapshot,
 } from '../store/startupSnapshot';
+import {useStartupSnapshot} from './useStartupSnapshot';
 import {catalogOwnerOf} from '../store/catalogCache';
 
 import {useSelector, useDispatch} from 'react-redux';
@@ -35,21 +35,10 @@ const log = debugFactory('HomeScreen');
 
 function HomeScreen({navigation, route}) {
   const {t} = useTranslation();
-  // v6.3.27: cold-start snapshot hydration. The persisted snapshot
-  // (see store/startupSnapshot) is read ONCE, synchronously, before
-  // the first render: loadStartupSnapshot only returns data when a
-  // session marker attests a stored session for the SAME account,
-  // so what hydrates here is provably the stored account's own
-  // last-known profile + consoles. First paint is then local — the
-  // auth chain runs in the background and fresh data swaps in when
-  // it lands (the completion path below). The read is a pure
-  // function of storage, so re-renders re-reading it are harmless;
-  // the ref keeps the first result authoritative for this mount.
-  const initialSnapshotRef = React.useRef(undefined);
-  if (initialSnapshotRef.current === undefined) {
-    initialSnapshotRef.current = loadStartupSnapshot();
-  }
-  const initialSnapshot = initialSnapshotRef.current;
+  // v6.3.27: cold-start snapshot hydration (extracted under
+  // P6-12 to useStartupSnapshot — the read-once-before-first-paint
+  // logic and its account-safety rationale live there).
+  const initialSnapshot = useStartupSnapshot();
   const [loading, setLoading] = React.useState(false);
   const [loadingText, setLoadingText] = React.useState('');
   const [profile, setProfile] = React.useState(
@@ -113,7 +102,11 @@ function HomeScreen({navigation, route}) {
   _redirect.current = redirect;
 
   const isLogined = useSelector(state => state.isLogined);
-  const _isLogined = React.useRef(isLogined);
+  // (B-5: the _isLogined ref that used to mirror this selector was
+  // write-only — written by both auth callbacks, read nowhere —
+  // and the check-false path never wrote it, so any future reader
+  // would have met a stale value: the exact stale-ref shape behind
+  // the v6.3.28 H1 bug. Deleted; readers use the selector above.)
   // Set by the authenticationFailed callback when it has already shown
   // the login prompt, so checkAuthentication resolving false for the
   // same failure does not prompt a second time.
@@ -394,6 +387,120 @@ function HomeScreen({navigation, route}) {
       }
     };
 
+    // Drop the snapshot ENTIRELY — the view, the on-screen state
+    // and the persisted copy — plus the redux profile (Settings
+    // shows it as "Current user", so it is the previous account's
+    // too). The completion path below calls this when the account
+    // that just completed is not the account the snapshot belongs
+    // to (owner mismatch, or — B-3 — no owner at all): a previous
+    // account's last-known consoles must never sit under a new
+    // account's session. The fetch that follows re-dispatches the
+    // new account's profile.
+    const dropSnapshotState = () => {
+      snapshotOwnerRef.current = null;
+      dropSnapshotView();
+      clearStartupSnapshot();
+      setProfile(null);
+      setConsoles([]);
+      dispatch({
+        type: 'SET_PROFILE',
+        payload: null,
+      });
+    };
+
+    // The sign-in check and its conclusion handling, factored so
+    // the A-02 retry below can re-run exactly the same check.
+    const runAuthCheck = () => {
+      // v6.3.27: with snapshot content on screen this check is a
+      // background verification — the 'Checking login status...'
+      // overlay must not gate content that is already painted.
+      // The check itself, its failure route and its prompt are
+      // unchanged; only the blocking feedback is skipped.
+      if (!snapshotActiveRef.current) {
+        setLoading(true);
+        setLoadingText(t('Checking login status...'));
+      }
+      _authPromptHandled.current = false;
+      _authentication.current
+        .checkAuthentication()
+        .then(isAuth => {
+          dispatch({
+            type: 'SET_AUTHENTICATION',
+            payload: _authentication.current,
+          });
+          if (
+            !isAuth &&
+            _authentication.current?._tokenStore?.hasSecureReadFailure?.()
+          ) {
+            // A-02: the check found no tokens because the secure
+            // store could not be READ at all (Keychain threw on
+            // every attempt) — the session state is UNKNOWN, not
+            // signed out: the stored login may well be intact and
+            // a later read (next launch, or the Retry below once
+            // the device is unlocked) recovers it. So: no
+            // SET_LOGIN conclusion (the Cloud tab must not show
+            // its signed-out view for this), no snapshot drop, no
+            // login prompt — a retry-able error instead, in the
+            // shape the Achievements screen uses for a failed
+            // load. The snapshot view, if any, stays up: it is
+            // the stored account's own content and nothing has
+            // concluded against it.
+            setLoading(false);
+            if (_isFocused.current) {
+              Alert.alert(
+                t('Error'),
+                t(
+                  'Failed to load. Please check your connection and try again.',
+                ),
+                [
+                  {
+                    text: t('Cancel'),
+                    style: 'cancel',
+                  },
+                  {
+                    text: t('Retry'),
+                    style: 'default',
+                    onPress: () => runAuthCheck(),
+                  },
+                ],
+              );
+            } else {
+              log.error(
+                'Secure store read failed during the sign-in check',
+              );
+            }
+            return;
+          }
+          if (!isAuth) {
+            // The check definitively did not produce a session
+            // (no stored tokens, or a refused refresh that did
+            // not come through the failure callback): the
+            // snapshot view drops here too, so the login prompt
+            // below never leaves stale content behind it. The
+            // SET_LOGIN dispatch records the concluded check in
+            // redux (authChecked) — the Cloud tab's pre-token
+            // serve drops its catalogue on the same signal.
+            dropSnapshotView();
+            dispatch({
+              type: 'SET_LOGIN',
+              payload: false,
+            });
+          }
+          // If the silent flow failed, authenticationFailed has
+          // already shown the login prompt for this failure.
+          if (!isAuth && !_authPromptHandled.current) {
+            promptLogin();
+          }
+        })
+        .catch(e => {
+          if (_isFocused.current) {
+            Alert.alert(t('Error'), (e && e.message) || String(e));
+          } else {
+            log.error('Check authentication error:', (e && e.message) || e);
+          }
+        });
+    };
+
     if (!_authentication.current) {
       log.info('Authentication initial.');
       const authenticationFailed = () => {
@@ -407,7 +514,6 @@ function HomeScreen({navigation, route}) {
           type: 'SET_LOGIN',
           payload: false,
         });
-        _isLogined.current = false;
         setLoading(false);
         promptLogin();
       };
@@ -440,20 +546,25 @@ function HomeScreen({navigation, route}) {
             snapshotOwnerRef.current &&
             snapshotOwnerRef.current !== completedOwner
           ) {
-            snapshotOwnerRef.current = null;
-            dropSnapshotView();
-            clearStartupSnapshot();
-            setProfile(null);
-            setConsoles([]);
-            // The redux profile is the previous account's too
-            // (Settings shows it as "Current user"): clear it
-            // with the rest of the dropped snapshot state. The
-            // fetch below re-dispatches the new account's.
-            dispatch({
-              type: 'SET_PROFILE',
-              payload: null,
-            });
+            dropSnapshotState();
           }
+        } else if (snapshotOwnerRef.current || snapshotActiveRef.current) {
+          // B-3: the check CONCLUDED (this completion is its
+          // outcome) but the web token carries no owner identity
+          // at all — no uhs/gamertag claims. The owner gate above
+          // then has nothing to compare the snapshot against, and
+          // leaving it in place would let a previous account's
+          // snapshot survive a switch to an account this build
+          // cannot identify. Fail closed, exactly like the
+          // mismatch drop: drop the snapshot before any new data
+          // renders. (Scoped to a snapshot this screen actually
+          // holds: with none held there is nothing of a previous
+          // account's on screen or persisted under this screen's
+          // attestation, and live data must not be disturbed.
+          // The signed-OUT conclusion is not this path — it
+          // resolves false and is handled by the check branch
+          // and the failure callback, not by a completion.)
+          dropSnapshotState();
         }
         // Re-apply the user's saved signal-server choices, because fresh
         // streaming tokens always start from Microsoft's default region.
@@ -481,7 +592,6 @@ function HomeScreen({navigation, route}) {
           type: 'SET_LOGIN',
           payload: true,
         });
-        _isLogined.current = true;
 
         // v6.3.26 (profile-driven): this completion also fires for
         // RE-checks of an already signed-in session — the main
@@ -617,51 +727,9 @@ function HomeScreen({navigation, route}) {
         // (The flag itself was already consumed above the offline
         // return.)
       } else {
-        // v6.3.27: with snapshot content on screen this check is a
-        // background verification — the 'Checking login status...'
-        // overlay must not gate content that is already painted.
-        // The check itself, its failure route and its prompt are
-        // unchanged; only the blocking feedback is skipped.
-        if (!snapshotActiveRef.current) {
-          setLoading(true);
-          setLoadingText(t('Checking login status...'));
-        }
-        _authPromptHandled.current = false;
-        _authentication.current
-          .checkAuthentication()
-          .then(isAuth => {
-            dispatch({
-              type: 'SET_AUTHENTICATION',
-              payload: _authentication.current,
-            });
-            if (!isAuth) {
-              // The check definitively did not produce a session
-              // (no stored tokens, or a refused refresh that did
-              // not come through the failure callback): the
-              // snapshot view drops here too, so the login prompt
-              // below never leaves stale content behind it. The
-              // SET_LOGIN dispatch records the concluded check in
-              // redux (authChecked) — the Cloud tab's pre-token
-              // serve drops its catalogue on the same signal.
-              dropSnapshotView();
-              dispatch({
-                type: 'SET_LOGIN',
-                payload: false,
-              });
-            }
-            // If the silent flow failed, authenticationFailed has
-            // already shown the login prompt for this failure.
-            if (!isAuth && !_authPromptHandled.current) {
-              promptLogin();
-            }
-          })
-          .catch(e => {
-            if (_isFocused.current) {
-              Alert.alert(t('Error'), (e && e.message) || String(e));
-            } else {
-              log.error('Check authentication error:', (e && e.message) || e);
-            }
-          });
+        // The plain sign-in check (see runAuthCheck above for the
+        // conclusion handling, incl. the A-02 secure-read retry).
+        runAuthCheck();
       }
 
       return cleanupListeners;

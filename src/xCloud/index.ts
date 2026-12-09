@@ -5,13 +5,85 @@ import axios from 'axios';
 // without erroring would otherwise leave sign-in checks,
 // session starts, state polls and catalog fetches unsettled
 // forever. (A per-call timeout, where one exists, still wins.)
-const http = axios.create({timeout: 15000});
+// Response size is capped like src/utils/http.ts (audit A-06 /
+// §3.1 Info residual): an oversized body fails the request instead
+// of being buffered and parsed whole on the JS thread. 10 MB is
+// far above anything these APIs legitimately return.
+const MAX_BODY_BYTES = 10 * 1024 * 1024;
+const http = axios.create({
+  timeout: 15000,
+  maxContentLength: MAX_BODY_BYTES,
+  maxBodyLength: MAX_BODY_BYTES,
+});
 import {getSettings} from '../store/settingStore';
 import {debugFactory} from '../utils/debug';
+import {noteRateLimited, rateLimitWaitMs} from '../utils/rateLimit';
 import {Address6} from 'ip-address';
 import type Authentication from '../Authentication';
+import bundledTitles from '../../titles.json';
 
 const log = debugFactory('xCloud/index.js');
+
+// A-07: the gsToken Bearer is attached to every request this class
+// makes against `host`, and `host` comes from the server-supplied
+// region baseUri (GSSV). Refuse anything that is not xboxlive.com
+// or a subdomain of it before a token can be sent off-domain: an
+// off-domain baseUri would be both unpinned and token-bearing.
+// (Hostname parsing is manual — no URL polyfill is loaded in this
+// module — and follows URL semantics for userinfo: the host is
+// what follows the last '@'.)
+export function isAllowedStreamingHost(host: string): boolean {
+  if (typeof host !== 'string' || host.trim() === '') {
+    return false;
+  }
+  let rest = host.trim().toLowerCase();
+  const schemeIdx = rest.indexOf('://');
+  if (schemeIdx >= 0) {
+    // A scheme, when present, must be https: the token must never
+    // travel in cleartext.
+    if (rest.slice(0, schemeIdx) !== 'https') {
+      return false;
+    }
+    rest = rest.slice(schemeIdx + 3);
+  }
+  const atIdx = rest.lastIndexOf('@');
+  if (atIdx >= 0) {
+    rest = rest.slice(atIdx + 1);
+  }
+  let hostname = rest.split('/')[0].split('?')[0].split('#')[0];
+  const colonIdx = hostname.indexOf(':');
+  if (colonIdx >= 0) {
+    hostname = hostname.slice(0, colonIdx);
+  }
+  if (!hostname) {
+    return false;
+  }
+  return hostname === 'xboxlive.com' || hostname.endsWith('.xboxlive.com');
+}
+
+// The titles.json shape actually consumed by getGamePassProducts:
+// an object whose Products is a list of product-id strings.
+// Returns the validated id list, or null when the shape is wrong
+// (audit A-06: a compromised or drifted remote response must not
+// inject non-id entries into the catalogue merge).
+export function validatedTitleIds(data: any): string[] | null {
+  if (!data || typeof data !== 'object' || !Array.isArray(data.Products)) {
+    return null;
+  }
+  return data.Products.filter(
+    (id: any) => typeof id === 'string' && id.length > 0,
+  );
+}
+
+// True when a rejected request was a 429, in either axios shape
+// (rejection carrying a response, or a status on the error itself).
+function isRateLimitError(error: any): boolean {
+  return (
+    error?.response?.status === 429 ||
+    error?.status === 429 ||
+    error?.statuscode === 429
+  );
+}
 
 export default class XcloudApi {
   sessionId: string;
@@ -22,6 +94,9 @@ export default class XcloudApi {
   isStoped: boolean;
   _waitStateTimer: ReturnType<typeof setTimeout> | null;
   _iceTimer: ReturnType<typeof setTimeout> | null;
+  _sdpInterval: ReturnType<typeof setInterval> | null;
+  _stopHandlers: Set<() => void>;
+  hostRefused: boolean;
 
   constructor(
     host: string,
@@ -41,10 +116,55 @@ export default class XcloudApi {
     // timer that was armed before the stop.
     this._waitStateTimer = null;
     this._iceTimer = null;
+    // C-03: the SDP poll interval, stored like the other timers so
+    // stopStream() can clear it, and the registry of teardown
+    // handlers for promises that are still polling when the stream
+    // is stopped (see _registerStopHandler).
+    this._sdpInterval = null;
+    this._stopHandlers = new Set();
+    // A-07: a refused host is STORED, not thrown — Stream.jsx
+    // constructs this class inside its session effect, where a
+    // constructor throw would escape the effect and break the
+    // screen. Instead every token-bearing method below checks
+    // hostRefused and settles the way its existing callers already
+    // handle (startSession & friends reject with a clear error;
+    // stopStream resolves, as for a session that never started).
+    this.hostRefused = !isAllowedStreamingHost(host);
+    if (this.hostRefused) {
+      log.error(
+        '[XcloudApi] refusing streaming host that is not an xboxlive.com host:',
+        host,
+      );
+    }
+  }
+
+  // C-03: promises that poll until stopStream() (the SDP answer
+  // poll, the ICE candidate poll) register a teardown handler
+  // here; stopStream() runs every registered handler so those
+  // promises REJECT on stop instead of never settling. Returns the
+  // unregister function, called when the promise settles naturally.
+  _registerStopHandler(handler: () => void): () => void {
+    this._stopHandlers.add(handler);
+    return () => {
+      this._stopHandlers.delete(handler);
+    };
+  }
+
+  _hostRefusalError(): Error {
+    return new Error(
+      'Streaming failed: the streaming server address is not an Xbox Live (xboxlive.com) host; refusing to send the session token to it',
+    );
   }
 
   startSession(consoleId: string, resolution?: number): Promise<any> {
     log.info('[startSession] consoleId:', consoleId);
+    if (this.hostRefused) {
+      // A-07: reject before the gsToken can be attached to a
+      // request against the refused host. Stream's startSession
+      // failure path already surfaces a rejection as an alert +
+      // handleExit, so this flows through the existing handling.
+      return Promise.reject(this._hostRefusalError());
+    }
     this.isStoped = false;
     let osName = 'android';
 
@@ -195,6 +315,9 @@ export default class XcloudApi {
 
   // Check host streaming status is ready or not
   waitState(attempts: number = 0): Promise<any> {
+    if (this.hostRefused) {
+      return Promise.reject(this._hostRefusalError());
+    }
     return new Promise((resolve, reject) => {
       http
         .get(`${this.host}/v5/sessions/${this.type}/${this.sessionId}/state`, {
@@ -270,31 +393,68 @@ export default class XcloudApi {
               // the provisioning branch uses: recursing immediately
               // would fire up to 180 back-to-back MSAL refresh-token
               // exchanges as fast as the network allows.
+              // A-12 remainder: a 429 from either exchange (or a
+              // shared rate-limit hint recorded by any layer — the
+              // xal instance notes its own 429s into the same hint)
+              // paces the NEXT attempt by rateLimitWaitMs() instead
+              // of the fixed 1s, and the attempt is retried rather
+              // than failing the whole session start: a throttled
+              // transfer-token mint is transient, and this poll is
+              // exactly the retry loop the hint exists for. 429
+              // retries count against the same 180-attempt cap, and
+              // every non-429 failure rejects exactly as before.
               // P3-14: timer id stored so stopStream can cancel.
-              this._waitStateTimer = setTimeout(() => {
-                this._waitStateTimer = null;
-                this.authentication!._xal.getMsalToken(
-                  this.authentication!._tokenStore,
-                )
-                  .then(msalToken => {
-                    this.sendMSALAuth(msalToken.data.lpt)
-                      .then(() => {
-                        this.waitState(attempts + 1)
-                          .then(state => {
-                            resolve(state);
-                          })
-                          .catch(error => {
-                            reject(error);
-                          });
-                      })
-                      .catch(error => {
-                        reject(error);
-                      });
-                  })
-                  .catch(error => {
-                    reject(error);
-                  });
-              }, 1000);
+              const attemptMsal = (msalAttempts: number, delay: number) => {
+                this._waitStateTimer = setTimeout(() => {
+                  this._waitStateTimer = null;
+                  if (this.isStoped) {
+                    reject('');
+                    return;
+                  }
+                  this.authentication!._xal
+                    .getMsalToken(this.authentication!._tokenStore)
+                    .then(msalToken => this.sendMSALAuth(msalToken.data.lpt))
+                    .then(() => {
+                      this.waitState(msalAttempts + 1)
+                        .then(state => {
+                          resolve(state);
+                        })
+                        .catch(error => {
+                          reject(error);
+                        });
+                    })
+                    .catch(error => {
+                      // sendMSALAuth goes through THIS module's
+                      // axios instance, which has no interceptor:
+                      // record its 429s into the shared hint here
+                      // (getMsalToken's 429s are already recorded
+                      // by the xal instance's interceptor).
+                      if (isRateLimitError(error)) {
+                        noteRateLimited(
+                          error?.response?.headers?.['retry-after'],
+                        );
+                      }
+                      if (
+                        isRateLimitError(error) ||
+                        rateLimitWaitMs() > 0
+                      ) {
+                        if (msalAttempts >= 180) {
+                          reject(
+                            'Streaming failed: timed out waiting for the session to become ready',
+                          );
+                          return;
+                        }
+                        attemptMsal(
+                          msalAttempts + 1,
+                          Math.max(1000, rateLimitWaitMs()),
+                        );
+                        return;
+                      }
+                      reject(error);
+                    });
+                }, delay);
+              };
+              attemptMsal(attempts, Math.max(1000, rateLimitWaitMs()));
               break;
             case 'Failed':
               reject(
@@ -318,7 +478,51 @@ export default class XcloudApi {
 
   // sendSDPOffer
   sendSDPOffer(sdpOffer: {sdp: string}): Promise<any> {
-    return new Promise((resolve, reject) => {
+    if (this.hostRefused) {
+      return Promise.reject(this._hostRefusalError());
+    }
+    return new Promise((resolve0, reject0) => {
+      // C-03: settle through these wrappers so the promise ALWAYS
+      // settles — including on stopStream(), which runs the
+      // registered teardown handler and rejects. (The pre-fix code
+      // deliberately left the promise unsettled after teardown;
+      // the first future caller to await SDP during an exit would
+      // have re-created the v6.3.24 hang shape inside the session
+      // layer. A teardown rejection is information; silence is a
+      // hang.)
+      let settled = false;
+      let unregisterStop = () => {};
+      const clearSdpIntervalOnSettle = () => {
+        if (this._sdpInterval) {
+          clearInterval(this._sdpInterval);
+          this._sdpInterval = null;
+        }
+      };
+      const settleResolve = (value: any) => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        clearSdpIntervalOnSettle();
+        unregisterStop();
+        resolve0(value);
+      };
+      const settleReject = (error: any) => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        clearSdpIntervalOnSettle();
+        unregisterStop();
+        reject0(error);
+      };
+      const resolve = settleResolve;
+      const reject = settleReject;
+      unregisterStop = this._registerStopHandler(() => {
+        settleReject(
+          new Error('[sendSDPOffer] canceled: the stream was stopped'),
+        );
+      });
       const body = JSON.stringify({
         messageType: 'offer',
         sdp: sdpOffer.sdp,
@@ -381,20 +585,38 @@ export default class XcloudApi {
                 resolve(res.data);
               } else {
                 let sdpPolls = 0;
-                const checkInterval = setInterval(() => {
+                // C-03: the interval id is stored on the instance
+                // (like _waitStateTimer/_iceTimer) so stopStream()
+                // can clear it; settling — by answer, by cap, by
+                // error or by the teardown handler above — always
+                // clears it too.
+                const clearSdpInterval = () => {
+                  if (this._sdpInterval) {
+                    clearInterval(this._sdpInterval);
+                    this._sdpInterval = null;
+                  }
+                };
+                const intervalResolve = settleResolve;
+                const intervalReject = settleReject;
+                this._sdpInterval = setInterval(() => {
                   if (this.isStoped) {
-                    clearInterval(checkInterval);
+                    // Belt-and-braces: stopStream() normally
+                    // rejects via the teardown handler first.
+                    clearSdpInterval();
+                    intervalReject(
+                      new Error(
+                        '[sendSDPOffer] canceled: the stream was stopped',
+                      ),
+                    );
                     return;
                   }
                   sdpPolls += 1;
                   if (sdpPolls > 120) {
                     // Mirror checkIceResponse's cap: a session that keeps
                     // answering without an exchangeResponse must surface
-                    // an error instead of polling forever. (The isStoped
-                    // branch above still leaves the promise unsettled on
-                    // purpose after teardown.)
-                    clearInterval(checkInterval);
-                    reject(
+                    // an error instead of polling forever.
+                    clearSdpInterval();
+                    intervalReject(
                       new Error(
                         '[sendSDPOffer] timed out waiting for the SDP answer',
                       ),
@@ -413,13 +635,13 @@ export default class XcloudApi {
                     )
                     .then(res2 => {
                       if (res2.data.exchangeResponse) {
-                        resolve(res2.data);
-                        clearInterval(checkInterval);
+                        clearSdpInterval();
+                        intervalResolve(res2.data);
                       }
                     })
                     .catch(e => {
-                      reject(e);
-                      clearInterval(checkInterval);
+                      clearSdpInterval();
+                      intervalReject(e);
                     });
                 }, 1000);
               }
@@ -436,7 +658,42 @@ export default class XcloudApi {
   }
 
   checkIceResponse(attempts: number = 0): Promise<any> {
-    return new Promise((resolve, reject) => {
+    if (this.hostRefused) {
+      return Promise.reject(this._hostRefusalError());
+    }
+    return new Promise((resolve0, reject0) => {
+      // C-03: same settlement discipline as sendSDPOffer — settle
+      // through the wrappers, and stopStream() rejects a pending
+      // poll via the teardown handler instead of leaving it
+      // unsettled. (Each recursive level registers its own handler;
+      // a stop rejects the innermost pending level and the
+      // rejection propagates up the chain, with the settled guards
+      // making the outer levels' handlers no-ops.)
+      let settled = false;
+      let unregisterStop = () => {};
+      const settleResolve = (value: any) => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        unregisterStop();
+        resolve0(value);
+      };
+      const settleReject = (error: any) => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        unregisterStop();
+        reject0(error);
+      };
+      const resolve = settleResolve;
+      const reject = settleReject;
+      unregisterStop = this._registerStopHandler(() => {
+        settleReject(
+          new Error('[checkIceResponse] canceled: the stream was stopped'),
+        );
+      });
       http
         .get(`${this.host}/v5/sessions/${this.type}/${this.sessionId}/ice`, {
           headers: {
@@ -455,10 +712,14 @@ export default class XcloudApi {
 
           if (iceResult === '') {
             if (this.isStoped) {
-              // The stream was stopped: end the polling here. The promise
-              // is deliberately left unsettled — the caller has already
-              // torn the stream down, and settling either way would
-              // surface as a spurious result/error after exit.
+              // C-03: the stream was stopped — settle with a
+              // teardown rejection instead of the pre-fix
+              // deliberate non-settlement (see sendSDPOffer).
+              reject(
+                new Error(
+                  '[checkIceResponse] canceled: the stream was stopped',
+                ),
+              );
               return;
             }
             if (attempts >= 120) {
@@ -620,6 +881,9 @@ export default class XcloudApi {
   }
 
   sendICECandidates(iceCandidates: any): Promise<any> {
+    if (this.hostRefused) {
+      return Promise.reject(this._hostRefusalError());
+    }
     log.info(
       '[sendICECandidates] iceCandidates:',
       JSON.stringify(iceCandidates),
@@ -657,6 +921,9 @@ export default class XcloudApi {
   }
 
   sendMSALAuth(userToken: any): Promise<void> {
+    if (this.hostRefused) {
+      return Promise.reject(this._hostRefusalError());
+    }
     return new Promise((resolve, reject) => {
       http
         .post(
@@ -681,6 +948,9 @@ export default class XcloudApi {
   }
 
   sendKeepalive(): Promise<any> {
+    if (this.hostRefused) {
+      return Promise.reject(this._hostRefusalError());
+    }
     return new Promise((resolve, reject) => {
       http
         .post(
@@ -721,7 +991,23 @@ export default class XcloudApi {
         clearTimeout(this._iceTimer);
         this._iceTimer = null;
       }
-      if (!this.sessionId) {
+      // C-03: cancel the SDP answer poll too, and run every
+      // registered teardown handler so promises still polling
+      // (SDP, ICE) REJECT on stop instead of never settling.
+      if (this._sdpInterval) {
+        clearInterval(this._sdpInterval);
+        this._sdpInterval = null;
+      }
+      if (this._stopHandlers.size > 0) {
+        const handlers = Array.from(this._stopHandlers);
+        this._stopHandlers.clear();
+        handlers.forEach(handler => {
+          try {
+            handler();
+          } catch (e) {}
+        });
+      }
+      if (this.hostRefused || !this.sessionId) {
         resolve(undefined);
         return;
       }
@@ -746,6 +1032,10 @@ export default class XcloudApi {
   }
 
   getActiveSessions(): Promise<any> {
+    if (this.hostRefused) {
+      // A-07: this method's failure shape is resolve([]).
+      return Promise.resolve([]);
+    }
     return new Promise((resolve, _reject) => {
       http
         .get(`${this.host}/v5/sessions/${this.type}/active`, {
@@ -766,7 +1056,21 @@ export default class XcloudApi {
 
   getOfficialTitles(): Promise<any[]> {
     return new Promise(resolve => {
-      let officialTitles: any[] = [];
+      // A-06: the jsDelivr copy of titles.json is unpinned and
+      // unauthenticated, so it is treated as a REFRESH ONLY: the
+      // remote file is the same titles.json the repo carries at
+      // its root, just newer — a response that passes strict
+      // shape validation (an object whose Products is a list of
+      // product-id strings — see validatedTitleIds) supersedes
+      // the bundled copy, and a failed or malformed refresh falls
+      // back to the bundled copy (titles.json at the repo root,
+      // shipped in the app bundle) instead of the pre-fix empty
+      // list. A union merge was considered and rejected: it would
+      // add a full hydration round for every bundled id the v2
+      // list does not cover (measured: perfProfile B1's critical
+      // depth 4 → 5), for ids the newer remote file has already
+      // decided to drop.
+      const bundled = validatedTitleIds(bundledTitles) || [];
       http
         .get('https://cdn.jsdelivr.net/gh/Geocld/XStreaming@main/titles.json', {
           // Axios timeouts are milliseconds: 30ms made this fetch fail
@@ -774,17 +1078,12 @@ export default class XcloudApi {
           timeout: 30000,
         })
         .then(res => {
-          if (
-            res.status === 200 &&
-            res.data &&
-            Array.isArray(res.data.Products)
-          ) {
-            officialTitles = res.data.Products;
-          }
-          resolve(officialTitles);
+          const remote =
+            res.status === 200 ? validatedTitleIds(res.data) : null;
+          resolve(remote !== null ? remote : bundled);
         })
         .catch(() => {
-          resolve([]);
+          resolve(bundled);
         });
     });
   }
@@ -958,7 +1257,9 @@ export default class XcloudApi {
   // retries through its normal paths.
   getTitles(signal?: AbortSignal): Promise<any> {
     return new Promise((resolve, _reject) => {
-      if (signal && signal.aborted) {
+      if (this.hostRefused || (signal && signal.aborted)) {
+        // A-07: resolve([]) is this method's existing failure
+        // shape, which Cloud already treats as a load failure.
         resolve([]);
         return;
       }
@@ -1028,6 +1329,10 @@ export default class XcloudApi {
   // Get recently play games of user
   // P5-19: optional `signal` (AbortSignal), as in getTitles.
   getRecentTitles(signal?: AbortSignal): Promise<any> {
+    if (this.hostRefused) {
+      // A-07: reject, matching this method's failure contract.
+      return Promise.reject(this._hostRefusalError());
+    }
     return new Promise((resolve, reject) => {
       http
         .get(`${this.host}/v2/titles/mru?mr=25`, {

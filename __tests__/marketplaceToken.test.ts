@@ -38,8 +38,14 @@ import {NativeModules} from 'react-native';
   getKeyY: () => 'keyy',
   nextUUID: () => '00000000-0000-0000-0000-000000000001',
   getCodeChallange: () => ({}),
-  getRandomState: () => 'state',
+  // Counter-based, never constant (audit D-2): a constant state
+  // mock is the shape that hid the v6.3.28 H1 stale-redirect bug —
+  // any future state comparison in this mint flow must be able to
+  // tell two calls apart, exactly as perfProfile's harness does.
+  getRandomState: () => 'state-' + ++mockRandomStateCounter,
 };
+
+let mockRandomStateCounter = 0;
 
 // The xal module is required (not imported) so the XalManager
 // injection above lands before the module loads.

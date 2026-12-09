@@ -6,7 +6,43 @@ import axios from 'axios';
 // without erroring would otherwise leave the sign-in and token
 // requests below unsettled forever. (A per-call timeout, where
 // one exists, still wins.)
-const http = axios.create({timeout: 15000});
+// Response size is capped like utils/http.ts (audit §3.1 Info
+// residual): an oversized body fails the request instead of being
+// buffered and parsed whole on the JS thread. 10 MB is far above
+// anything these token endpoints legitimately return.
+const MAX_BODY_BYTES = 10 * 1024 * 1024;
+const http = axios.create({
+  timeout: 15000,
+  maxContentLength: MAX_BODY_BYTES,
+  maxBodyLength: MAX_BODY_BYTES,
+});
+
+// P5-09 residual: token-endpoint 429s feed the shared rate-limit
+// hint, exactly as utils/http.ts records them for the Http layer —
+// Authentication's refresh cooldown consults rateLimitWaitMs()
+// before starting another flow, and getDeviceTokenHack's retry
+// delay honours it below. A 429 can arrive as a resolved response
+// or as a rejection carrying one; both shapes are recorded. The
+// guard only matters for the mocked axios instances in tests —
+// the real instance always has interceptors.
+function noteIfRateLimited(status: unknown, headers: any): void {
+  if (status === 429) {
+    noteRateLimited(headers?.['retry-after']);
+  }
+}
+
+if (http.interceptors && http.interceptors.response) {
+  http.interceptors.response.use(
+    (res: any) => {
+      noteIfRateLimited(res?.status, res?.headers);
+      return res;
+    },
+    (error: any) => {
+      noteIfRateLimited(error?.response?.status, error?.response?.headers);
+      throw error;
+    },
+  );
+}
 
 import UserToken from '../tokens/usertoken';
 import SisuToken from '../tokens/sisutoken';
@@ -27,6 +63,8 @@ export interface StreamingTokensResult {
 
 import {getSettings} from '../store/settingStore';
 import {debugFactory} from '../utils/debug';
+import {noteRateLimited, rateLimitWaitMs} from '../utils/rateLimit';
+import {setLastAuthError} from '../utils/authError';
 
 import 'react-native-url-polyfill/auto';
 
@@ -77,11 +115,25 @@ function validateOAuthTokenData(
   return data;
 }
 
+function isParseableDateString(value: unknown): boolean {
+  return (
+    isNonEmptyString(value) && !isNaN(new Date(value as string).getTime())
+  );
+}
+
 // JWT-style responses (DeviceToken, XstsToken): the Token string is
-// the product.
+// the product. NotAfter is required too (audit A-08): both token
+// classes derive their validity from it (JwtTokenPart in
+// src/tokens/base.ts models it, and DeviceToken/XstsToken
+// getSecondsValid parse exactly this field), so a response without
+// a parseable one would read permanently invalid and be re-minted
+// on every call instead of failing once, here.
 function validateJwtTokenData(data: any, what: string): any {
   if (!data || typeof data !== 'object' || !isNonEmptyString(data.Token)) {
     throw invalidTokenError(what, 'Token');
+  }
+  if (!isParseableDateString(data.NotAfter)) {
+    throw invalidTokenError(what, 'NotAfter');
   }
   return data;
 }
@@ -111,6 +163,15 @@ function validateMsalTokenData(data: any): any {
 
 // Sisu responses wrap several JWTs; the user token inside is what
 // doXstsAuthorization consumes, so it is the required field here.
+// The remaining checks (audit A-09) validate precisely what
+// SisuToken itself reads — no more: getSecondsValid() reads all
+// three parts' NotAfter fields (a missing one reads validity 0, so
+// a malformed token persisted and re-ran the full refresh every
+// launch), and the Title/Authorization Token strings are part of
+// the same JwtTokenPart shape (src/tokens/sisutoken.ts) the
+// endpoint returns. DisplayClaims are NOT required: nothing in the
+// validity path reads them, and demanding fields beyond the
+// consumer's reads is the v6.3.22 mistake in the other direction.
 function validateSisuTokenData(data: any): any {
   if (
     !data ||
@@ -119,14 +180,61 @@ function validateSisuTokenData(data: any): any {
   ) {
     throw invalidTokenError('SisuToken', 'UserToken.Token');
   }
+  if (!isNonEmptyString(data.TitleToken?.Token)) {
+    throw invalidTokenError('SisuToken', 'TitleToken.Token');
+  }
+  if (!isNonEmptyString(data.AuthorizationToken?.Token)) {
+    throw invalidTokenError('SisuToken', 'AuthorizationToken.Token');
+  }
+  if (!isParseableDateString(data.TitleToken?.NotAfter)) {
+    throw invalidTokenError('SisuToken', 'TitleToken.NotAfter');
+  }
+  if (!isParseableDateString(data.UserToken?.NotAfter)) {
+    throw invalidTokenError('SisuToken', 'UserToken.NotAfter');
+  }
+  if (!isParseableDateString(data.AuthorizationToken?.NotAfter)) {
+    throw invalidTokenError('SisuToken', 'AuthorizationToken.NotAfter');
+  }
   return data;
 }
 
 // GSSV streaming-login responses: gsToken is what the streaming
-// session is opened with.
+// session is opened with. durationInSeconds is required too
+// (audit A-10): StreamingToken.getSecondsValid() derives the
+// token's whole validity from it (StreamingTokenData in
+// src/tokens/streamingtoken.ts models it as returned by GSSV), so
+// a missing/non-positive value would read validity 0 and re-mint
+// in a loop instead of failing once, here.
 function validateStreamingTokenData(data: any): any {
   if (!data || typeof data !== 'object' || !isNonEmptyString(data.gsToken)) {
     throw invalidTokenError('StreamingToken', 'gsToken');
+  }
+  if (
+    typeof data.durationInSeconds !== 'number' ||
+    !isFinite(data.durationInSeconds) ||
+    data.durationInSeconds <= 0
+  ) {
+    throw invalidTokenError('StreamingToken', 'durationInSeconds');
+  }
+  return data;
+}
+
+// The Sisu *authentication* reply (audit A-11): the last token
+// endpoint with no validator. Its sole consumer — the interactive
+// login prompt in Home (and the Cloud tab's sign-in button, which
+// navigates to the same URL) — uses exactly one field,
+// MsaOauthRedirect, the Microsoft OAuth URL the WebView opens.
+// Validate that field and only that field (the .22 lesson in both
+// directions): a 200 body without it (error JSON, schema drift)
+// used to be accepted as success and surfaced downstream as a
+// misleading "no network connection" alert.
+function validateSisuAuthenticationData(data: any): any {
+  if (
+    !data ||
+    typeof data !== 'object' ||
+    !isNonEmptyString(data.MsaOauthRedirect)
+  ) {
+    throw invalidTokenError('SisuAuthentication', 'MsaOauthRedirect');
   }
   return data;
 }
@@ -140,6 +248,7 @@ export default class Xal {
   _marketplaceToken: XstsToken | undefined;
   _xhomeToken: StreamingToken | undefined;
   _xcloudToken: StreamingToken | undefined;
+  _msalToken: MsalToken | undefined;
 
   // In-flight mint promises (audit P1-07): two callers arriving on
   // an empty/expired cache slot share ONE network mint instead of
@@ -148,6 +257,7 @@ export default class Xal {
   _webTokenPromise: Promise<XstsToken> | undefined;
   _marketplaceTokenPromise: Promise<XstsToken> | undefined;
   _streamingTokenPromise: Promise<StreamingTokensResult> | undefined;
+  _msalTokenPromise: Promise<MsalToken> | undefined;
 
   _app = {
     AppId: '000000004c20a908',
@@ -170,9 +280,11 @@ export default class Xal {
     this._marketplaceToken = undefined;
     this._xhomeToken = undefined;
     this._xcloudToken = undefined;
+    this._msalToken = undefined;
     this._webTokenPromise = undefined;
     this._marketplaceTokenPromise = undefined;
     this._streamingTokenPromise = undefined;
+    this._msalTokenPromise = undefined;
   }
 
   // 获取设备 token（遇 400 自动重试，最多 2 次，避免无限递归）
@@ -187,14 +299,19 @@ export default class Xal {
         .catch(error => {
           const status = error?.response?.status || error?.statuscode;
           if (status === 400 && retriesLeft > 0) {
+            // P5-09 residual: the fixed 300 ms became the floor,
+            // not the delay — when a token endpoint has recently
+            // answered 429, the retry waits out the shared
+            // Retry-After hint instead of firing into the throttle.
+            const delayMs = Math.max(300, rateLimitWaitMs());
             log.info(
-              `getDeviceToken error 400, retrying (${retriesLeft} left)...`,
+              `getDeviceToken error 400, retrying (${retriesLeft} left) after ${delayMs}ms...`,
             );
             setTimeout(() => {
               this.getDeviceTokenHack(retriesLeft - 1)
                 .then(resolve)
                 .catch(reject);
-            }, 300);
+            }, delayMs);
             return;
           }
           reject(error);
@@ -311,10 +428,14 @@ export default class Xal {
           headers,
         })
         .then(res => {
-          resolve({
-            SessionId: res.headers['x-sessionid'],
-            ...res.data,
-          });
+          try {
+            resolve({
+              SessionId: res.headers['x-sessionid'],
+              ...validateSisuAuthenticationData(res.data),
+            });
+          } catch (validationError) {
+            reject(validationError);
+          }
         })
         .catch(e => {
           log.error('[doSisuAuthentication] error:', e?.message || e);
@@ -406,7 +527,20 @@ export default class Xal {
     tokenStore.invalidate();
     // Awaited (audit P5-08): save() is async since the keychain
     // migration, and this login is only durable once it lands.
-    await tokenStore.save();
+    // Audit A-04: if BOTH stores failed, the login lives only in
+    // memory — surface that instead of reporting an unqualified
+    // success, or the next launch's missing login is undiagnosable.
+    const persisted = await tokenStore.save();
+    if (!persisted) {
+      log.error(
+        '[authenticateUserUsingCode] login could not be persisted to any store; it will not survive a restart',
+      );
+      setLastAuthError(
+        new Error(
+          'Sign-in succeeded but could not be saved to device storage; you may need to sign in again next launch',
+        ),
+      );
+    }
     return true;
   }
 
@@ -622,7 +756,23 @@ export default class Xal {
         // that must not be lost — the old refresh token is already
         // dead, so the flow continues only once the new one is
         // durable (save() itself never throws).
-        await tokenStore.save({advanceUpdateTime: false});
+        // Audit A-04: if BOTH stores failed, the rotated token
+        // lives only in memory and the durable login is already
+        // dead — surface that loudly instead of proceeding as if
+        // persisted. The flow itself continues: this session's
+        // in-memory tokens are valid, and failing the whole flow
+        // would trade a working session for a login prompt.
+        const persisted = await tokenStore.save({advanceUpdateTime: false});
+        if (!persisted) {
+          log.error(
+            '[refreshTokens] rotated refresh token could not be persisted to any store; the saved login will not survive a restart',
+          );
+          setLastAuthError(
+            new Error(
+              'Refreshed sign-in could not be saved to device storage; you may need to sign in again next launch',
+            ),
+          );
+        }
       }
       const deviceToken = await deviceTokenPromise;
       const sisuToken = await this.doSisuAuthorization(userToken, deviceToken);
@@ -634,7 +784,18 @@ export default class Xal {
         // expires_in, inflating its apparent validity by the whole
         // device/Sisu latency.
         tokenStore.setSisuToken(sisuToken);
-        await tokenStore.save();
+        const persisted = await tokenStore.save();
+        if (!persisted) {
+          // Audit A-04, same treatment as the intermediate save.
+          log.error(
+            '[refreshTokens] refreshed tokens could not be persisted to any store; the saved login will not survive a restart',
+          );
+          setLastAuthError(
+            new Error(
+              'Refreshed sign-in could not be saved to device storage; you may need to sign in again next launch',
+            ),
+          );
+        }
       }
       return {userToken, deviceToken, sisuToken};
     } catch (error: any) {
@@ -686,7 +847,83 @@ export default class Xal {
     if (!userToken) {
       throw new Error('User token missing');
     }
-    return this.exchangeRefreshTokenForXcloudTransferToken(userToken);
+
+    // Audit A-12: this exchange redeems the account's stored
+    // refresh token, and its only caller (xCloud's waitState poll)
+    // can ask once a second for minutes. It was the one mint with
+    // no cache and no single-flight — every poll redeemed the
+    // refresh token again, racing the silent flow's refreshTokens
+    // on the same stored token. Mirror the web-token pattern: a
+    // cached token is reused while it is still valid with margin
+    // (MsalToken's validity comes from the response's expires_in;
+    // a response without one reads 0 and simply never caches, as
+    // before), and concurrent callers share one in-flight mint.
+    if (this._msalToken && this._msalToken.getSecondsValid() > 60) {
+      return this._msalToken;
+    }
+    if (this._msalTokenPromise) {
+      return this._msalTokenPromise;
+    }
+    const mintPromise = this._mintMsalToken(tokenStore, userToken);
+    this._msalTokenPromise = mintPromise;
+    try {
+      return await mintPromise;
+    } finally {
+      if (this._msalTokenPromise === mintPromise) {
+        this._msalTokenPromise = undefined;
+      }
+    }
+  }
+
+  async _mintMsalToken(
+    tokenStore: TokenStore,
+    userToken: UserToken,
+  ): Promise<MsalToken> {
+    // Captured before the exchange (same discipline as
+    // refreshTokens): if the store is cleared, reloaded or
+    // re-logged-in while the exchange is in flight, the revision
+    // moves on and a rotated token from this exchange must not be
+    // persisted into the replacement store.
+    const revision = tokenStore.getRevision();
+    const redeemedRefreshToken = userToken.data.refresh_token;
+    const msalToken =
+      await this.exchangeRefreshTokenForXcloudTransferToken(userToken);
+    this._msalToken = msalToken;
+
+    // Audit A-12: if Live ID rotated the refresh token on this
+    // scope, the replacement arrives on this response — and the
+    // stored token is dead from this moment. Persist the rotation
+    // through the same revision-guarded path refreshTokens uses
+    // (set + awaited save, only while the store is unchanged and
+    // still holds the token that was redeemed), or the next launch
+    // would present the dead stored token and force a full
+    // interactive sign-in. Only the refresh token is swapped
+    // (TokenStore.updateUserRefreshToken): this scope issues no
+    // new access token, so the stored one's expiry must not move.
+    const rotatedRefreshToken = msalToken.data.refresh_token;
+    if (
+      typeof rotatedRefreshToken === 'string' &&
+      rotatedRefreshToken.length > 0 &&
+      rotatedRefreshToken !== redeemedRefreshToken &&
+      tokenStore.getRevision() === revision &&
+      tokenStore.getUserToken()?.data.refresh_token ===
+        redeemedRefreshToken &&
+      tokenStore.updateUserRefreshToken(rotatedRefreshToken)
+    ) {
+      const persisted = await tokenStore.save({advanceUpdateTime: false});
+      if (!persisted) {
+        // Audit A-04 treatment, same as refreshTokens' saves.
+        log.error(
+          '[getMsalToken] rotated refresh token could not be persisted to any store; the saved login will not survive a restart',
+        );
+        setLastAuthError(
+          new Error(
+            'Refreshed sign-in could not be saved to device storage; you may need to sign in again next launch',
+          ),
+        );
+      }
+    }
+    return msalToken;
   }
 
   async getWebToken(tokenStore: TokenStore): Promise<XstsToken> {

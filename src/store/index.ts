@@ -36,12 +36,18 @@ const reducer = (state = initialState, action: any) => {
       // not just durable storage — otherwise the old session stays
       // fully usable until the restart lands. Profile/redirect are
       // left alone (they are not session credentials).
+      // B-6: authChecked is PRESERVED, not reset. RESET_SESSION is
+      // dispatched from exactly one site (Settings logout), where a
+      // check HAS concluded — the user was signed in and chose to
+      // sign out — and the app restarts ~1 s later anyway. Resetting
+      // it hid the Cloud tab's signed-out view for that second (the
+      // view is gated on a concluded check), a flicker with no
+      // information in it: nothing about the conclusion changed.
       return {
         ...state,
         streamingTokens: initialState.streamingTokens,
         webToken: initialState.webToken,
         isLogined: initialState.isLogined,
-        authChecked: initialState.authChecked,
         authentication: initialState.authentication,
       };
     default:

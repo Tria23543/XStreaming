@@ -8,6 +8,7 @@ import {useSelector, useDispatch} from 'react-redux';
 import RNRestart from 'react-native-restart';
 import CookieManager from '@react-native-cookies/cookies';
 import {useTranslation} from 'react-i18next';
+import TokenStore from '../xal/tokenstore';
 import {clearCatalogCache} from '../store/catalogCache';
 import {clearStartupData} from '../store/startupSnapshot';
 import {clearPlanCache} from '../subscription/planCache';
@@ -33,6 +34,19 @@ function SettingsScreen({navigation}) {
 
   const [loading, setLoading] = React.useState(false);
   const dispatch = useDispatch();
+  // C-09: the logout spinner's fallback timer (see the logout
+  // handler): if RNRestart.restart() fails or is delayed, this
+  // is what stands the spinner down. Cleared on unmount so a
+  // late fire never sets state on a dead screen.
+  const restartFallbackRef = React.useRef(null);
+  React.useEffect(() => {
+    return () => {
+      if (restartFallbackRef.current) {
+        clearTimeout(restartFallbackRef.current);
+        restartFallbackRef.current = null;
+      }
+    };
+  }, []);
   // P4-16: build the metas at render time so their t() strings use
   // the current language.
   const bases = getBases();
@@ -88,7 +102,18 @@ function SettingsScreen({navigation}) {
               log.info('clearSession failed:', (e && e.message) || e);
             }
             dispatch({type: 'RESET_SESSION'});
-            authentication?._tokenStore?.clear();
+            // B-1: the durable token clear must not depend on
+            // the redux Authentication instance existing — it is
+            // the one step logout cannot afford to skip silently.
+            // The instance's own store stays the primary path
+            // (identical to before); only when it is absent (or
+            // carries no store) is a store constructed directly
+            // for the clear. TokenStore's constructor is
+            // argument-free (see Authentication.ts), and clear()
+            // wipes the Keychain + both MMKV copies.
+            const tokenStore =
+              authentication?._tokenStore ?? new TokenStore();
+            tokenStore.clear();
             // The catalog cache carries this account's entitlement
             // flags; a different account signing in next must not
             // inherit them.
@@ -107,6 +132,17 @@ function SettingsScreen({navigation}) {
             setTimeout(() => {
               RNRestart.restart();
             }, 1000);
+            // C-09: if the restart fails or is delayed, the
+            // spinner above would otherwise sit forever — the
+            // logout itself has already completed by then, so
+            // after 3 s the spinner stands down and the (now
+            // signed-out) screen is usable again. A restart that
+            // does land unmounts the screen and the unmount
+            // cleanup clears this timer.
+            restartFallbackRef.current = setTimeout(() => {
+              restartFallbackRef.current = null;
+              setLoading(false);
+            }, 3000);
           },
         },
       ]);

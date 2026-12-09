@@ -23,6 +23,25 @@
 // mount/render overhead and inflate several-fold when the full
 // suite runs suites in parallel workers, so they are a relative
 // measure between profile runs, not an invariant.
+//
+// D-1 de-flake (audit v6.3.28): the depth used to be DERIVED from
+// the recorded wall-clock start/end stamps (a request counted as
+// a successor of every request that had ended before it started,
+// 3 ms tolerance). Under parallel-suite CPU load, timer jitter
+// stretched past the simulated latency, parallel rounds stopped
+// overlapping on the clock, and the derived depth inflated — the
+// suite failed on correct code (observed twice in the audit,
+// twice more in the fix pass). Depth is now recorded CAUSALLY by
+// the transport itself: a request's depth is 1 + the deepest
+// request that had COMPLETED when it started. App code can only
+// issue a successor after its predecessor's promise resolves, and
+// parallel calls are issued before either completes, so the
+// recorded depth is a property of the request graph, not of the
+// machine's load. Completion checks elsewhere in the suite use
+// the transport's `completed` flag for the same reason. The one
+// deliberately time-based scenario is O (the 10 s token grace is
+// itself a wall-clock product behaviour); its bounds are wide
+// and it passed reliably throughout.
 
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -41,7 +60,20 @@ function expectPresent(present: boolean, label: string) {
 // may close over it; every scenario re-seeds it)
 // ------------------------------------------------------------------
 
-type ReqEntry = {method: string; url: string; start: number; end: number};
+type ReqEntry = {
+  method: string;
+  url: string;
+  start: number;
+  end: number;
+  // D-1: completion as an EVENT, not a wall-clock inference
+  // (end > start) — set at the exact point the fake transport
+  // resolves/rejects the request.
+  completed: boolean;
+  // D-1: causal depth recorded by the transport at start time:
+  // 1 + the deepest already-completed request's depth (see the
+  // header comment). Immune to timer jitter under load.
+  depth: number;
+};
 
 const mockTransport = {
   latencyMs: 40,
@@ -55,17 +87,49 @@ const mockTransport = {
   // call (the one that produces the sign-in redirect) fails,
   // so Home's login prompt cannot store a redirect.
   failSisuAuthenticate: false,
+  // D-1 (second flake found in the acceptance runs): while
+  // armed, the OAuth refresh round never answers, so a silent
+  // check CANNOT conclude — scenarios whose first observation
+  // must precede the conclusion (I, K) arm this and release it
+  // once the observation is made, making the ordering a property
+  // of the test, not of how long the mount act happened to take
+  // on a loaded machine.
+  hangOauth: false,
+  // D-1: while armed, NO request answers — scenarios asserting
+  // "zero completed rounds at first paint" (F, J) arm this so
+  // the count cannot be raced by a slow mount/navigation act.
+  hangAll: false,
   log: [] as ReqEntry[],
+  // D-1: the deepest depth among requests that have completed so
+  // far in this scenario — the causal clock the depth recording
+  // below reads. Reset with the log.
+  maxCompletedDepth: 0,
   reset() {
     this.log = [];
+    this.maxCompletedDepth = 0;
     this.failOauth = false;
     this.hangXcloudMint = false;
     this.failSisuAuthenticate = false;
+    this.hangOauth = false;
+    this.hangAll = false;
   },
   async handle(method: string, url: string, body?: any) {
     const start = Date.now();
-    const entry: ReqEntry = {method, url, start, end: start};
+    const entry: ReqEntry = {
+      method,
+      url,
+      start,
+      end: start,
+      completed: false,
+      depth: this.maxCompletedDepth + 1,
+    };
     this.log.push(entry);
+    while (this.hangAll) {
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    while (this.hangOauth && url.includes('oauth20_token.srf')) {
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
     while (
       this.hangXcloudMint &&
       (url.includes('xgpuweb.gssv-play-prod') ||
@@ -75,6 +139,10 @@ const mockTransport = {
     }
     await new Promise(resolve => setTimeout(resolve, this.latencyMs));
     entry.end = Date.now();
+    entry.completed = true;
+    if (entry.depth > this.maxCompletedDepth) {
+      this.maxCompletedDepth = entry.depth;
+    }
     if (this.failOauth && url.includes('oauth20_token.srf')) {
       // Scenario E: the stored refresh token has been revoked —
       // Microsoft answers the refresh with a 400 invalid_grant.
@@ -97,6 +165,22 @@ const mockTransport = {
 };
 
 let mockKeychainBlob: string | null = null;
+
+// A-02 scenario arm: every Keychain read throws, as it does on a
+// device whose keychain is not yet available (e.g. before the
+// first unlock after a reboot). Set per scenario by
+// startScenario's failKeychainRead option; a scenario may also
+// clear it mid-run to model the store becoming readable.
+let mockKeychainReadFails = false;
+
+// B-3 scenario arm: whether the mocked XSTS mint puts an owner
+// identity (uhs/gamertag) in the web token's claims. The
+// ownerless variant still carries a claims entry — a token with
+// NO DisplayClaims at all cannot even build WebApi's auth header
+// (getClaims throws), which is a different, louder failure; B-3
+// is about the token that works but identifies nobody, which is
+// what catalogOwnerOf reads as null.
+let mockTokenClaims = true;
 
 const mockNetInfoListeners: Array<(state: any) => void> = [];
 
@@ -168,6 +252,11 @@ function mockRoute(url: string, body?: any): any {
     };
   }
   if (url === 'https://xsts.auth.xboxlive.com/xsts/authorize') {
+    if (!mockTokenClaims) {
+      const ownerless: any = jwtPart('xsts-token', false);
+      ownerless.DisplayClaims = {xui: [{}]};
+      return ownerless;
+    }
     return jwtPart('xsts-token', true);
   }
   if (url.includes('xhome.gssv-play-prod.xboxlive.com/v2/login/user')) {
@@ -324,11 +413,14 @@ jest.mock('react-native-keychain', () => ({
   },
   SECURITY_LEVEL: {ANY: 'ANY', SECURE_SOFTWARE: 'SECURE_SOFTWARE'},
   setGenericPassword: jest.fn(async () => ({service: 'mock'})),
-  getGenericPassword: jest.fn(async () =>
-    mockKeychainBlob
+  getGenericPassword: jest.fn(async () => {
+    if (mockKeychainReadFails) {
+      throw new Error('keychain read failed (mock A-02 arm)');
+    }
+    return mockKeychainBlob
       ? {username: 'xstreaming', password: mockKeychainBlob}
-      : false,
-  ),
+      : false;
+  }),
   resetGenericPassword: jest.fn(async () => true),
   getSupportedBiometryType: jest.fn(async () => null),
 }));
@@ -666,12 +758,20 @@ async function startScenario(opts: {
   noSession?: boolean; // v6.3.28: nothing in the keychain at all
   hangXcloudMint?: boolean; // v6.3.28: the xcloud mint never answers
   failSisuAuthenticate?: boolean; // v6.3.28: no redirect can be stored
+  failKeychainRead?: boolean; // A-02: every Keychain read throws
+  ownerlessWebToken?: boolean; // B-3: the web token carries no claims
+  hangOauth?: boolean; // D-1: the refresh round never answers until released
+  hangAll?: boolean; // D-1: no request answers until released
 }): Promise<Ctx> {
   jest.resetModules();
   mockTransport.reset();
   mockTransport.latencyMs = opts.latencyMs ?? 40;
   mockTransport.hangXcloudMint = !!opts.hangXcloudMint;
   mockTransport.failSisuAuthenticate = !!opts.failSisuAuthenticate;
+  mockTransport.hangOauth = !!opts.hangOauth;
+  mockTransport.hangAll = !!opts.hangAll;
+  mockKeychainReadFails = !!opts.failKeychainRead;
+  mockTokenClaims = !opts.ownerlessWebToken;
   mockClaimsUhs = opts.claimsUhs ?? UHS;
   if (opts.noSession) {
     mockKeychainBlob = null;
@@ -818,11 +918,14 @@ function findPressableWithText(scope: any, text: string): any {
 }
 
 // Poll (inside act) until findFn() is true; returns the elapsed
-// wall clock since t0.
+// wall clock since t0 (logged by callers, never asserted — D-1).
+// The default bound is generous on purpose: it is a hang guard,
+// not a performance assertion, and must not become the flake it
+// replaces when the full suite runs under parallel load.
 async function pollUntil(
   ctx: Ctx,
   findFn: () => boolean,
-  timeoutMs = 15000,
+  timeoutMs = 30000,
 ): Promise<number> {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
@@ -838,26 +941,18 @@ async function pollUntil(
   }
 }
 
-// Longest chain of requests in which each request starts only
-// after its predecessor ended (3 ms tolerance for timer jitter):
-// the number of serial network rounds before the last of them
-// could finish.
+// The number of serial network rounds on the critical path: the
+// deepest causal depth the transport recorded (see ReqEntry.depth
+// and the header comment). D-1: this used to be re-derived from
+// wall-clock start/end stamps with a 3 ms tolerance, which
+// inflated under load and failed on correct code; the recorded
+// depth is a property of the request graph alone.
 function criticalDepth(log: ReqEntry[]): number {
-  const sorted = [...log].sort((a, b) => a.start - b.start);
-  const depth = new Map<ReqEntry, number>();
   let max = 0;
-  for (const r of sorted) {
-    let d = 1;
-    for (const q of sorted) {
-      if (q === r) {
-        break;
-      }
-      if (q.end <= r.start + 3) {
-        d = Math.max(d, (depth.get(q) || 1) + 1);
-      }
+  for (const r of log) {
+    if (r.depth > max) {
+      max = r.depth;
     }
-    depth.set(r, d);
-    max = Math.max(max, d);
   }
   return max;
 }
@@ -909,7 +1004,7 @@ function tabNavOf(ctx: Ctx): any {
 // ------------------------------------------------------------------
 
 describe('Performance profile (v6.3.26)', () => {
-  jest.setTimeout(60000);
+  jest.setTimeout(180000);
 
   it('A1: cold start, tokens fresh (<1h) -> Consoles content', async () => {
     const ctx = await startScenario({tokenUpdateTime: Date.now()});
@@ -1033,7 +1128,7 @@ describe('Performance profile (v6.3.26)', () => {
             .filter((b: any) => b.props.icon === 'menu').length === 1
         );
       },
-      20000,
+      30000,
     );
     const stream = ctx.root.findByType(StreamScreen);
     const menuButton = stream
@@ -1055,11 +1150,18 @@ describe('Performance profile (v6.3.26)', () => {
     await pollUntil(
       ctx,
       () => stackNav.getState().routes.map((r: any) => r.name).join() === 'Main',
-      20000,
+      30000,
     );
 
-    // Sample the whole refresh window: the already-loaded console
-    // list must never blank out from under the user.
+    // D-1: wait (condition-based) for the refresh request to be
+    // ISSUED — a request counter, not a fixed window — then sample
+    // the refresh window: the already-loaded console list must
+    // never blank out from under the user while it runs.
+    await pollUntil(
+      ctx,
+      () => countRequests('xccs.xboxlive.com', logAtExit) > 0,
+      30000,
+    );
     let alwaysPresent = true;
     const sampleUntil = Date.now() + 600;
     while (Date.now() < sampleUntil) {
@@ -1211,7 +1313,7 @@ describe('Performance profile (v6.3.26)', () => {
 // ------------------------------------------------------------------
 
 describe('Startup snapshot (v6.3.27)', () => {
-  jest.setTimeout(60000);
+  jest.setTimeout(180000);
 
   it('F: cold start with snapshot -> content paints before any network round completes', async () => {
     const ctx = await startScenario({
@@ -1219,12 +1321,18 @@ describe('Startup snapshot (v6.3.27)', () => {
       latencyMs: 1000,
       seedMarkerOwner: UHS,
       seedSnapshotOwner: UHS,
+      // D-1: no round CAN complete until the paint is observed —
+      // the zero-completed-rounds assertion below is then a
+      // property of the setup, not of mount-act timing.
+      hangAll: true,
     });
-    // Far less than one 1000 ms round: whatever is on screen now
-    // was painted locally.
-    await ctx.TestRenderer.act(async () => {
-      await sleep(80);
-    });
+    // D-1: condition-based, not a fixed 80 ms sleep — poll for
+    // the snapshot's first paint and read the completed-round
+    // count at that moment. A round costs 1000 ms of simulated
+    // latency, so first paint precedes any completion unless the
+    // polling itself is starved for a full second; the count is
+    // read off the transport's completion events, not the clock.
+    await pollUntil(ctx, () => findText(ctx.root, 'Snapshot Console'), 30000);
     expectPresent(
       findText(ctx.root, 'Snapshot Console'),
       'F snapshot console painted at first paint',
@@ -1233,17 +1341,17 @@ describe('Startup snapshot (v6.3.27)', () => {
       !findText(ctx.root, 'Checking login status...'),
       'F login-check overlay absent over snapshot content',
     );
-    const completedRounds = mockTransport.log.filter(
-      e => e.end > e.start,
-    ).length;
+    const completedRounds = mockTransport.log.filter(e => e.completed).length;
     expectAtMost(
       completedRounds,
       0,
       'F completed network rounds before first content',
     );
-    // Fresh data still lands in the background and replaces the
-    // snapshot — and becomes the new persisted snapshot.
-    await pollUntil(ctx, () => findText(ctx.root, 'Test Console'), 20000);
+    // Release the transport: fresh data still lands in the
+    // background and replaces the snapshot — and becomes the new
+    // persisted snapshot.
+    mockTransport.hangAll = false;
+    await pollUntil(ctx, () => findText(ctx.root, 'Test Console'));
     expectPresent(
       !findText(ctx.root, 'Snapshot Console'),
       'F snapshot replaced by fresh data',
@@ -1264,7 +1372,10 @@ describe('Startup snapshot (v6.3.27)', () => {
       seedSnapshotOwner: UHS,
     });
     let snapshotSeen = false;
-    const deadline = Date.now() + 12000;
+    // D-1: the deadline is only a hang guard (it feeds no
+    // assertion — the assertions are the end state and the
+    // never-seen flag), so it is sized for loaded machines.
+    const deadline = Date.now() + 30000;
     while (!findText(ctx.root, 'Test Console') && Date.now() < deadline) {
       await ctx.TestRenderer.act(async () => {
         await sleep(10);
@@ -1288,10 +1399,17 @@ describe('Startup snapshot (v6.3.27)', () => {
       seedMarkerOwner: 'OLD-UHS',
       seedSnapshotOwner: 'OLD-UHS',
       claimsUhs: 'NEW-UHS',
+      // D-1: the flow's completion is held at the xcloud mint
+      // until the snapshot paint is observed, so "paints first"
+      // is deterministic at any machine speed (same race class
+      // as K).
+      hangXcloudMint: true,
     });
     // The OLD account's snapshot paints first — at mount it IS
     // the stored session, per the marker's attestation...
     await pollUntil(ctx, () => findText(ctx.root, 'Snapshot Console'));
+    // Release the mint: the completion can now land.
+    mockTransport.hangXcloudMint = false;
     // ...then the completion for NEW-UHS drops it BEFORE the
     // fresh fetch lands: the drop is pinned by ordering, not just
     // by the end state (a fetch-replaces-it implementation would
@@ -1354,11 +1472,16 @@ describe('Startup snapshot (v6.3.27)', () => {
       seedMarkerOwner: UHS,
       seedSnapshotOwner: UHS,
       expiredSession: true,
+      // D-1: the refresh cannot conclude until released below,
+      // so "the snapshot paints first" holds at any machine speed.
+      hangOauth: true,
     });
     const RN = require('react-native');
     jest.spyOn(RN.Alert, 'alert').mockImplementation(() => {});
     // The snapshot paints first — the failure is not known yet.
     await pollUntil(ctx, () => findText(ctx.root, 'Snapshot Console'));
+    // Release the refresh: it now fails (revoked token).
+    mockTransport.hangOauth = false;
     const findNoConsoles = () =>
       ctx.root.findAll(
         (n: any) =>
@@ -1389,22 +1512,24 @@ describe('Startup snapshot (v6.3.27)', () => {
       latencyMs: 1000,
       seedMarkerOwner: UHS,
       seedStaleCatalog: true,
+      // D-1: as in F — no round can complete before the paint is
+      // observed, so the zero-rounds assertion is structural.
+      hangAll: true,
     });
     // Open the Xcloud tab immediately at cold start — the state
     // in Glenda's second screenshot.
     await ctx.TestRenderer.act(async () => {
       tabNavOf(ctx).navigate('Cloud');
     });
-    await ctx.TestRenderer.act(async () => {
-      await sleep(60);
-    });
+    // D-1: condition-based (was a fixed 60 ms sleep) — poll for
+    // the cached paint, then read the completed-round count off
+    // the transport's completion events at that moment.
+    await pollUntil(ctx, () => findText(ctx.root, 'Cached Game 0001'), 30000);
     expectPresent(
       findText(ctx.root, 'Cached Game 0001'),
       'J cached catalogue painted pre-token',
     );
-    const completedRounds = mockTransport.log.filter(
-      e => e.end > e.start,
-    ).length;
+    const completedRounds = mockTransport.log.filter(e => e.completed).length;
     expectAtMost(
       completedRounds,
       0,
@@ -1416,14 +1541,12 @@ describe('Startup snapshot (v6.3.27)', () => {
       !findText(ctx.root, 'No active Game Pass plan'),
       'J banner absent until the live emerald check resolves',
     );
-    await pollUntil(
-      ctx,
-      () => findText(ctx.root, 'No active Game Pass plan'),
-      25000,
-    );
+    // Release the transport: the live chain now runs.
+    mockTransport.hangAll = false;
+    await pollUntil(ctx, () => findText(ctx.root, 'No active Game Pass plan'));
     // The stale cache triggers background revalidation once the
     // token exists (the TTL still governs the refresh decision).
-    await pollUntil(ctx, () => countRequests('/v2/titles') > 0, 25000);
+    await pollUntil(ctx, () => countRequests('/v2/titles') > 0);
     printTimeline(ctx, 'J Xcloud stale-cache pre-token paint');
     await endScenario(ctx);
   });
@@ -1435,6 +1558,15 @@ describe('Startup snapshot (v6.3.27)', () => {
       seedMarkerOwner: UHS,
       seedCatalog: true,
       expiredSession: true,
+      // D-1 (the acceptance-run flake): the refresh round is
+      // held until the serve below is observed. Without the hold,
+      // a slow mount act on a loaded machine lets the whole check
+      // conclude BEFORE the tab is even opened — authChecked is
+      // already true at Cloud's mount, the pre-token window is
+      // closed, the serve never happens, and the first poll waits
+      // forever on correct code. With the hold, the ordering
+      // (serve first, conclusion second) is deterministic.
+      hangOauth: true,
     });
     const RN = require('react-native');
     jest.spyOn(RN.Alert, 'alert').mockImplementation(() => {});
@@ -1444,14 +1576,15 @@ describe('Startup snapshot (v6.3.27)', () => {
       tabNavOf(ctx).navigate('Cloud');
     });
     await pollUntil(ctx, () => findText(ctx.root, 'Cached Game 0001'));
-    // The revoked refresh fails -> the concluded check (SET_LOGIN
-    // false + authChecked) retracts the serve: the catalogue must
-    // go, even though no token ever arrives to trigger the
-    // foreign-owner drop.
+    // Release the held refresh: it fails (revoked token) -> the
+    // concluded check (SET_LOGIN false + authChecked) retracts
+    // the serve: the catalogue must go, even though no token ever
+    // arrives to trigger the foreign-owner drop.
+    mockTransport.hangOauth = false;
     await pollUntil(
       ctx,
       () => !findText(ctx.root, 'Cached Game 0001'),
-      20000,
+      30000,
     );
     expectPresent(
       !findText(ctx.root, 'Cached Game 0001'),
@@ -1471,7 +1604,7 @@ describe('Startup snapshot (v6.3.27)', () => {
           ctx.root,
           'You are not signed in. Sign in to browse the cloud game library and start playing.',
         ),
-      25000,
+      30000,
     );
     expectPresent(
       findText(
@@ -1508,12 +1641,12 @@ describe('Startup snapshot (v6.3.27)', () => {
     // mount-only, so any appearance after the mint is the
     // token-gated serve by construction.)
     let seenPreToken = false;
-    const deadline = Date.now() + 25000;
+    const deadline = Date.now() + 30000;
     const tokenMinted = () =>
       mockTransport.log.some(
         e =>
           e.url.includes('xgpuweb.gssv-play-prod.xboxlive.com') &&
-          e.end > e.start,
+          e.completed,
       );
     while (!tokenMinted()) {
       if (Date.now() > deadline) {
@@ -1540,11 +1673,7 @@ describe('Startup snapshot (v6.3.27)', () => {
     expect(seenPreToken).toBe(false);
     // Once the real token lands, the token-gated serve (owner
     // matches the token) puts the same cache on screen as before.
-    await pollUntil(
-      ctx,
-      () => findText(ctx.root, 'Cached Game 0001'),
-      20000,
-    );
+    await pollUntil(ctx, () => findText(ctx.root, 'Cached Game 0001'));
     expectPresent(
       findText(ctx.root, 'Cached Game 0001'),
       'K2 token-gated serve still serves the matching cache',
@@ -1572,9 +1701,9 @@ describe('Startup snapshot (v6.3.27)', () => {
       mockTransport.log.some(
         e =>
           e.url.includes('xgpuweb.gssv-play-prod.xboxlive.com') &&
-          e.end > e.start,
+          e.completed,
       );
-    await pollUntil(ctx, tokenMinted, 20000);
+    await pollUntil(ctx, tokenMinted);
     for (let i = 0; i < 6; i++) {
       await ctx.TestRenderer.act(async () => {
         await sleep(50);
@@ -1590,7 +1719,10 @@ describe('Startup snapshot (v6.3.27)', () => {
     // The B1 drop must NOT fire: the catalogue on screen belongs
     // to the token-gated path now, and a transient failure later
     // in a healthy session never retracted it before v6.3.27.
-    const flipAt = Date.now();
+    // D-1: the doomed-refresh wait below keys on the transport
+    // LOG INDEX at the flip, not a wall-clock stamp — requests are
+    // counted, not timed.
+    const flipIndex = mockTransport.log.length;
     mockTransport.failOauth = true;
     mockKeychainBlob = buildExpiredTokenBlob();
     await ctx.TestRenderer.act(async () => {
@@ -1604,16 +1736,10 @@ describe('Startup snapshot (v6.3.27)', () => {
     });
     // Wait for the doomed refresh round to complete, then sample:
     // the title must remain on screen throughout.
-    await pollUntil(
-      ctx,
-      () =>
-        mockTransport.log.some(
-          e =>
-            e.url.includes('oauth20_token.srf') &&
-            e.start >= flipAt &&
-            e.end > e.start,
-        ),
-      20000,
+    await pollUntil(ctx, () =>
+      mockTransport.log
+        .slice(flipIndex)
+        .some(e => e.url.includes('oauth20_token.srf') && e.completed),
     );
     let stayedUp = true;
     for (let i = 0; i < 12; i++) {
@@ -1661,7 +1787,7 @@ const SIGNED_OUT_TEXT =
 const XGPU_TEXT_PREFIX = 'You have not activated XGPU';
 
 describe('Cloud sign-in states (v6.3.28)', () => {
-  jest.setTimeout(90000);
+  jest.setTimeout(180000);
 
   it('M: no stored session -> Cloud shows the signed-out view (not NoXGP), and its Login button reaches the login flow', async () => {
     const ctx = await startScenario({
@@ -1671,18 +1797,23 @@ describe('Cloud sign-in states (v6.3.28)', () => {
     });
     const RN = require('react-native');
     jest.spyOn(RN.Alert, 'alert').mockImplementation(() => {});
-    const navAt = Date.now();
     await ctx.TestRenderer.act(async () => {
       tabNavOf(ctx).navigate('Cloud');
     });
-    // The check concludes quickly (no tokens -> no network
-    // rounds on the check itself), and the signed-out view must
-    // appear WITHOUT waiting out the 10 s token grace: no token
-    // can arrive from a concluded check. The 8 s bound sits
-    // strictly inside the grace, so passing it cannot be the
-    // grace path firing.
-    await pollUntil(ctx, () => findText(ctx.root, SIGNED_OUT_TEXT), 8000);
-    expect(Date.now() - navAt).toBeLessThan(8000);
+    // The signed-out view must appear WITHOUT the 10 s token
+    // grace expiring: no token can arrive from a concluded check.
+    // D-1: this was a wall-clock assertion (view within 8 s of
+    // navigating, the 8 s bound sitting inside the grace) — the
+    // first perfProfile assertion to flake under load, since a
+    // starved worker can take longer than the bound on correct
+    // code. The structural proof is stronger and load-proof: the
+    // signed-out view renders ONLY from a concluded check
+    // (authChecked), while the grace path renders the NoXGP view
+    // instead — so the view's presence together with NoXGP's
+    // absence (asserted below) already proves the grace path did
+    // not produce what is on screen, at any machine speed. The
+    // poll bound is a hang guard only.
+    await pollUntil(ctx, () => findText(ctx.root, SIGNED_OUT_TEXT), 30000);
     expectPresent(
       findText(ctx.root, SIGNED_OUT_TEXT),
       'M signed-out view shown for a concluded signed-out state',
@@ -1705,7 +1836,7 @@ describe('Cloud sign-in states (v6.3.28)', () => {
     await pollUntil(
       ctx,
       () => ctx.root.findAllByType(LoginScreen).length > 0,
-      10000,
+      30000,
     );
     expectPresent(
       ctx.root.findAllByType(LoginScreen).length > 0,
@@ -1800,9 +1931,9 @@ describe('Cloud sign-in states (v6.3.28)', () => {
         mockTransport.log.some(
           e =>
             e.url === 'https://sisu.xboxlive.com/authenticate' &&
-            e.end > e.start,
+            e.completed,
         ),
-      20000,
+      30000,
     );
     expect(store.getState().isLogined).toBe(false);
     expect(store.getState().redirect).toBeNull();
@@ -1831,7 +1962,7 @@ describe('Cloud sign-in states (v6.3.28)', () => {
       () =>
         !!store.getState().redirect &&
         ctx.root.findAllByType(LoginScreen).length > 0,
-      20000,
+      30000,
     );
     const fetchedState = store.getState().redirect.state;
     expect(typeof fetchedState).toBe('string');
@@ -1867,6 +1998,149 @@ describe('Cloud sign-in states (v6.3.28)', () => {
       'P signed-out view gone after the completed sign-in',
     );
     printTimeline(ctx, 'P Cloud fetch -> Home redemption');
+    await endScenario(ctx);
+  });
+});
+
+// ------------------------------------------------------------------
+// Pages/state pass (audit A-02 + B-3): the two Home completion /
+// conclusion edges the .28 state machine did not cover.
+//   Q pins B-3: a check that CONCLUDES signed-in whose web token
+//     carries no owner identity must drop the previous account's
+//     snapshot (fail-closed), like the owner-mismatch drop —
+//     before this fix the owner gate simply never fired and the
+//     snapshot (and its persisted copy) survived.
+//   R pins A-02: a Keychain READ failure at launch is an UNKNOWN
+//     session, not a signed-out one — Home shows a retry-able
+//     error, no SET_LOGIN conclusion is recorded (the Cloud tab
+//     must not reach its signed-out view), and Retry recovers
+//     the stored session once the store reads again.
+// ------------------------------------------------------------------
+
+describe('Pages/state pass (A-02, B-3)', () => {
+  jest.setTimeout(180000);
+
+  it('Q: auth completes with an ownerless web token -> the stored snapshot is dropped (B-3)', async () => {
+    const ctx = await startScenario({
+      tokenUpdateTime: Date.now(),
+      latencyMs: 200,
+      seedMarkerOwner: UHS,
+      seedSnapshotOwner: UHS,
+      ownerlessWebToken: true,
+      // D-1: as in G2 — the completion is held at the xcloud mint
+      // until the snapshot paint is observed.
+      hangXcloudMint: true,
+    });
+    const RN = require('react-native');
+    jest.spyOn(RN.Alert, 'alert').mockImplementation(() => {});
+    // The stored account's snapshot paints first — at mount it
+    // IS the stored session, per the marker's attestation...
+    await pollUntil(ctx, () => findText(ctx.root, 'Snapshot Console'));
+    // Release the mint: the ownerless completion can now land.
+    mockTransport.hangXcloudMint = false;
+    // ...then the completion lands with a web token that has no
+    // owner claims at all: nothing can prove the snapshot belongs
+    // to this session, so it drops — pinned, as in G2, by the
+    // persisted end state: no snapshot may remain on disk for
+    // the next cold start either.
+    await pollUntil(ctx, () => findText(ctx.root, 'Test Console'), 30000);
+    expectPresent(
+      findText(ctx.root, 'Test Console'),
+      'Q fresh consoles land after the ownerless completion',
+    );
+    expectPresent(
+      !findText(ctx.root, 'Snapshot Console'),
+      'Q snapshot console gone',
+    );
+    const snap =
+      require('../src/store/startupSnapshot').loadStartupSnapshot();
+    expect(snap).toBeNull();
+    printTimeline(ctx, 'Q ownerless completion drops the snapshot');
+    await endScenario(ctx);
+  });
+
+  it('R: keychain read failure at launch -> retry-able error, no signed-out conclusion; Retry recovers (A-02)', async () => {
+    const ctx = await startScenario({
+      tokenUpdateTime: Date.now(),
+      latencyMs: 60,
+      failKeychainRead: true,
+    });
+    const RN = require('react-native');
+    const alertCalls: any[] = [];
+    jest
+      .spyOn(RN.Alert, 'alert')
+      .mockImplementation((...args: any[]) => {
+        alertCalls.push(args);
+      });
+    const retryButtonOf = () =>
+      alertCalls
+        .map(a => (a[2] || []).find((b: any) => b && b.text === 'Retry'))
+        .find(b => !!b);
+    // The launch check itself concludes during startScenario —
+    // before the spy above exists — so drive a SECOND check with
+    // a connectivity flap (scenario L's recipe): Home's effect
+    // re-runs on the connectivity change and re-checks. The
+    // store still cannot be read: the second check must produce
+    // the same retry-able state, now captured.
+    await ctx.TestRenderer.act(async () => {
+      mockNetInfoListeners.forEach(cb => cb({isConnected: false}));
+    });
+    await ctx.TestRenderer.act(async () => {
+      await sleep(30);
+    });
+    await ctx.TestRenderer.act(async () => {
+      mockNetInfoListeners.forEach(cb => cb({isConnected: true}));
+    });
+    // The check concludes false (no tokens could be loaded), but
+    // the store's read FAILED: Home must offer a retry, not the
+    // login prompt.
+    await pollUntil(ctx, () => !!retryButtonOf(), 30000);
+    expectPresent(
+      !!retryButtonOf(),
+      'R retry offered for the unreadable secure store',
+    );
+    expectPresent(
+      !alertCalls.some(
+        a =>
+          a[1] ===
+          'Login has expired or not logged in, please log in again',
+      ),
+      'R login prompt NOT shown for an unknown session state',
+    );
+    // And no signed-out conclusion was recorded: authChecked
+    // stays false, so the Cloud tab cannot present its
+    // signed-out view for a session that was never read.
+    const store = require('../src/store').default;
+    expect(store.getState().authChecked).toBe(false);
+    await ctx.TestRenderer.act(async () => {
+      tabNavOf(ctx).navigate('Cloud');
+    });
+    await ctx.TestRenderer.act(async () => {
+      await sleep(300);
+    });
+    expectPresent(
+      !findText(ctx.root, SIGNED_OUT_TEXT),
+      'R Cloud signed-out view absent — no check concluded',
+    );
+    expect(store.getState().authChecked).toBe(false);
+    // The store becomes readable (device unlocked): pressing
+    // Retry re-runs the check and the stored session loads.
+    mockKeychainReadFails = false;
+    const retry = retryButtonOf();
+    await ctx.TestRenderer.act(async () => {
+      retry.onPress();
+    });
+    await pollUntil(ctx, () => store.getState().isLogined === true, 30000);
+    expectPresent(
+      store.getState().isLogined === true,
+      'R session recovered by the retry',
+    );
+    await pollUntil(ctx, () => findText(ctx.root, 'Test Console'), 30000);
+    expectPresent(
+      findText(ctx.root, 'Test Console'),
+      'R consoles load after the recovered check',
+    );
+    printTimeline(ctx, 'R secure-read failure -> retry -> session');
     await endScenario(ctx);
   });
 });

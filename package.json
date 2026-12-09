@@ -1,6 +1,6 @@
 {
   "name": "xstreaming",
-  "version": "6.3.28",
+  "version": "6.3.29",
   "private": true,
   "scripts": {
     "ios": "react-native run-ios",
@@ -21,7 +21,6 @@
     "deepmerge": "^4.3.1",
     "i18next": "^26.3.4",
     "ip-address": "^10.7.7",
-    "moment": "^2.30.1",
     "react": "19.1.4",
     "react-i18next": "^16.6.6",
     "react-native": "0.81.6",

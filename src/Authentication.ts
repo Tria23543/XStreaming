@@ -1,5 +1,6 @@
 import Xal from './xal';
 import TokenStore from './xal/tokenstore';
+import { whenPinningReady } from './security/pinning';
 import { debugFactory } from './utils/debug';
 import {
   setLastAuthError,
@@ -255,6 +256,19 @@ export default class Authentication {
             }
           }
 
+          // Audit A-05 (remainder): gate the flow's first API
+          // call on certificate-pinning initialisation. index.js
+          // starts initPinning() fire-and-forget at launch, so a
+          // check that begins immediately could otherwise issue
+          // its first requests before the pin latch lands and run
+          // them unpinned. whenPinningReady() settles with the
+          // shared init attempt's outcome; the value is NOT acted
+          // on here — pinning could not be enabled (native module
+          // unavailable) must never block sign-in, and the pinning
+          // layer itself kills any request that fails a pin. The
+          // catch is belt-and-braces for the same rule: a rejected
+          // gate must not turn into a failed check.
+          await whenPinningReady().catch(() => false);
           // Resolve from the silent flow's actual outcome (via
           // _notifyCompleted/_notifyFailed, which also clear
           // _inflightCheck), not before it is known.
