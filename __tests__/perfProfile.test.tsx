@@ -75,11 +75,18 @@ const mockNetInfoListeners: Array<(state: any) => void> = [];
 const FUTURE = () => new Date(Date.now() + 2 * 3600 * 1000).toISOString();
 const UHS = 'UHS1';
 
+// v6.3.27: the owner identity the mocked Microsoft endpoints put
+// in their token claims. Scenario G2 mints for a DIFFERENT account
+// than the seeded snapshot to drive the account-switch drop.
+let mockClaimsUhs = UHS;
+
 function jwtPart(token: string, withClaims: boolean) {
   return {
     Token: token,
     NotAfter: FUTURE(),
-    ...(withClaims ? {DisplayClaims: {xui: [{uhs: UHS, gtg: 'PerfTester'}]}} : {}),
+    ...(withClaims
+      ? {DisplayClaims: {xui: [{uhs: mockClaimsUhs, gtg: 'PerfTester'}]}}
+      : {}),
   };
 }
 
@@ -613,11 +620,23 @@ async function startScenario(opts: {
   tokenUpdateTime: number;
   latencyMs?: number;
   seedCatalog?: boolean;
+  // v6.3.27 options:
+  seedStaleCatalog?: boolean; // catalog cache aged past its 6 h TTL
+  seedMarkerOwner?: string; // session marker for this owner
+  seedSnapshotOwner?: string; // startup snapshot for this owner
+  expiredSession?: boolean; // expired blob + revoked refresh token
+  claimsUhs?: string; // owner the mocked token mints carry
 }): Promise<Ctx> {
   jest.resetModules();
   mockTransport.reset();
   mockTransport.latencyMs = opts.latencyMs ?? 40;
-  mockKeychainBlob = buildTokenBlob(opts.tokenUpdateTime);
+  mockClaimsUhs = opts.claimsUhs ?? UHS;
+  if (opts.expiredSession) {
+    mockKeychainBlob = buildExpiredTokenBlob();
+    mockTransport.failOauth = true;
+  } else {
+    mockKeychainBlob = buildTokenBlob(opts.tokenUpdateTime);
+  }
   mockNetInfoListeners.length = 0;
 
   const RN = require('react-native');
@@ -638,7 +657,7 @@ async function startScenario(opts: {
     getRandomState: () => 'perf-state',
   };
 
-  if (opts.seedCatalog) {
+  if (opts.seedCatalog || opts.seedStaleCatalog) {
     const {saveCatalogCache} = require('../src/store/catalogCache');
     const cachedTitle = {
       productId: 'CACHED1',
@@ -659,6 +678,35 @@ async function startScenario(opts: {
       },
       UHS,
     );
+    if (opts.seedStaleCatalog) {
+      // Age the saved copy past the 6 h TTL by rewriting only the
+      // meta timestamp (savedAt is not part of the fingerprint).
+      const {storage} = require('../src/store/mmkv');
+      const meta = JSON.parse(storage.getString('catalog.meta.v1'));
+      meta.savedAt = Date.now() - 7 * 3600 * 1000;
+      storage.set('catalog.meta.v1', JSON.stringify(meta));
+    }
+  }
+
+  if (opts.seedMarkerOwner || opts.seedSnapshotOwner) {
+    const snapshotStore = require('../src/store/startupSnapshot');
+    if (opts.seedSnapshotOwner) {
+      snapshotStore.saveStartupSnapshot(
+        opts.seedSnapshotOwner,
+        {Gamertag: 'PerfTester', GameDisplayName: 'Perf Tester'},
+        [
+          {
+            id: 'snap-console-1',
+            name: 'Snapshot Console',
+            consoleType: 'XboxSeriesX',
+            powerState: 'On',
+          },
+        ],
+      );
+    }
+    if (opts.seedMarkerOwner) {
+      snapshotStore.saveSessionMarker(opts.seedMarkerOwner);
+    }
   }
 
   const React = require('react');
@@ -1068,5 +1116,420 @@ describe('Performance profile (v6.3.26)', () => {
     } finally {
       nowSpy.mockRestore();
     }
+  });
+});
+
+// ------------------------------------------------------------------
+// v6.3.27: the startup snapshot. The .26 pass shortened the auth
+// chain; on Glenda's 4G each remaining round still costs seconds,
+// so the screens she photographed were gated on the chain itself.
+// These scenarios pin the structural fix: first paint is LOCAL
+// (zero completed network rounds), the snapshot is account-gated,
+// the failure route drops it, and the banner stays live-verified.
+// ------------------------------------------------------------------
+
+describe('Startup snapshot (v6.3.27)', () => {
+  jest.setTimeout(60000);
+
+  it('F: cold start with snapshot -> content paints before any network round completes', async () => {
+    const ctx = await startScenario({
+      tokenUpdateTime: Date.now(),
+      latencyMs: 1000,
+      seedMarkerOwner: UHS,
+      seedSnapshotOwner: UHS,
+    });
+    // Far less than one 1000 ms round: whatever is on screen now
+    // was painted locally.
+    await ctx.TestRenderer.act(async () => {
+      await sleep(80);
+    });
+    expectPresent(
+      findText(ctx.root, 'Snapshot Console'),
+      'F snapshot console painted at first paint',
+    );
+    expectPresent(
+      !findText(ctx.root, 'Checking login status...'),
+      'F login-check overlay absent over snapshot content',
+    );
+    const completedRounds = mockTransport.log.filter(
+      e => e.end > e.start,
+    ).length;
+    expectAtMost(
+      completedRounds,
+      0,
+      'F completed network rounds before first content',
+    );
+    // Fresh data still lands in the background and replaces the
+    // snapshot — and becomes the new persisted snapshot.
+    await pollUntil(ctx, () => findText(ctx.root, 'Test Console'), 20000);
+    expectPresent(
+      !findText(ctx.root, 'Snapshot Console'),
+      'F snapshot replaced by fresh data',
+    );
+    const snap =
+      require('../src/store/startupSnapshot').loadStartupSnapshot();
+    expect(snap && snap.consoles[0] && snap.consoles[0].name).toBe(
+      'Test Console',
+    );
+    printTimeline(ctx, 'F cold start (snapshot)');
+    await endScenario(ctx);
+  });
+
+  it('G: snapshot/marker owner disagreement -> snapshot never renders', async () => {
+    const ctx = await startScenario({
+      tokenUpdateTime: Date.now(),
+      seedMarkerOwner: 'OTHER-UHS',
+      seedSnapshotOwner: UHS,
+    });
+    let snapshotSeen = false;
+    const deadline = Date.now() + 12000;
+    while (!findText(ctx.root, 'Test Console') && Date.now() < deadline) {
+      await ctx.TestRenderer.act(async () => {
+        await sleep(10);
+      });
+      if (findText(ctx.root, 'Snapshot Console')) {
+        snapshotSeen = true;
+      }
+    }
+    expectPresent(
+      findText(ctx.root, 'Test Console'),
+      'G fresh consoles load normally',
+    );
+    expect(snapshotSeen).toBe(false);
+    await endScenario(ctx);
+  });
+
+  it('G2: auth completes for a different account -> snapshot dropped, fresh data lands', async () => {
+    const ctx = await startScenario({
+      tokenUpdateTime: Date.now(),
+      latencyMs: 200,
+      seedMarkerOwner: 'OLD-UHS',
+      seedSnapshotOwner: 'OLD-UHS',
+      claimsUhs: 'NEW-UHS',
+    });
+    // The OLD account's snapshot paints first — at mount it IS
+    // the stored session, per the marker's attestation...
+    await pollUntil(ctx, () => findText(ctx.root, 'Snapshot Console'));
+    // ...then the completion for NEW-UHS drops it BEFORE the
+    // fresh fetch lands: the drop is pinned by ordering, not just
+    // by the end state (a fetch-replaces-it implementation would
+    // leave the foreign snapshot up for the whole fetch window).
+    await pollUntil(ctx, () => !findText(ctx.root, 'Snapshot Console'));
+    expectPresent(
+      !findText(ctx.root, 'Test Console'),
+      'G2 snapshot dropped before fresh data lands',
+    );
+    await pollUntil(ctx, () => findText(ctx.root, 'Test Console'));
+    const snap =
+      require('../src/store/startupSnapshot').loadStartupSnapshot();
+    expect(snap && snap.owner).toBe('NEW-UHS');
+    await endScenario(ctx);
+  });
+
+  it('H: logout wipes the snapshot, the marker and the catalog cache', async () => {
+    const ctx = await startScenario({
+      tokenUpdateTime: Date.now(),
+      seedMarkerOwner: UHS,
+      seedSnapshotOwner: UHS,
+      seedCatalog: true,
+    });
+    const RN = require('react-native');
+    const alertSpy = jest
+      .spyOn(RN.Alert, 'alert')
+      .mockImplementation(() => {});
+    await pollUntil(ctx, () => findText(ctx.root, 'Test Console'));
+    await ctx.TestRenderer.act(async () => {
+      tabNavOf(ctx).navigate('Settings');
+    });
+    const SettingItem = require('../src/components/SettingItem').default;
+    const logoutRow = ctx.root
+      .findAllByType(SettingItem)
+      .find((i: any) => i.props.title === 'Logout');
+    expect(logoutRow).toBeDefined();
+    await ctx.TestRenderer.act(async () => {
+      logoutRow.props.onPress();
+    });
+    const alertCall = alertSpy.mock.calls.find(
+      c => c[1] === 'Do you want to logout?',
+    );
+    expect(alertCall).toBeDefined();
+    const confirm = (alertCall![2] as any[]).find(b => b.text === 'Confirm');
+    await ctx.TestRenderer.act(async () => {
+      await confirm.onPress();
+    });
+    const snapshotStore = require('../src/store/startupSnapshot');
+    expect(snapshotStore.loadStartupSnapshot()).toBeNull();
+    expect(snapshotStore.loadSessionMarker()).toBeNull();
+    const {loadCatalogCache} = require('../src/store/catalogCache');
+    expect(loadCatalogCache()).toBeNull();
+    await endScenario(ctx);
+  });
+
+  it('I: snapshot paints, session definitively fails -> logged-out UI, snapshot dropped', async () => {
+    const ctx = await startScenario({
+      tokenUpdateTime: Date.now(),
+      latencyMs: 120,
+      seedMarkerOwner: UHS,
+      seedSnapshotOwner: UHS,
+      expiredSession: true,
+    });
+    const RN = require('react-native');
+    jest.spyOn(RN.Alert, 'alert').mockImplementation(() => {});
+    // The snapshot paints first — the failure is not known yet.
+    await pollUntil(ctx, () => findText(ctx.root, 'Snapshot Console'));
+    const findNoConsoles = () =>
+      ctx.root.findAll(
+        (n: any) =>
+          n.props &&
+          typeof n.props.children === 'string' &&
+          n.props.children.startsWith('No consoles found'),
+        {deep: true},
+      ).length > 0;
+    // The revoked refresh fails -> the failure route drops the
+    // snapshot view and the logged-out UI is what remains.
+    await pollUntil(ctx, findNoConsoles);
+    expectPresent(
+      !findText(ctx.root, 'Snapshot Console'),
+      'I snapshot content dropped on the failure route',
+    );
+    expectPresent(findNoConsoles(), 'I logged-out UI shown');
+    printTimeline(ctx, 'I failure route (snapshot seeded)');
+    // Drain the login-prompt chain before teardown (as in E).
+    await ctx.TestRenderer.act(async () => {
+      await sleep(800);
+    });
+    await endScenario(ctx);
+  });
+
+  it('J: Xcloud stale catalog + marker -> paints from cache pre-token; banner stays live-verified', async () => {
+    const ctx = await startScenario({
+      tokenUpdateTime: Date.now(),
+      latencyMs: 1000,
+      seedMarkerOwner: UHS,
+      seedStaleCatalog: true,
+    });
+    // Open the Xcloud tab immediately at cold start — the state
+    // in Glenda's second screenshot.
+    await ctx.TestRenderer.act(async () => {
+      tabNavOf(ctx).navigate('Cloud');
+    });
+    await ctx.TestRenderer.act(async () => {
+      await sleep(60);
+    });
+    expectPresent(
+      findText(ctx.root, 'Cached Game 0001'),
+      'J cached catalogue painted pre-token',
+    );
+    const completedRounds = mockTransport.log.filter(
+      e => e.end > e.start,
+    ).length;
+    expectAtMost(
+      completedRounds,
+      0,
+      'J completed network rounds before catalogue paint',
+    );
+    // The banner must NOT present snapshot/stale state: it stays
+    // absent until the live emerald check resolves.
+    expectPresent(
+      !findText(ctx.root, 'No active Game Pass plan'),
+      'J banner absent until the live emerald check resolves',
+    );
+    await pollUntil(
+      ctx,
+      () => findText(ctx.root, 'No active Game Pass plan'),
+      25000,
+    );
+    // The stale cache triggers background revalidation once the
+    // token exists (the TTL still governs the refresh decision).
+    await pollUntil(ctx, () => countRequests('/v2/titles') > 0, 25000);
+    printTimeline(ctx, 'J Xcloud stale-cache pre-token paint');
+    await endScenario(ctx);
+  });
+
+  it('K: pre-token serve + session definitively fails -> catalogue dropped, limited state follows (review B1)', async () => {
+    const ctx = await startScenario({
+      tokenUpdateTime: Date.now(),
+      latencyMs: 120,
+      seedMarkerOwner: UHS,
+      seedCatalog: true,
+      expiredSession: true,
+    });
+    const RN = require('react-native');
+    jest.spyOn(RN.Alert, 'alert').mockImplementation(() => {});
+    // Open Xcloud immediately: the verified cache paints
+    // pre-token, before the failure is known.
+    await ctx.TestRenderer.act(async () => {
+      tabNavOf(ctx).navigate('Cloud');
+    });
+    await pollUntil(ctx, () => findText(ctx.root, 'Cached Game 0001'));
+    // The revoked refresh fails -> the concluded check (SET_LOGIN
+    // false + authChecked) retracts the serve: the catalogue must
+    // go, even though no token ever arrives to trigger the
+    // foreign-owner drop.
+    await pollUntil(
+      ctx,
+      () => !findText(ctx.root, 'Cached Game 0001'),
+      20000,
+    );
+    expectPresent(
+      !findText(ctx.root, 'Cached Game 0001'),
+      'K served catalogue dropped on the failure route',
+    );
+    // And with the serve retracted, the tab's ordinary no-token
+    // end state — the limited (NoXGP) view — is reachable again
+    // once the 10 s grace expires.
+    const findLimited = () =>
+      ctx.root.findAll(
+        (n: any) =>
+          n.props &&
+          typeof n.props.children === 'string' &&
+          n.props.children.startsWith('You have not activated XGPU'),
+        {deep: true},
+      ).length > 0;
+    await pollUntil(ctx, findLimited, 25000);
+    expectPresent(findLimited(), 'K limited state shown after the drop');
+    printTimeline(ctx, 'K Cloud failure drop');
+    await endScenario(ctx);
+  });
+
+  it('K2: marker and catalog owners disagree -> no pre-token serve; token-gated serve still works', async () => {
+    const ctx = await startScenario({
+      tokenUpdateTime: Date.now(),
+      latencyMs: 300,
+      seedMarkerOwner: 'OTHER-UHS',
+      seedCatalog: true,
+    });
+    await ctx.TestRenderer.act(async () => {
+      tabNavOf(ctx).navigate('Cloud');
+    });
+    // Structural pre-token window (delta review, Finding 2 —
+    // a wall-clock window flakes on slow machines): sample until
+    // the xCloud token mint COMPLETES in the transport log; that
+    // completion is what ends the pre-token era at any machine
+    // speed. The cached title must not appear before it — only
+    // the foreign marker could attest it, and the strict owner
+    // gate refuses exactly that. (The pre-token serve is
+    // mount-only, so any appearance after the mint is the
+    // token-gated serve by construction.)
+    let seenPreToken = false;
+    const deadline = Date.now() + 25000;
+    const tokenMinted = () =>
+      mockTransport.log.some(
+        e =>
+          e.url.includes('xgpuweb.gssv-play-prod.xboxlive.com') &&
+          e.end > e.start,
+      );
+    while (!tokenMinted()) {
+      if (Date.now() > deadline) {
+        throw new Error('K2: xCloud token mint never completed');
+      }
+      await ctx.TestRenderer.act(async () => {
+        await sleep(10);
+      });
+      if (findText(ctx.root, 'Cached Game 0001')) {
+        // A sighting counts as pre-token only if the mint still
+        // has not completed at the moment of the sighting: one
+        // slow sampling iteration can span the mint's completion
+        // AND the token-gated serve that follows it, and that
+        // sighting is the legitimate serve, not the pre-token
+        // one. (A genuine pre-token serve is mount-only — it
+        // would be sighted in the first iterations, long before
+        // the mint.)
+        if (!tokenMinted()) {
+          seenPreToken = true;
+        }
+        break;
+      }
+    }
+    expect(seenPreToken).toBe(false);
+    // Once the real token lands, the token-gated serve (owner
+    // matches the token) puts the same cache on screen as before.
+    await pollUntil(
+      ctx,
+      () => findText(ctx.root, 'Cached Game 0001'),
+      20000,
+    );
+    expectPresent(
+      findText(ctx.root, 'Cached Game 0001'),
+      'K2 token-gated serve still serves the matching cache',
+    );
+    await endScenario(ctx);
+  });
+
+  it('L: pre-token serve taken over by the token, then a transient failure -> catalogue STAYS (delta review Finding 1)', async () => {
+    const ctx = await startScenario({
+      tokenUpdateTime: Date.now(),
+      latencyMs: 120,
+      seedMarkerOwner: UHS,
+      seedCatalog: true,
+    });
+    const RN = require('react-native');
+    jest.spyOn(RN.Alert, 'alert').mockImplementation(() => {});
+    // Pre-token serve paints first...
+    await ctx.TestRenderer.act(async () => {
+      tabNavOf(ctx).navigate('Cloud');
+    });
+    await pollUntil(ctx, () => findText(ctx.root, 'Cached Game 0001'));
+    // ...then the token arrives and the token-gated path takes
+    // over the display (its cache serve disarms the B1 drop).
+    const tokenMinted = () =>
+      mockTransport.log.some(
+        e =>
+          e.url.includes('xgpuweb.gssv-play-prod.xboxlive.com') &&
+          e.end > e.start,
+      );
+    await pollUntil(ctx, tokenMinted, 20000);
+    for (let i = 0; i < 6; i++) {
+      await ctx.TestRenderer.act(async () => {
+        await sleep(50);
+      });
+    }
+    expectPresent(
+      findText(ctx.root, 'Cached Game 0001'),
+      'L catalogue up after the token-gated takeover',
+    );
+    // Now the stored session dies mid-run (expired blob +
+    // revoked refresh) and a connectivity flap drives the
+    // recheck that concludes logged-out — scenario E's recipe.
+    // The B1 drop must NOT fire: the catalogue on screen belongs
+    // to the token-gated path now, and a transient failure later
+    // in a healthy session never retracted it before v6.3.27.
+    const flipAt = Date.now();
+    mockTransport.failOauth = true;
+    mockKeychainBlob = buildExpiredTokenBlob();
+    await ctx.TestRenderer.act(async () => {
+      mockNetInfoListeners.forEach(cb => cb({isConnected: false}));
+    });
+    await ctx.TestRenderer.act(async () => {
+      await sleep(30);
+    });
+    await ctx.TestRenderer.act(async () => {
+      mockNetInfoListeners.forEach(cb => cb({isConnected: true}));
+    });
+    // Wait for the doomed refresh round to complete, then sample:
+    // the title must remain on screen throughout.
+    await pollUntil(
+      ctx,
+      () =>
+        mockTransport.log.some(
+          e =>
+            e.url.includes('oauth20_token.srf') &&
+            e.start >= flipAt &&
+            e.end > e.start,
+        ),
+      20000,
+    );
+    let stayedUp = true;
+    for (let i = 0; i < 12; i++) {
+      await ctx.TestRenderer.act(async () => {
+        await sleep(100);
+      });
+      if (!findText(ctx.root, 'Cached Game 0001')) {
+        stayedUp = false;
+      }
+    }
+    expect(stayedUp).toBe(true);
+    printTimeline(ctx, 'L takeover disarms the B1 drop');
+    await endScenario(ctx);
   });
 });

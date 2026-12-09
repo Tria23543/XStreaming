@@ -17,6 +17,13 @@ import {getSettings} from '../store/settingStore';
 
 import Authentication from '../Authentication';
 import WebApi from '../web';
+import {
+  loadStartupSnapshot,
+  saveStartupSnapshot,
+  saveSessionMarker,
+  clearStartupSnapshot,
+} from '../store/startupSnapshot';
+import {catalogOwnerOf} from '../store/catalogCache';
 
 import {useSelector, useDispatch} from 'react-redux';
 import SplashScreen from 'react-native-splash-screen';
@@ -28,10 +35,44 @@ const log = debugFactory('HomeScreen');
 
 function HomeScreen({navigation, route}) {
   const {t} = useTranslation();
+  // v6.3.27: cold-start snapshot hydration. The persisted snapshot
+  // (see store/startupSnapshot) is read ONCE, synchronously, before
+  // the first render: loadStartupSnapshot only returns data when a
+  // session marker attests a stored session for the SAME account,
+  // so what hydrates here is provably the stored account's own
+  // last-known profile + consoles. First paint is then local — the
+  // auth chain runs in the background and fresh data swaps in when
+  // it lands (the completion path below). The read is a pure
+  // function of storage, so re-renders re-reading it are harmless;
+  // the ref keeps the first result authoritative for this mount.
+  const initialSnapshotRef = React.useRef(undefined);
+  if (initialSnapshotRef.current === undefined) {
+    initialSnapshotRef.current = loadStartupSnapshot();
+  }
+  const initialSnapshot = initialSnapshotRef.current;
   const [loading, setLoading] = React.useState(false);
   const [loadingText, setLoadingText] = React.useState('');
-  const [profile, setProfile] = React.useState(null);
-  const [consoles, setConsoles] = React.useState([]);
+  const [profile, setProfile] = React.useState(
+    initialSnapshot ? initialSnapshot.profile : null,
+  );
+  const [consoles, setConsoles] = React.useState(
+    initialSnapshot ? initialSnapshot.consoles : [],
+  );
+  // True while the content on screen is the startup snapshot (not
+  // yet replaced by fresh data, not yet dropped by a failure
+  // route). Gates the logged-out branch of renderContent and the
+  // blocking loading overlay: while it is set, the background
+  // sign-in check must not gate content that is already painted.
+  const [snapshotActive, setSnapshotActive] = React.useState(
+    !!initialSnapshot,
+  );
+  const snapshotActiveRef = React.useRef(!!initialSnapshot);
+  snapshotActiveRef.current = snapshotActive;
+  // The account the on-screen/persisted snapshot belongs to, for
+  // the owner-mismatch drop in the completion path.
+  const snapshotOwnerRef = React.useRef(
+    initialSnapshot ? initialSnapshot.owner : null,
+  );
   const [isConnected, setIsConnected] = React.useState(true);
   const [numColumns, setNumColumns] = React.useState(2);
   const [showProfile, setShowProfile] = React.useState(false);
@@ -123,6 +164,21 @@ function HomeScreen({navigation, route}) {
 
   const [fabOpen, setFabOpen] = React.useState(false);
 
+  // v6.3.27: keep the startup snapshot's console list current after
+  // any successful consoles fetch, so the next cold start paints
+  // the freshest last-known list. No-ops until a profile has loaded
+  // (a snapshot is only ever written as a profile + consoles pair)
+  // and when the current token carries no owner identity.
+  const persistSnapshotConsoles = React.useCallback(_consoles => {
+    if (profileRef.current) {
+      saveStartupSnapshot(
+        catalogOwnerOf(webTokenRef.current),
+        profileRef.current,
+        _consoles,
+      );
+    }
+  }, []);
+
   // P4-04: the console fetch, factored into one callback used by the
   // needRefresh path below and by pull-to-refresh on the console
   // list (the list previously could never be refreshed manually, so
@@ -137,12 +193,13 @@ function HomeScreen({navigation, route}) {
       const webApi = new WebApi(token);
       const _consoles = await webApi.getConsoles();
       setConsoles(_consoles);
+      persistSnapshotConsoles(_consoles);
     } catch (e) {
       log.error('GetConsoles refresh error:', (e && e.message) || e);
     } finally {
       setRefreshing(false);
     }
-  }, []);
+  }, [persistSnapshotConsoles]);
 
   React.useEffect(() => {
     log.info('Page loaded.');
@@ -309,6 +366,17 @@ function HomeScreen({navigation, route}) {
     // pending-prompt replay.
     promptLoginRef.current = promptLogin;
 
+    // v6.3.27: retire the snapshot VIEW (the persisted copy is a
+    // separate decision, taken by the completion/logout paths):
+    // once the session is known to have failed, the screen must
+    // show the logged-out UI, never the snapshot's stale content.
+    const dropSnapshotView = () => {
+      if (snapshotActiveRef.current) {
+        snapshotActiveRef.current = false;
+        setSnapshotActive(false);
+      }
+    };
+
     if (!_authentication.current) {
       log.info('Authentication initial.');
       const authenticationFailed = () => {
@@ -316,6 +384,7 @@ function HomeScreen({navigation, route}) {
         // retry or log in fresh) or an interactive login was cancelled.
         // Never leave the page stuck on the loading spinner: drop back
         // to the login prompt.
+        dropSnapshotView();
         _authPromptHandled.current = true;
         dispatch({
           type: 'SET_LOGIN',
@@ -336,6 +405,39 @@ function HomeScreen({navigation, route}) {
         // the skipRefetch decision further down).
         const previousWebToken = webTokenRef.current;
         webTokenRef.current = _webToken;
+        // v6.3.27: this completion establishes whose session is now
+        // stored. Stamp the session marker with the completed
+        // account (the cold-start snapshot's attestation, rewritten
+        // on every completion). If the completed account is NOT the
+        // account the on-screen snapshot belongs to, drop that
+        // snapshot — the view, the state and the persisted copy —
+        // BEFORE any of the new account's data is fetched: a
+        // previous account's last-known consoles must never sit
+        // under a new account's session. (The marker is stamped
+        // first and unconditionally: the stored session IS this
+        // account now, even if the data fetch below then fails.)
+        const completedOwner = catalogOwnerOf(_webToken);
+        if (completedOwner) {
+          saveSessionMarker(completedOwner);
+          if (
+            snapshotOwnerRef.current &&
+            snapshotOwnerRef.current !== completedOwner
+          ) {
+            snapshotOwnerRef.current = null;
+            dropSnapshotView();
+            clearStartupSnapshot();
+            setProfile(null);
+            setConsoles([]);
+            // The redux profile is the previous account's too
+            // (Settings shows it as "Current user"): clear it
+            // with the rest of the dropped snapshot state. The
+            // fetch below re-dispatches the new account's.
+            dispatch({
+              type: 'SET_PROFILE',
+              payload: null,
+            });
+          }
+        }
         // Re-apply the user's saved signal-server choices, because fresh
         // streaming tokens always start from Microsoft's default region.
         const _savedSettings = getSettings();
@@ -386,10 +488,16 @@ function HomeScreen({navigation, route}) {
           consolesRef.current.length > 0;
 
         if (!skipRefetch) {
-          setLoading(true);
+          // v6.3.27: with snapshot content on screen this fetch is a
+          // background refresh — fresh data swaps in when it lands,
+          // so the blocking overlay stays off. (Without a snapshot,
+          // today's behaviour: the overlay shows while loading.)
+          if (!snapshotActiveRef.current) {
+            setLoading(true);
+            setLoadingText(tRef.current('Fetching user info...'));
+          }
           const webApi = new WebApi(_webToken);
 
-          setLoadingText(tRef.current('Fetching user info...'));
           try {
             // P3-12.1: profile and consoles are independent — fetch
             // them in parallel instead of as a waterfall.
@@ -403,6 +511,17 @@ function HomeScreen({navigation, route}) {
               payload: _profile,
             });
             setConsoles(_consoles);
+            // v6.3.27: fresh data has landed — persist it as the
+            // account's new startup snapshot and retire the
+            // snapshot view (what is on screen is live data now).
+            if (completedOwner) {
+              saveStartupSnapshot(completedOwner, _profile, _consoles);
+              snapshotOwnerRef.current = completedOwner;
+            }
+            if (snapshotActiveRef.current) {
+              snapshotActiveRef.current = false;
+              setSnapshotActive(false);
+            }
           } catch (e) {
             // Home stays mounted under the other tabs: raise the alert
             // only when Home is the visible screen.
@@ -481,8 +600,15 @@ function HomeScreen({navigation, route}) {
         // (The flag itself was already consumed above the offline
         // return.)
       } else {
-        setLoading(true);
-        setLoadingText(t('Checking login status...'));
+        // v6.3.27: with snapshot content on screen this check is a
+        // background verification — the 'Checking login status...'
+        // overlay must not gate content that is already painted.
+        // The check itself, its failure route and its prompt are
+        // unchanged; only the blocking feedback is skipped.
+        if (!snapshotActiveRef.current) {
+          setLoading(true);
+          setLoadingText(t('Checking login status...'));
+        }
         _authPromptHandled.current = false;
         _authentication.current
           .checkAuthentication()
@@ -491,6 +617,21 @@ function HomeScreen({navigation, route}) {
               type: 'SET_AUTHENTICATION',
               payload: _authentication.current,
             });
+            if (!isAuth) {
+              // The check definitively did not produce a session
+              // (no stored tokens, or a refused refresh that did
+              // not come through the failure callback): the
+              // snapshot view drops here too, so the login prompt
+              // below never leaves stale content behind it. The
+              // SET_LOGIN dispatch records the concluded check in
+              // redux (authChecked) — the Cloud tab's pre-token
+              // serve drops its catalogue on the same signal.
+              dropSnapshotView();
+              dispatch({
+                type: 'SET_LOGIN',
+                payload: false,
+              });
+            }
             // If the silent flow failed, authenticationFailed has
             // already shown the login prompt for this failure.
             if (!isAuth && !_authPromptHandled.current) {
@@ -530,6 +671,7 @@ function HomeScreen({navigation, route}) {
 
       const _consoles = await webApi.getConsoles();
       setConsoles(_consoles);
+      persistSnapshotConsoles(_consoles);
 
       setLoading(false);
 
@@ -657,7 +799,13 @@ function HomeScreen({navigation, route}) {
   );
 
   const renderContent = () => {
-    if (!isLogined) {
+    // v6.3.27: while the startup snapshot is active the screen is
+    // NOT in the logged-out state — it is showing the stored
+    // account's last-known content while the sign-in check verifies
+    // the session in the background. The logged-out branch below
+    // (and only it) renders once the snapshot view has been dropped
+    // by a failure route or replaced by fresh data + a logout.
+    if (!isLogined && !snapshotActive) {
       if (loading) {
         return null;
       }
@@ -680,11 +828,14 @@ function HomeScreen({navigation, route}) {
         </View>
       );
     }
-    if (loading && consoles.length === 0) {
+    if (loading && consoles.length === 0 && !snapshotActive) {
       // v6.3.26: only a screen with nothing to show yet goes blank
       // for a load. A load that lands on an already-loaded list
       // (return from a stream, a re-check) refreshes it in place
       // instead of blanking it behind the spinner.
+      // v6.3.27: a snapshot with an empty console list is still
+      // content — the account's last-known state is "no consoles",
+      // which the branch below renders immediately.
       return null;
     }
     if (consoles.length) {

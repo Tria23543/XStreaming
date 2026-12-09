@@ -28,6 +28,7 @@ import {
   projectTitle,
   catalogOwnerOf,
 } from '../store/catalogCache';
+import {loadSessionMarker} from '../store/startupSnapshot';
 import CloudSectionRow from '../components/CloudSectionRow';
 import {genreLabel} from '../utils/catalog';
 import {debugFactory} from '../utils/debug';
@@ -52,6 +53,12 @@ function CloudScreen({navigation}) {
   const streamingTokens = useSelector(state => state.streamingTokens);
   const authentication = useSelector(state => state.authentication);
   const webToken = useSelector(state => state.webToken);
+  // v6.3.27 (review B1): the concluded sign-in state, for the
+  // pre-token serve's failure drop below. authChecked separates
+  // "no check has concluded yet" (the serve may paint) from "a
+  // check concluded NOT logged in" (the serve must go).
+  const isLogined = useSelector(state => state.isLogined);
+  const authChecked = useSelector(state => state.authChecked);
 
   const [current, setCurrent] = React.useState(3);
   const [numColumns, setNumColumns] = React.useState(2);
@@ -134,12 +141,21 @@ function CloudScreen({navigation}) {
   const [touchTitles, setTouchTitles] = React.useState([]);
   const [customSection, setCustomSection] = React.useState(null);
 
+  // v6.3.27: true while the catalogue on screen came from the
+  // pre-token cache serve (see the mount effect below) and no
+  // streaming token has arrived yet. While it is set, the tab
+  // renders its main UI from the cache instead of the bare token
+  // spinner, and the limited (NoXGP) state must not declare itself
+  // over a verified cached catalogue.
+  const preTokenServedRef = React.useRef(false);
+  const [preTokenContent, setPreTokenContent] = React.useState(false);
+
   const xCloudToken = streamingTokens.xCloudToken;
   xCloudTokenRef.current = xCloudToken;
   webTokenRef.current = webToken;
   // Derived, not state: limited means the grace period passed and
   // there is STILL no streaming token.
-  const isLimited = !xCloudToken && tokenWaitExpired;
+  const isLimited = !xCloudToken && tokenWaitExpired && !preTokenContent;
 
   // Grace period for the token: while there is no streaming token,
   // count 10 seconds before the tab may call itself limited. If the
@@ -659,6 +675,13 @@ function CloudScreen({navigation}) {
               });
               // A fresh fetch supersedes any cache-serve provenance.
               cacheServedOwnerRef.current = null;
+              // v6.3.27 (delta review, Finding 1): the token-gated
+              // path owns the display now — the pre-token window is
+              // over, so the B1 failure drop must no longer be
+              // armed against this catalogue (a later transient
+              // flap failure leaves a token-gated catalogue
+              // untouched, as before this version).
+              preTokenServedRef.current = false;
               cacheSavedAt.current = Date.now();
               cacheApplied.current = true;
               finish();
@@ -688,6 +711,10 @@ function CloudScreen({navigation}) {
             // P1-01: record who this served catalog belongs to
             // (or 'unknown') for the retry-exhausted drop branch.
             cacheServedOwnerRef.current = cache.owner || 'unknown';
+            // v6.3.27 (delta review, Finding 1): this token-gated
+            // serve takes over the display from any pre-token
+            // serve — disarm the B1 failure drop for it.
+            preTokenServedRef.current = false;
             applyCatalog(cache.titles, cache.sections);
             // Provenance unknown for fail()'s foreign-catalog drop:
             // a cache display must never be dropped by it.
@@ -705,6 +732,19 @@ function CloudScreen({navigation}) {
             if (cache.owner && owner && cache.owner === owner) {
               lastFetchToken.current = xCloudToken;
             }
+          } else if (preTokenServedRef.current) {
+            // v6.3.27: both owners are known and they DIFFER, and
+            // the pre-token serve (below) had put this cache on
+            // screen under the session marker's attestation. The
+            // real web token now proves the cache belongs to a
+            // different account: drop it before the fetch below —
+            // another account's catalogue must not stay up under
+            // this session. (Without a pre-token serve nothing was
+            // displayed from this cache, so there is nothing to
+            // drop and this branch stays out of the way.)
+            preTokenServedRef.current = false;
+            cacheServedOwnerRef.current = null;
+            applyCatalog([], emptySections());
           }
         }
       }
@@ -741,6 +781,92 @@ function CloudScreen({navigation}) {
       }
     };
   }, [xCloudToken, navigation, applyCatalog, t]);
+
+  // v6.3.27: pre-token cache serve. Until now the catalogue —
+  // despite its on-device cache — could only paint after the
+  // streaming token landed, because the serve lived inside the
+  // token-gated effect above: on a slow connection the tab sat on
+  // the bare spinner for the whole auth chain (Glenda's
+  // screenshot). The cache carries its fetching account's owner,
+  // and the session marker (store/startupSnapshot) attests which
+  // account's session is currently stored; when the two AGREE, the
+  // cached catalogue is provably the stored account's own and can
+  // paint immediately, at any cache age, while the auth chain runs
+  // in the background. The 6 h TTL still governs the foreground
+  // refresh decision — it is evaluated by the token-gated effect
+  // when the token arrives (cacheSavedAt is stamped from the
+  // cache, so a stale cache triggers the background fetch exactly
+  // as before). Any doubt — no marker, no cache, an ownerless
+  // cache, owners differing — and nothing is served here: today's
+  // token-first behaviour is the fallback, and when the real token
+  // arrives the main effect re-evaluates ownership (dropping this
+  // serve if the token proves it foreign; see the drop branch
+  // there). Declared after the main effect so a token that is
+  // already present at mount is handled by that effect alone.
+  React.useEffect(() => {
+    if (xCloudTokenRef.current || cacheApplied.current) {
+      return;
+    }
+    // Never serve INTO a known logged-out state: if a sign-in
+    // check has already concluded this run and the session is
+    // out, the marker's attestation has been overtaken by events
+    // (the failure route keeps the persisted records, but the
+    // live state is what governs painting).
+    if (authChecked && !isLogined) {
+      return;
+    }
+    const marker = loadSessionMarker();
+    if (!marker) {
+      return;
+    }
+    const cache = loadCatalogCache();
+    if (!cache || !cache.owner || cache.owner !== marker.owner) {
+      return;
+    }
+    // Same provenance bookkeeping as the token-gated serve: the
+    // display is a cache serve (never dropped by the fetch-failure
+    // foreign test), with its owner recorded for the
+    // retry-exhausted drop branch.
+    cacheServedOwnerRef.current = cache.owner;
+    appliedTokenRef.current = null;
+    appliedOwnerRef.current = null;
+    applyCatalog(cache.titles, cache.sections);
+    cacheApplied.current = true;
+    cacheSavedAt.current = cache.savedAt;
+    preTokenServedRef.current = true;
+    setPreTokenContent(true);
+    // Mount-only by design: the inputs are the persisted marker
+    // and cache, read once. Token arrival is the main effect's
+    // affair.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // v6.3.27 (review B1): the pre-token serve's failure drop —
+  // Home's dropSnapshotView, for this tab. The foreign-owner drop
+  // in the main effect only runs when a token ARRIVES; when the
+  // sign-in check instead concludes NOT logged in (revoked
+  // refresh, no tokens, a refused check), no token ever comes and
+  // the served catalogue would otherwise stay up indefinitely,
+  // suppressing even the limited state. When a check has
+  // concluded logged-out, the serve is retracted: content,
+  // provenance and the applied flag all reset, so the tab falls
+  // back to its ordinary no-token states (grace spinner, then
+  // limited) — and a later successful sign-in re-serves through
+  // the token-gated path as before. The drop is armed only for
+  // the pre-token window: preTokenServedRef is set by the serve
+  // below and cleared the moment the token-gated path takes over
+  // the display (its cache serve, or a fetch success), so a
+  // transient failure later in a healthy session never retracts
+  // a token-gated catalogue (delta review, Finding 1).
+  React.useEffect(() => {
+    if (preTokenServedRef.current && authChecked && !isLogined) {
+      preTokenServedRef.current = false;
+      setPreTokenContent(false);
+      cacheServedOwnerRef.current = null;
+      cacheApplied.current = false;
+      applyCatalog([], emptySections());
+    }
+  }, [authChecked, isLogined, applyCatalog]);
 
   const onRefresh = React.useCallback(() => {
     if (fetchInFlight.current) {
@@ -1105,10 +1231,13 @@ function CloudScreen({navigation}) {
         </View>
       )}
 
-      {/* The main UI renders only once a token exists: during the
-          grace wait the spinner below owns the whole screen, instead
-          of the two stacking as half-screens. */}
-      {!!xCloudToken && (
+      {/* The main UI renders once a token exists — or, v6.3.27,
+          once the pre-token serve has put the stored account's
+          verified cached catalogue on screen: during the remaining
+          grace wait the spinner below owns the whole screen only
+          when there is nothing verified to show, instead of the
+          two stacking as half-screens. */}
+      {(!!xCloudToken || preTokenContent) && (
         <>
           <View style={styles.gameContainer}>
             <Appbar.Header>
@@ -1285,7 +1414,7 @@ function CloudScreen({navigation}) {
         </View>
       )}
 
-      {!xCloudToken && !tokenWaitExpired && (
+      {!xCloudToken && !tokenWaitExpired && !preTokenContent && (
         <View style={styles.container}>
           <ActivityIndicator size="large" color="#107C10" />
         </View>
