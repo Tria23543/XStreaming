@@ -194,8 +194,17 @@ function encrypt_to_file(string $path, string $plaintext): void
         'tag'  => b64url_encode($tag),
         'data' => b64url_encode($cipher),
     ]);
-    file_put_contents($path, $blob, LOCK_EX);
-    chmod($path, 0600);
+    // Delta re-review: atomic replace — write the blob to a temp
+    // file in the SAME directory, chmod it, then rename() it over
+    // the target, so a concurrent reader (or a crash mid-write)
+    // never sees a torn ciphertext.
+    $tmp = $path . '.tmp.' . bin2hex(random_bytes(6));
+    file_put_contents($tmp, $blob, LOCK_EX);
+    chmod($tmp, 0600);
+    if (!rename($tmp, $path)) {
+        @unlink($tmp);
+        fail('crypto_failed', 500, 'encrypt');
+    }
 }
 
 function decrypt_from_file(string $path): ?string
@@ -994,8 +1003,21 @@ function require_same_origin(): void
     if ($origin === null) {
         fail('bad_origin', 403, 'origin');
     }
+    // Delta re-review: the scheme must be https (the keeper only
+    // serves over HTTPS — the session cookie is Secure — so an
+    // http Origin is never legitimate), and when the Origin
+    // carries an explicit port it must match the port this
+    // request arrived on.
+    if (parse_url($origin, PHP_URL_SCHEME) !== 'https') {
+        fail('bad_origin', 403, 'origin');
+    }
     $host = parse_url($origin, PHP_URL_HOST);
     if ($host !== ($_SERVER['HTTP_HOST'] ?? '')) {
+        fail('bad_origin', 403, 'origin');
+    }
+    $originPort = parse_url($origin, PHP_URL_PORT);
+    if ($originPort !== null
+        && $originPort !== (int) ($_SERVER['SERVER_PORT'] ?? 0)) {
         fail('bad_origin', 403, 'origin');
     }
 }
@@ -1120,20 +1142,27 @@ function action_complete(): void
     // a valid session for it — otherwise any visitor who finds the
     // endpoint could replace the owner's vault with their own
     // account (or wipe hers by overwriting it).
-    if (vault_load() !== null && !session_valid()) {
-        fail('vault_exists', 409, 'complete_owner_lock');
-    }
-    $user = ms_exchange_code($code, $pending['verifier']);
-    $sisu = ms_sisu_authorize($user['access_token'], $pending['deviceToken'], $pending['sessionId'] ?? null);
-    vault_save([
-        'refreshToken'  => $user['refresh_token'],
-        'sisuToken'     => $sisu,
-        'sisuSessionId' => $pending['sessionId'] ?? null,
-        // Session generation (M-3): every completed sign-in starts
-        // a new generation; older sessions die with the old vault.
-        'generation'    => bin2hex(random_bytes(16)),
-    ]);
-    session_start_new();
+    // Delta re-review: the owner-lock check, the exchange, the
+    // vault save and the session mint run under the vault lock as
+    // one serialised custody mutation (the H-2 pattern), so a
+    // concurrent logout or refresh cannot interleave with the
+    // vault replacement.
+    with_vault_lock(function () use ($code, $pending): void {
+        if (vault_load() !== null && !session_valid()) {
+            fail('vault_exists', 409, 'complete_owner_lock');
+        }
+        $user = ms_exchange_code($code, $pending['verifier']);
+        $sisu = ms_sisu_authorize($user['access_token'], $pending['deviceToken'], $pending['sessionId'] ?? null);
+        vault_save([
+            'refreshToken'  => $user['refresh_token'],
+            'sisuToken'     => $sisu,
+            'sisuSessionId' => $pending['sessionId'] ?? null,
+            // Session generation (M-3): every completed sign-in starts
+            // a new generation; older sessions die with the old vault.
+            'generation'    => bin2hex(random_bytes(16)),
+        ]);
+        session_start_new();
+    });
     klog('auth', 'signin_completed');
     json_out(['signedIn' => true]);
 }
@@ -1322,6 +1351,7 @@ function gssv_token(array $vault, string $offering, array $input): string
 function action_streamregions(): void
 {
     require_session();
+    require_same_origin();
     $input = read_json_body();
     $offering = (string) ($input['offering'] ?? 'xcloud');
     if (!in_array($offering, ['xcloud', 'xhome'], true)) {
@@ -1423,15 +1453,22 @@ function action_logout(): void
     // owner's sign-in with a single request.
     require_session();
     require_same_origin();
-    vault_destroy();
-    shred_file(data_dir() . '/lpt.enc');
-    foreach (glob(data_dir() . '/gs_*.enc') ?: [] as $f) {
-        shred_file($f);
-    }
-    foreach (glob(data_dir() . '/pending_*.enc') ?: [] as $f) {
-        shred_file($f);
-    }
-    session_destroy_all();
+    // Delta re-review: the destroy sequence runs under the vault
+    // lock, with the session re-validated inside it, so a concurrent
+    // custody mutation (a refresh save, a completing sign-in) cannot
+    // interleave with — or resurrect state after — the wipe.
+    with_vault_lock(function (): void {
+        require_session();
+        vault_destroy();
+        shred_file(data_dir() . '/lpt.enc');
+        foreach (glob(data_dir() . '/gs_*.enc') ?: [] as $f) {
+            shred_file($f);
+        }
+        foreach (glob(data_dir() . '/pending_*.enc') ?: [] as $f) {
+            shred_file($f);
+        }
+        session_destroy_all();
+    });
     klog('auth', 'logout');
     json_out(['signedIn' => false]);
 }
@@ -1449,10 +1486,12 @@ function read_json_body(): array
 
 $action = $_GET['action'] ?? '';
 try {
-    // Review H-1: state-changing actions are POST-only. (session,
-    // plan and streamregions change no custody state; plan and
-    // streamregions still require a valid session.)
-    $stateChanging = ['start', 'complete', 'xbox', 'gssv', 'streamconnect', 'logout'];
+    // Review H-1: state-changing actions are POST-only. (session
+    // and plan change no custody state; plan still requires a valid
+    // session. Delta re-review: streamregions is POST-only too —
+    // it can trigger a GSSV login, which mints and caches a
+    // streaming token, so it is treated as state-changing.)
+    $stateChanging = ['start', 'complete', 'xbox', 'gssv', 'streamconnect', 'logout', 'streamregions'];
     if (in_array($action, $stateChanging, true)) {
         require_post();
     }
