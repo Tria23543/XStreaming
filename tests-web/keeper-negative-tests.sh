@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# Pass-keeper negative tests — run AFTER deployment, against the
+# live keeper, BEFORE first sign-in. Every check must pass.
+# Usage: KEEPER_URL=https://<domain>/api/passkeeper.php ./keeper-negative-tests.sh
+set -u
+K="${KEEPER_URL:?set KEEPER_URL}"
+pass=0; fail=0
+check() { # name, condition(0/1)
+  if [ "$2" = "0" ]; then echo "PASS $1"; pass=$((pass+1));
+  else echo "FAIL $1"; fail=$((fail+1)); fi
+}
+
+# 1. Session reports signed-out on a fresh keeper.
+out=$(curl -s "$K?action=session")
+[ "$out" = '{"signedIn":false}' ]; check "fresh keeper is signed out" $?
+
+# 2. Protected actions refuse without a session.
+code=$(curl -s -o /dev/null -w '%{http_code}' "$K?action=plan")
+[ "$code" = "401" ]; check "plan refuses signed-out (401)" $?
+code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$K?action=xbox" -H 'Content-Type: application/json' -d '{"host":"profile.xboxlive.com","path":"/users/me/profile/settings","method":"GET"}')
+[ "$code" = "401" ]; check "xbox proxy refuses signed-out (401)" $?
+
+# 3. Unknown action is a clean 404 JSON, no PHP internals.
+out=$(curl -s "$K?action=nope")
+echo "$out" | grep -q '"error":"unknown_action"'; check "unknown action -> clean JSON" $?
+echo "$out" | grep -qi 'passkeeper.php\|/home/'; [ $? -ne 0 ]; check "no path leakage in errors" $?
+
+# 4. Complete with a forged state is rejected (state is single-use
+#    and server-issued).
+out=$(curl -s -X POST "$K?action=complete" -H 'Content-Type: application/json' \
+  -d '{"redirectUrl":"ms-xal-000000004c20a908://auth?code= forged &state=deadbeef"}')
+echo "$out" | grep -q 'state_mismatch\|bad_redirect'; check "forged state rejected" $?
+
+# 5. Complete with a non-ms-xal address is rejected.
+out=$(curl -s -X POST "$K?action=complete" -H 'Content-Type: application/json' \
+  -d '{"redirectUrl":"https://evil.example/?code=x&state=y"}')
+echo "$out" | grep -q 'bad_redirect'; check "foreign redirect rejected" $?
+
+# 6. Proxy host allowlist: a non-xboxlive host is refused even
+#    before auth (400 bad_request path is behind session; with no
+#    session it must still not proxy — expect 401 here).
+code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$K?action=gssv" -H 'Content-Type: application/json' \
+  -d '{"offering":"xcloud","host":"evil.example","path":"/v5/sessions/cloud/play","method":"POST"}')
+[ "$code" != "200" ]; check "gssv proxy does not serve foreign hosts" $?
+
+# 7. Data files are not web-accessible (if keeper-data sits under
+#    the web root despite the README, the .htaccess must deny).
+base=$(echo "$K" | sed 's|/api/passkeeper.php||')
+code=$(curl -s -o /dev/null -w '%{http_code}' "$base/api/keeper-data/vault.enc")
+[ "$code" = "403" ] || [ "$code" = "404" ]; check "vault.enc not web-accessible" $?
+
+echo "---"
+echo "passed=$pass failed=$fail"
+[ "$fail" = "0" ]

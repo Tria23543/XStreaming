@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<title>XStreaming Web</title>
+<link rel="stylesheet" href="./app.css">
+</head>
+<body>
+<div id="app">
+  <aside id="sidebar">
+    <div class="brand"><span class="brand-mark">▶</span> XStreaming</div>
+    <nav>
+      <button class="nav-item" data-nav="consoles"><span class="nav-ico">🎮</span> Consoles</button>
+      <button class="nav-item" data-nav="xcloud"><span class="nav-ico">☁</span> Xcloud</button>
+      <button class="nav-item" data-nav="settings"><span class="nav-ico">⚙</span> Settings</button>
+    </nav>
+    <div class="sidebar-profile" id="sidebarProfile"></div>
+  </aside>
+
+  <main id="main">
+    <!-- Consoles -->
+    <section class="view" id="view-consoles">
+      <header class="view-head"><h1>Consoles</h1></header>
+      <div id="consolesBody"></div>
+    </section>
+
+    <!-- Xcloud -->
+    <section class="view" id="view-xcloud">
+      <header class="view-head">
+        <h1>Xcloud</h1>
+        <input id="searchBox" type="search" placeholder="Search games" autocomplete="off">
+      </header>
+      <div id="bannerSlotXcloud"></div>
+      <div id="xcloudBody"></div>
+    </section>
+
+    <!-- Settings -->
+    <section class="view" id="view-settings">
+      <header class="view-head"><h1>Settings</h1></header>
+      <div id="bannerSlotSettings"></div>
+      <div id="settingsBody"></div>
+    </section>
+
+    <!-- Stream -->
+    <section class="view" id="view-stream">
+      <div id="streamWrap">
+        <iframe id="player" src="./stream/index.html" allow="autoplay; fullscreen; gamepad" title="Stream"></iframe>
+        <div id="streamStatus" class="stream-status">Connecting…</div>
+        <div id="perfStrip" class="perf-strip" hidden></div>
+        <button id="quickMenuBtn" class="quick-menu" aria-label="Stream menu">☰</button>
+        <div id="quickMenu" class="quick-menu-panel" hidden>
+          <button data-qm="perf">Show performance</button>
+          <button data-qm="gamepad">Hide gamepad</button>
+          <button data-qm="refresh">Refresh video</button>
+          <button data-qm="disconnect" class="danger">Disconnect</button>
+        </div>
+        <div id="gamepadOverlay"></div>
+      </div>
+    </section>
+  </main>
+
+  <nav id="tabbar">
+    <button class="nav-item" data-nav="consoles"><span class="nav-ico">🎮</span> Consoles</button>
+    <button class="nav-item" data-nav="xcloud"><span class="nav-ico">☁</span> Xcloud</button>
+    <button class="nav-item" data-nav="settings"><span class="nav-ico">⚙</span> Settings</button>
+  </nav>
+</div>
+
+<!-- Sign-in dialog -->
+<dialog id="signinDialog">
+  <h2>Sign in</h2>
+  <div id="signinStep1">
+    <p>Sign-in happens on Microsoft's own page. This web version uses
+    the same Microsoft sign-in as the app, which ends on an address
+    your browser can't open — so after signing in, copy the address
+    from the page you land on and paste it below. You only do this
+    once in a long while; the site renews your session by itself
+    afterwards.</p>
+    <button id="btnOpenMicrosoft" class="primary">Open Microsoft sign-in</button>
+  </div>
+  <div id="signinStep2" hidden>
+    <label for="pasteBox">Paste the final address here</label>
+    <textarea id="pasteBox" rows="3" placeholder="ms-xal-000000004c20a908://auth?code=…"></textarea>
+    <div class="dialog-actions">
+      <button id="btnCompleteSignin" class="primary">Complete sign-in</button>
+      <button id="btnCancelSignin">Cancel</button>
+    </div>
+    <p class="signin-error" id="signinError" hidden></p>
+  </div>
+</dialog>
+
+<script>
+  // Deployment shape: the keeper lives at /api/passkeeper.php next
+  // to this page (see server/README.md). Local test harnesses may
+  // override window.XS_KEEPER before this script loads.
+  window.XS_KEEPER = window.XS_KEEPER || './api/passkeeper.php';
+</script>
+<script type="module" src="./app.js"></script>
+</body>
+</html>

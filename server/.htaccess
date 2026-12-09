@@ -1,0 +1,10 @@
+# Pass-keeper data must never be web-accessible.
+# (The data directory should live OUTSIDE the web root — see
+# README.md. This is the belt-and-braces rule if it cannot.)
+<FilesMatch "\.(enc|key|log)$">
+    Require all denied
+</FilesMatch>
+<Files "keeper.log">
+    Require all denied
+</Files>
+Options -Indexes
