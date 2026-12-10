@@ -207,9 +207,16 @@ async function keeper(action, body) {
 function xbox(host, path, method, body, headers) {
   return keeper('xbox', { host, path, method, body, headers });
 }
+/* The keeper names its streaming offerings 'xcloud'/'xhome';
+ * the UI (like the app) calls them 'cloud'/'home'. Map at the
+ * keeper boundary so no call site can drift back to the wrong
+ * word — the keeper rejects anything else as a bad request. */
+function keeperOffering(offering) {
+  return (offering === 'home' || offering === 'xhome') ? 'xhome' : 'xcloud';
+}
 function gssv(offering, host, path, method, body, headers) {
   return keeper('gssv', {
-    offering, host, path, method, body, headers,
+    offering: keeperOffering(offering), host, path, method, body, headers,
     forceRegionIp: settings.force_region_ip || undefined,
   });
 }
@@ -761,6 +768,15 @@ let sectionLists = { recent: [], included: [], popular: [], new: [], leaving: []
 let genreSections = []; // [{name, data}]
 let catalogLoaded = false;
 let catalogFailed = false;
+// The app's Xcloud grace (src/pages/Cloud.jsx): a failed load is
+// not declared the moment it fails — the tab keeps its spinner
+// until ~10 s have passed since the attempt started, because the
+// streaming-token mint behind the load is often just slow. Only
+// then does the "not activated XGPU" text appear. Every attempt
+// (and every Retry) starts a fresh grace window.
+let catalogAttemptAt = 0;
+let catalogGraceTimer = null;
+const CATALOG_GRACE_MS = 10000;
 
 function emptySectionLists() {
   return { recent: [], included: [], popular: [], new: [], leaving: [], own: [], mkb: [], touch: [], all: [] };
@@ -817,15 +833,24 @@ function applyCatalogData(allTitles, sectionsIds) {
   titles = safe;
   catalogLoaded = true;
   catalogFailed = false;
+  if (catalogGraceTimer) { clearTimeout(catalogGraceTimer); catalogGraceTimer = null; }
   renderCatalog();
 }
 function clearCatalog() {
   titles = []; titleMap = {}; sectionLists = emptySectionLists();
   genreSections = []; catalogLoaded = false;
+  if (catalogGraceTimer) { clearTimeout(catalogGraceTimer); catalogGraceTimer = null; }
 }
 
 async function fetchRegions(offering) {
-  const res = await keeper('streamregions', { offering });
+  // The regions call mints the streaming token server-side, so
+  // it must carry the region-forcing IP exactly like the app's
+  // token requests (the keeper applies it as x-forwarded-for on
+  // the mint) — not just the data-plane calls in gssv() above.
+  const res = await keeper('streamregions', {
+    offering: keeperOffering(offering),
+    forceRegionIp: settings.force_region_ip || undefined,
+  });
   return (res && res.regions) || [];
 }
 function pickRegion(regions, wantedName) {
@@ -870,6 +895,8 @@ async function fetchOfficialTitleIds() {
 
 async function refreshCatalog() {
   if (!signedIn) { renderCatalog(); return; }
+  catalogAttemptAt = Date.now();
+  if (catalogGraceTimer) { clearTimeout(catalogGraceTimer); catalogGraceTimer = null; }
   try {
     const regions = await fetchRegions('cloud');
     const region = pickRegion(regions, settings.signaling_cloud);
@@ -1025,7 +1052,7 @@ function renderCatalog() {
     return;
   }
   if (!catalogLoaded) {
-    if (catalogFailed) {
+    if (catalogFailed && Date.now() - catalogAttemptAt >= CATALOG_GRACE_MS) {
       const box = el('div', 'state-box');
       box.appendChild(el('p', '', 'You have not activated XGPU or do not have XGPU permission in your region. Please check your account permissions or change the region in settings and try again.'));
       const retry = el('button', 'primary', 'Retry');
@@ -1034,6 +1061,16 @@ function renderCatalog() {
       body.appendChild(box);
     } else {
       body.appendChild(el('div', 'spinner', 'Loading…'));
+      if (catalogFailed && !catalogGraceTimer) {
+        // Failed, but still inside the grace window: keep the
+        // spinner and re-render when the window closes, so the
+        // failure text lands then — never instantly (the app's
+        // behaviour; a slow mint is not a missing permission).
+        catalogGraceTimer = setTimeout(() => {
+          catalogGraceTimer = null;
+          renderCatalog();
+        }, Math.max(0, CATALOG_GRACE_MS - (Date.now() - catalogAttemptAt)));
+      }
     }
     return;
   }

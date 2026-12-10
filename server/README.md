@@ -67,6 +67,21 @@ public_html/
   fresh sign-in kills outstanding links, and logout shreds them.
   All adopt failures return one generic `handoff_rejected` body —
   missing, expired, used and forged links are indistinguishable.
+- Streaming data plane (`gssv` / `streamregions`): the keeper's
+  offering vocabulary is `xcloud` / `xhome` — the frontend maps
+  its (and the app's) `cloud` / `home` words at the keeper
+  boundary (`keeperOffering()` in web/app.js) and the keeper
+  rejects anything else as `bad_request`. The `gssv` action
+  admits session signalling (`/v5/sessions/…`, both offerings)
+  plus the cloud catalog reads the Xcloud tab is built on
+  (`/v2/titles` and `/v2/titles/mru`, exact match with an
+  optional query string, xcloud only) — the app fetches those
+  from the region host with the same streaming token. Both
+  actions pass the request's `forceRegionIp` (the frontend sends
+  the `force_region_ip` setting, Korea by default) into the
+  token mint, which applies it as the `x-forwarded-for` header
+  on the GSSV login — the regions call included, since it is
+  the call that usually mints first.
 - Logout (Settings → Sign out) destroys the vault, the device key,
   cached streaming/lpt material, outstanding handoff links and
   the browser session. After logout the keeper holds nothing.

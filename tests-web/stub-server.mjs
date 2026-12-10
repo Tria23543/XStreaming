@@ -109,7 +109,16 @@ function keeper(req, res, url) {
         return json(res, { url: 'http://localhost/api/passkeeper.php?action=adopt&t=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef' });
       case 'logout': return json(res, { signedIn: false });
       case 'plan': return json(res, PLAN === 'active' ? EMERALD_ACTIVE : EMERALD_NONE);
-      case 'streamregions': return json(res, REGIONS);
+      case 'streamregions': {
+        // Mirror the real keeper's door check: only its own
+        // offering vocabulary is admitted ('xcloud'/'xhome') —
+        // the UI's 'cloud'/'home' words must be mapped by the
+        // frontend before they reach the keeper.
+        if (!['xcloud', 'xhome'].includes(input.offering)) {
+          return json(res, { error: 'bad_request' }, 400);
+        }
+        return json(res, REGIONS);
+      }
       case 'streamconnect': return json(res, { connected: true });
       case 'xbox': {
         const { host, path } = input;
@@ -124,7 +133,18 @@ function keeper(req, res, url) {
         return json(res, { error: 'stub_unhandled' }, 404);
       }
       case 'gssv': {
-        const { path, method } = input;
+        const { offering, path, method } = input;
+        // Mirror the real keeper's door checks: offering
+        // vocabulary + the data-plane path whitelist (session
+        // signalling for both offerings; the /v2/titles catalog
+        // reads for xcloud only, exact match + optional query).
+        const sessionPath = typeof path === 'string' && path.startsWith('/v5/sessions/');
+        const catalogPath = offering === 'xcloud' && typeof path === 'string'
+          && (path === '/v2/titles' || path.startsWith('/v2/titles?')
+            || path === '/v2/titles/mru' || path.startsWith('/v2/titles/mru?'));
+        if (!['xcloud', 'xhome'].includes(offering) || (!sessionPath && !catalogPath)) {
+          return json(res, { error: 'bad_request' }, 400);
+        }
         if (path === '/v2/titles') return json(res, V2_TITLES);
         if (path.startsWith('/v2/titles/mru')) return json(res, MRU);
         if (path.endsWith('/play')) return json(res, { sessionPath: '/v5/sessions/cloud/SESSION1' }, 202);

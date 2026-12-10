@@ -1413,9 +1413,21 @@ function action_gssv(): void
     $host = validated_host((string) ($input['host'] ?? ''), false);
     $path = (string) ($input['path'] ?? '');
     $method = strtoupper((string) ($input['method'] ?? 'GET'));
+    // Data-plane paths: session signalling for both offerings,
+    // plus the cloud catalog reads the Xcloud tab is built on —
+    // the app fetches /v2/titles and its MRU list from the region
+    // host with this same streaming token. The catalog paths are
+    // xcloud-only and matched exactly (a query string is allowed;
+    // no other /v2/ path is admitted).
+    $sessionPath = strpos($path, '/v5/sessions/') === 0;
+    $catalogPath = $offering === 'xcloud'
+        && ($path === '/v2/titles'
+            || strpos($path, '/v2/titles?') === 0
+            || $path === '/v2/titles/mru'
+            || strpos($path, '/v2/titles/mru?') === 0);
     if (!in_array($offering, ['xcloud', 'xhome'], true)
         || $host === null
-        || strpos($path, '/v5/sessions/') !== 0
+        || (!$sessionPath && !$catalogPath)
         || !path_is_clean($path)
         || !in_array($method, ['GET', 'POST', 'PUT', 'DELETE'], true)) {
         fail('bad_request', 400, 'gssv_proxy');
