@@ -1335,18 +1335,43 @@ function action_session(): void
     json_out($out);
 }
 
+/**
+ * A Microsoft correlation vector in the app's exact format
+ * (src/web/index.ts makeCorrelationVector): base64 of 16 random
+ * bytes with padding dropped (22 chars) plus a '.1' sequence
+ * suffix. Emerald's entitlements door is served this header by
+ * every working client of it — the app generates one per check;
+ * psbox, the other observed client, sends its static
+ * 'PSBoxProfile.1'.
+ */
+function make_correlation_vector(): string
+{
+    return substr(base64_encode(random_bytes(16)), 0, 22) . '.1';
+}
+
 function action_plan(): void
 {
     require_session();
     $vault = require_vault();
     $mp = ms_xsts($vault['sisuToken'], 'http://mp.microsoft.com/');
     $body = json_encode(['ProductIds' => PLAN_PRODUCT_IDS]);
+    // The app's emerald attempt sends psbox's four-header set —
+    // Authorization, Content-Type, x-ms-api-version, ms-cv —
+    // "nothing else" (src/web/index.ts runAttempt). The keeper
+    // previously sent NO ms-cv and an extra Cache-Control the app
+    // never sends on this door, and emerald answered HTTP 400
+    // (live keeper log: 'plan emerald_status_400' +
+    // 'error plan plan_check_failed', 2026-12-10, from both the
+    // real frontend and a server diagnostic). The request now
+    // matches the app's shape field for field: same URL + query,
+    // same mp-RP XSTS token, same Authorization format, same
+    // body bytes, and exactly those four headers.
     [$status, , $data, $raw] = http_json('POST',
         'https://emerald.xboxservices.com/xboxcomfd/entitlements/bulk?locale=en-US', [
-            'Authorization'      => xbl_auth_header($mp),
-            'X-MS-API-Version'   => '1.0',
-            'Content-Type'       => 'application/json',
-            'Cache-Control'      => 'no-store, must-revalidate, no-cache',
+            'Authorization'    => xbl_auth_header($mp),
+            'Content-Type'     => 'application/json',
+            'x-ms-api-version' => '1.0',
+            'ms-cv'            => make_correlation_vector(),
         ], $body);
     if ($status !== 200 || $data === null) {
         klog('plan', 'emerald_status_' . $status);

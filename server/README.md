@@ -53,6 +53,17 @@ public_html/
   WEB-BUILD-2026-12-10.md for why (this client has no device-code
   flow, and the desktop page is the one redirect a browser can
   actually land on and copy).
+- Plan check (`?action=plan`): the emerald entitlements request
+  is the app's frozen recipe, field for field — POST
+  `emerald.xboxservices.com/xboxcomfd/entitlements/bulk?locale=en-US`,
+  an XSTS token minted for `http://mp.microsoft.com/`, body
+  `{"ProductIds":[the six plan IDs]}`, and psbox's four-header
+  set (Authorization, Content-Type, `x-ms-api-version: 1.0`,
+  `ms-cv` — a fresh correlation vector in the app's
+  makeCorrelationVector format) and nothing else. An earlier
+  keeper build sent no `ms-cv` and an extra `Cache-Control`;
+  emerald answered HTTP 400 (`plan emerald_status_400` in the
+  live log, 2026-12-10). Do not add headers to this request.
 - One-tap sign-in handoff: a browser that is already signed in can
   mint a single-use link (`?action=handoff`, POST, session +
   same-origin required) that is valid for 10 minutes. Opening it
