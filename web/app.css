@@ -167,6 +167,8 @@ dialog textarea { width: 100%; background: var(--surface2); color: var(--text);
   .tabs button.active { background: var(--green); color: #fff; }
   .tabs .nav-ico { font-size: 20px; }
   .game-grid { grid-template-columns: repeat(auto-fill, minmax(110px, 1fr)); }
+  .search-row { display: flex; }
+  .search-row #searchBox { flex: 1; width: 100%; margin-left: 0; }
   .console-list { grid-template-columns: 1fr; }
   #streamWrap { height: calc(100vh - 57px); }
 }
