@@ -10,6 +10,7 @@ import {
   getPressedButtons,
   setGpState,
   resetButtonState,
+  applyVirtualStickMove,
 } from '../src/common/gamepadState';
 import {GAMEPAD_MAPING} from '../src/common';
 
@@ -80,5 +81,53 @@ describe('resetButtonState', () => {
     expect(gpState.DPadLeft).toBe(0);
     expect(gpState.RightTrigger).toBe(1);
     expect(gpState.RightThumbYAxis).toBe(-0.75);
+  });
+});
+
+// v6.3.30: virtual-stick Y was inverted. The Joystick reports
+// dist.y down-positive (finger below centre = positive) and gpState
+// Y is down-positive too (the convention the player bundle
+// consumes; the physical path negates GCController's up-positive
+// yAxis to reach it). Pushing the on-screen stick UP must therefore
+// produce a NEGATIVE gpState Y, and DOWN a positive one — the same
+// values a physical pad produces for the same directions.
+describe('applyVirtualStickMove', () => {
+  it('left stick up (dist.y negative) gives negative LeftThumbYAxis', () => {
+    applyVirtualStickMove('left', {dist: {x: 0, y: -0.8}});
+    expect(gpState.LeftThumbYAxis).toBe(-0.8);
+  });
+
+  it('left stick down (dist.y positive) gives positive LeftThumbYAxis', () => {
+    applyVirtualStickMove('left', {dist: {x: 0, y: 0.8}});
+    expect(gpState.LeftThumbYAxis).toBe(0.8);
+  });
+
+  it('right stick up gives negative RightThumbYAxis', () => {
+    applyVirtualStickMove('right', {dist: {x: 0, y: -0.6}});
+    expect(gpState.RightThumbYAxis).toBe(-0.6);
+  });
+
+  it('right stick down gives positive RightThumbYAxis', () => {
+    applyVirtualStickMove('right', {dist: {x: 0, y: 0.6}});
+    expect(gpState.RightThumbYAxis).toBe(0.6);
+  });
+
+  it('X axes pass through right-positive on both sticks', () => {
+    applyVirtualStickMove('left', {dist: {x: -0.5, y: 0}});
+    applyVirtualStickMove('right', {dist: {x: 0.5, y: 0}});
+    expect(gpState.LeftThumbXAxis).toBe(-0.5);
+    expect(gpState.RightThumbXAxis).toBe(0.5);
+  });
+
+  it('moving one stick does not touch the other', () => {
+    applyVirtualStickMove('left', {dist: {x: 0.3, y: -0.3}});
+    expect(gpState.RightThumbXAxis).toBe(0);
+    expect(gpState.RightThumbYAxis).toBe(0);
+  });
+
+  it('string dist values are normalised to numbers', () => {
+    applyVirtualStickMove('left', {dist: {x: '0.25', y: '-0.25'}});
+    expect(gpState.LeftThumbXAxis).toBe(0.25);
+    expect(gpState.LeftThumbYAxis).toBe(-0.25);
   });
 });

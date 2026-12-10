@@ -39,6 +39,7 @@ import {
   getPressedButtons,
   setGpState,
   resetButtonState,
+  applyVirtualStickMove,
 } from '../common/gamepadState';
 
 const log = debugFactory('StreamScreen');
@@ -1405,28 +1406,10 @@ function StreamScreen({navigation, route}) {
     }, 50);
   }, []);
 
-  // Virtual gamepad move joystick
+  // Virtual gamepad move joystick (logic in common/gamepadState so
+  // the axis sign convention is regression-tested)
   const handleStickMove = React.useCallback((id, data) => {
-    // console.log('handleStickMove:', id, data);
-    let leveledX = data.dist.x;
-    let leveledY = data.dist.y;
-
-    // Normalize strings to numbers: toFixed is a Number method, so the
-    // old "fix-up" (calling it on a string) would itself have thrown.
-    if (typeof leveledX === 'string') {
-      leveledX = parseFloat(leveledX) || 0;
-    }
-    if (typeof leveledY === 'string') {
-      leveledY = parseFloat(leveledY) || 0;
-    }
-
-    if (id === 'right') {
-      gpState.RightThumbXAxis = Number(leveledX);
-      gpState.RightThumbYAxis = Number(-leveledY);
-    } else {
-      gpState.LeftThumbXAxis = Number(leveledX);
-      gpState.LeftThumbYAxis = Number(-leveledY);
-    }
+    applyVirtualStickMove(id, data);
   }, []);
 
   const requestVirtualGamepad = () => {

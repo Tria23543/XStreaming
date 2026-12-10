@@ -106,3 +106,36 @@ export const resetButtonState = (): void => {
     gpState[k] = 0;
   });
 };
+
+// Virtual (on-screen) stick move -> gpState axes. The Joystick
+// component reports dist.x/dist.y in screen coordinates: right and
+// DOWN are positive (distY = fingerY - wrapperRadius). gpState uses
+// the same down-positive Y convention the player bundle consumes
+// (it maps Gamepad-API axes[1]/[3] straight into
+// Left/RightThumbYAxis and negates only on the wire frame), which
+// is why the physical-pad path negates GCController's up-positive
+// yAxis. So the virtual values pass through unnegated.
+export const applyVirtualStickMove = (
+  id: string,
+  data: {dist: {x: number | string; y: number | string}},
+): void => {
+  let leveledX = data.dist.x;
+  let leveledY = data.dist.y;
+
+  // Normalize strings to numbers: toFixed is a Number method, so the
+  // old "fix-up" (calling it on a string) would itself have thrown.
+  if (typeof leveledX === 'string') {
+    leveledX = parseFloat(leveledX) || 0;
+  }
+  if (typeof leveledY === 'string') {
+    leveledY = parseFloat(leveledY) || 0;
+  }
+
+  if (id === 'right') {
+    gpState.RightThumbXAxis = Number(leveledX);
+    gpState.RightThumbYAxis = Number(leveledY);
+  } else {
+    gpState.LeftThumbXAxis = Number(leveledX);
+    gpState.LeftThumbYAxis = Number(leveledY);
+  }
+};
