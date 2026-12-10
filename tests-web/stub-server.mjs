@@ -104,6 +104,9 @@ function keeper(req, res, url) {
         if (!SIGNED_IN) return json(res, { authUrl: 'https://login.live.com/stub' });
         return json(res, { authUrl: 'https://login.live.com/stub' });
       case 'complete': return json(res, { signedIn: true });
+      case 'handoff':
+        if (!SIGNED_IN) return json(res, { error: 'not_signed_in' }, 401);
+        return json(res, { url: 'http://localhost/api/passkeeper.php?action=adopt&t=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef' });
       case 'logout': return json(res, { signedIn: false });
       case 'plan': return json(res, PLAN === 'active' ? EMERALD_ACTIVE : EMERALD_NONE);
       case 'streamregions': return json(res, REGIONS);

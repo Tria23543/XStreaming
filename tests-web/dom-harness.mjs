@@ -229,9 +229,24 @@ if (mode === 'signedin') {
     'Joystick edge compensation', 'Virtual gamepad', 'Virtual Opacity',
     'Customize virtual buttons', 'Audio bitrate', 'Set region',
     'Signal server (xCloud)', 'Power on when streaming', 'IPv6',
-    'Signal server (xHome)', 'About', 'Feedback', 'Logout']) {
+    'Signal server (xHome)', 'About', 'Feedback',
+    'Sign-in link for another device', 'Logout']) {
     ok(settingsText.includes(label), 'settings row: ' + label);
   }
+
+  // Sign-in link (keeper handoff): button present signed in, tap
+  // mints via the keeper and the adopt link displays with a Copy
+  // affordance.
+  const handoffBtn = doc.querySelector('#btnHandoff');
+  ok(!!handoffBtn, 'sign-in link button present while signed in');
+  handoffBtn.click();
+  await waitFor(() => {
+    const input = doc.querySelector('#handoffLinkText');
+    return input && input.value.includes('action=adopt');
+  }, 'sign-in link displays after tap');
+  ok(true, 'sign-in link displays after tap');
+  ok(!!doc.querySelector('#btnCopyHandoff'), 'sign-in link has a Copy button');
+  ok(doc.querySelector('#handoffLinkText').readOnly, 'sign-in link text is selectable (readonly input)');
   const selects = [...doc.querySelectorAll('#settingsBody select')].map(s => s.value);
   ok(selects.includes('1080P(HQ)'), 'settings default resolution 1080P(HQ)');
   ok(selects.includes('168.126.63.1'), 'settings default region Korea IP');
@@ -280,6 +295,9 @@ if (mode === 'signedout') {
   nav('settings');
   await sleep(300);
   ok(!text('#settingsBody').includes('Logout'), 'no Logout row while signed out');
+  ok(!doc.querySelector('#btnHandoff'), 'no sign-in link button while signed out');
+  ok(!text('#settingsBody').includes('Sign-in link for another device'),
+    'no sign-in link row while signed out');
   ok(text('#settingsBody').includes('About'), 'About row present while signed out');
   ok(!allText().includes('kept on this device only'), 'removed settings note stays removed');
 }

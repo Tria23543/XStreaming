@@ -101,6 +101,10 @@ button.danger { color: #ff8a80; }
 .setting-row select, .setting-row input[type="number"] { background: var(--surface2); color: var(--text);
   border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px; font-size: 15px; min-width: 170px; }
 .settings-note { color: var(--muted); font-size: 14px; margin: 18px 2px; }
+.handoff-panel { display: flex; align-items: center; gap: 10px; margin: -2px 0 10px; }
+.handoff-panel input { flex: 1; min-width: 0; background: var(--surface2); color: var(--text);
+  border: 1px solid var(--border); border-radius: 6px; padding: 9px 10px; font-size: 14px; }
+.handoff-panel .signin-error { margin: 0; }
 
 /* Stream */
 #view-stream.visible { display: block; max-width: none; margin: 0; }

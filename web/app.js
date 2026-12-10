@@ -1376,6 +1376,43 @@ function renderSettings() {
   feedback.addEventListener('click', () => showView('feedback'));
   body.appendChild(feedback);
   if (signedIn || profile) {
+    // One-tap sign-in link for another device (keeper handoff):
+    // minting needs a live session, so the row exists only signed in,
+    // exactly like Logout below.
+    const linkRow = rowShell('Sign-in link for another device');
+    const getBtn = el('button', 'ghost', 'Get link');
+    getBtn.id = 'btnHandoff';
+    getBtn.addEventListener('click', doHandoff);
+    linkRow.appendChild(getBtn);
+    body.appendChild(linkRow);
+    if (handoffLink || handoffError) {
+      const panel = el('div', 'handoff-panel');
+      panel.id = 'handoffPanel';
+      if (handoffLink) {
+        const input = el('input');
+        input.id = 'handoffLinkText';
+        input.type = 'text';
+        input.readOnly = true;
+        input.value = handoffLink;
+        const copyBtn = el('button', 'ghost', 'Copy');
+        copyBtn.id = 'btnCopyHandoff';
+        copyBtn.addEventListener('click', async () => {
+          try { await navigator.clipboard.writeText(handoffLink); }
+          catch (e) {
+            input.select();
+            try { document.execCommand('copy'); } catch (e2) {}
+          }
+          copyBtn.textContent = 'Copied';
+          setTimeout(() => { copyBtn.textContent = 'Copy'; }, 1500);
+        });
+        panel.appendChild(input);
+        panel.appendChild(copyBtn);
+      }
+      if (handoffError) panel.appendChild(el('p', 'signin-error', handoffError));
+      body.appendChild(panel);
+    }
+  }
+  if (signedIn || profile) {
     const out = rowShell('Logout', profile ? 'Current user: ' + (profile.displayName || profile.gamertag || '') : 'Logout');
     out.classList.add('link');
     out.appendChild(el('span', 'chev', '›'));
@@ -1383,8 +1420,25 @@ function renderSettings() {
     body.appendChild(out);
   }
 }
+let handoffLink = null;
+let handoffError = null;
+async function doHandoff() {
+  const btn = $('#btnHandoff');
+  if (btn) btn.disabled = true;
+  handoffError = null;
+  try {
+    const res = await keeper('handoff', {});
+    if (!res || !res.url) throw new Error('no_url');
+    handoffLink = res.url;
+  } catch (e) {
+    handoffLink = null;
+    handoffError = 'Could not create a sign-in link. Please try again.';
+  }
+  renderSettings();
+}
 async function doLogout() {
   try { await keeper('logout', {}); } catch (e) {}
+  handoffLink = null; handoffError = null;
   signedIn = false; xuid = null; profile = null; consoles = null;
   regionNames = { cloud: null, home: null };
   clearSnapshot();
