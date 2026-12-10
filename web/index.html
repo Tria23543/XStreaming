@@ -127,19 +127,17 @@
 
     <!-- Stream -->
     <section class="view" id="view-stream">
-      <header class="view-head">
-        <button class="ghost back-btn">←</button>
-        <h1 id="streamTitle">Stream</h1>
-        <button class="ghost" id="btnQuickMenu">Quick menu</button>
-        <button class="ghost danger" id="btnStreamDisconnect">Disconnect</button>
-      </header>
+      <!-- No header/title bar: the app's stream screen is the
+           picture plus the floating quick-menu control alone
+           (Disconnect lives inside that menu). -->
       <div id="streamWrap">
         <iframe id="playerFrame" title="Stream player" allow="autoplay; fullscreen; gamepad"></iframe>
         <div id="streamConnecting" class="stream-status">Connecting…</div>
         <div id="streamFailed" class="stream-status" hidden>
           <p>The stream page failed to load. Please go back and try again.</p>
-          <button class="primary" onclick="document.querySelector('#btnStreamDisconnect').click()">Disconnect</button>
+          <button class="primary" id="btnStreamFailedDisconnect">Disconnect</button>
         </div>
+        <button id="btnQuickMenu" class="quick-menu" aria-label="Quick menu">☰</button>
         <div id="perfStrip" class="perf-strip" hidden></div>
         <div id="virtualPad" hidden></div>
         <div id="quickMenuPanel" class="quick-menu-panel" hidden></div>

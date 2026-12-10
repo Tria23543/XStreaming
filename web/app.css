@@ -115,54 +115,71 @@ button.danger { color: #ff8a80; }
 .handoff-panel .signin-error { margin: 0; }
 
 /* Stream — full-screen like the app: the player fills the
-   viewport, chrome (tab bar / sidebar) is gone, and the header
-   floats over the picture so back / quick menu / disconnect
-   stay reachable. (The iframe rule previously targeted #player
-   while the element is #playerFrame, so the player rendered at
-   the default 300x150 in the top-left under the header.) */
+   viewport, chrome (tab bar / sidebar) is gone, and there is
+   NO header/title bar over the picture. The only persistent
+   control is the app's floating quick-menu button at its
+   frozen v6.3.16 geometry (44x44 box, right 5 / bottom 5,
+   zIndex 10 — Stream.jsx styles.quickMenu + the size-28
+   Paper IconButton); Disconnect lives inside that menu.
+   (The iframe rule previously targeted #player while the
+   element is #playerFrame, so the player rendered at the
+   default 300x150 in the top-left.) */
 #view-stream.visible { display: block; max-width: none; margin: 0;
   position: fixed; inset: 0; z-index: 30; background: #000; }
 #main:has(#view-stream.visible) { padding: 0; }
 #app:has(#view-stream.visible) #sidebar,
 #app:has(#view-stream.visible) .tabs { display: none; }
-#view-stream .view-head { position: absolute; top: 0; left: 0; right: 0; z-index: 6;
-  margin: 0; padding: calc(10px + env(safe-area-inset-top)) 12px 10px;
-  background: linear-gradient(180deg, rgba(0,0,0,.65), rgba(0,0,0,0)); }
-#view-stream .view-head h1 { font-size: 18px; flex: 1; min-width: 0;
-  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 #streamWrap { position: absolute; inset: 0; background: #000; }
 #playerFrame { width: 100%; height: 100%; border: 0; display: block; }
 .stream-status { position: absolute; top: 72px; left: 50%; transform: translateX(-50%); z-index: 6;
   background: rgba(0,0,0,.65); padding: 8px 16px; border-radius: 20px; font-size: 14px; }
-.perf-strip { position: absolute; top: 0; left: 0; right: 0; text-align: center;
+.perf-strip { position: absolute; top: 0; left: 0; right: 0; text-align: center; z-index: 5;
   background: rgba(0,0,0,.5); color: #fff; font-size: 13px; padding: 5px; }
-.quick-menu { position: absolute; right: 18px; bottom: 18px; width: 46px; height: 46px;
-  border-radius: 50%; border: 1px solid var(--border); background: rgba(27,27,27,.85);
-  color: #fff; font-size: 20px; z-index: 5; }
-.quick-menu-panel { position: absolute; right: 18px; bottom: 74px; z-index: 5;
+.quick-menu { position: absolute; right: 5px; bottom: 5px; width: 44px; height: 44px;
+  border: 0; border-radius: 50%; background: transparent; padding: 0;
+  color: #fff; font-size: 28px; line-height: 1; z-index: 10;
+  text-shadow: 0 1px 4px rgba(0,0,0,.8); touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent; }
+.quick-menu-panel { position: absolute; right: 5px; bottom: 54px; z-index: 11;
   background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
   padding: 8px; display: flex; flex-direction: column; min-width: 200px; }
 .quick-menu-panel button { background: none; border: 0; color: var(--text);
   text-align: left; padding: 10px 12px; border-radius: 6px; font-size: 15px; }
 .quick-menu-panel button:hover { background: var(--surface2); }
 
-/* Virtual gamepad overlay (positions mirror the app's v6.3.16 layout) */
-#gamepadOverlay { position: absolute; inset: 0; pointer-events: none; z-index: 4; }
-#gamepadOverlay .cluster { position: absolute; bottom: 84px; display: flex; gap: 10px; align-items: flex-end; }
-#gamepadOverlay .cluster.left { left: 26px; }
-#gamepadOverlay .cluster.right { right: 84px; }
-.gp-btn { pointer-events: auto; width: 52px; height: 52px; border-radius: 50%;
-  background: rgba(255,255,255,.14); border: 1px solid rgba(255,255,255,.35);
-  color: #fff; font-weight: 700; display: flex; align-items: center; justify-content: center;
-  user-select: none; touch-action: none; }
-.gp-btn.a { background: rgba(16,124,16,.55); }
-.gp-btn.b { background: rgba(196,43,28,.55); }
-.gp-btn.x { background: rgba(27,110,189,.55); }
-.gp-btn.y { background: rgba(196,160,10,.6); }
-.gp-stick { pointer-events: auto; width: 104px; height: 104px; border-radius: 50%;
-  background: rgba(255,255,255,.08); border: 1px solid rgba(255,255,255,.3); position: relative; touch-action: none; }
-.gp-stick .nub { position: absolute; width: 46px; height: 46px; border-radius: 50%;
-  background: rgba(255,255,255,.25); left: 29px; top: 29px; }
+/* Virtual gamepad overlay. The app's wrap is absolute inset 0
+   at zIndex 9 with pointerEvents box-none (VirtualGamepad /
+   CustomVirtualGamepad), so the pad floats over the picture
+   and only its controls take touches. This rule set previously
+   targeted #gamepadOverlay/.gp-btn/.gp-stick — names the
+   parity rewrite's markup (#virtualPad/.pad-btn/.pad-stick)
+   never used — so the overlay was an unpositioned div in flow
+   AFTER the 100%-height iframe and every button rendered
+   below the viewport (owner-hit live 2026-12-10: streaming
+   with no gamepad). */
+#virtualPad { position: absolute; inset: 0; pointer-events: none; z-index: 9; }
+#virtualPad .pad-btn { position: absolute; pointer-events: auto; padding: 0;
+  border-radius: 50%; background: rgba(255,255,255,.14);
+  border: 1px solid rgba(255,255,255,.35); color: #fff;
+  font-size: 12px; font-weight: 700; display: flex; align-items: center;
+  justify-content: center; user-select: none; -webkit-user-select: none;
+  touch-action: none; -webkit-tap-highlight-color: transparent; }
+#virtualPad .pad-btn.active { background: rgba(255,255,255,.4); }
+#virtualPad .pad-dpad { position: absolute; pointer-events: none; }
+#virtualPad .dpad-seg { position: absolute; pointer-events: auto; padding: 0;
+  background: rgba(255,255,255,.10); border: 1px solid rgba(255,255,255,.35);
+  color: #fff; font-size: 12px; display: flex; align-items: center;
+  justify-content: center; user-select: none; -webkit-user-select: none;
+  touch-action: none; -webkit-tap-highlight-color: transparent; }
+#virtualPad .dpad-seg.active { background: rgba(255,255,255,.4); }
+#virtualPad .pad-stick { position: absolute; pointer-events: auto;
+  border-radius: 50%; background: rgba(255,255,255,.08);
+  border: 1px solid rgba(255,255,255,.3); touch-action: none;
+  -webkit-tap-highlight-color: transparent; }
+#virtualPad .pad-stick .nub { position: absolute; width: 46%; height: 46%;
+  border-radius: 50%; background: rgba(255,255,255,.25);
+  left: 50%; top: 50%; transform: translate(-50%, -50%);
+  pointer-events: none; }
 
 /* Sign-in dialog */
 dialog { background: var(--surface); color: var(--text); border: 1px solid var(--border);
@@ -378,8 +395,5 @@ button.primary:disabled { background: var(--surface2); color: var(--muted); curs
 .stream-modal-card p { line-height: 1.5; }
 .stream-modal-card input[type="text"] { width: 100%; background: var(--surface2); color: var(--text);
   border: 1px solid var(--border); border-radius: 6px; padding: 10px; margin-bottom: 14px; }
-.quick-menu-panel { max-height: calc(100vh - 120px); overflow-y: auto; min-width: 250px; }
+.quick-menu-panel { max-height: calc(100vh - 70px); overflow-y: auto; min-width: 250px; }
 .quick-menu-panel .qm-sep { height: 1px; background: var(--border); margin: 4px 0; }
-
-/* Custom-layout gamepad elements share .gp-btn geometry via inline styles */
-#gamepadOverlay .gp-el { position: absolute; pointer-events: auto; }

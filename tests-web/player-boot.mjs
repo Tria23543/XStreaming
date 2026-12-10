@@ -8,8 +8,14 @@
  *    router 404 error boundary, launch config intact through
  *    injectedObjectJson();
  *  - the stream view is full-screen like the app: player fills
- *    the viewport, tab bar gone, quick menu / disconnect
- *    reachable.
+ *    the viewport, tab bar gone, no persistent header/title bar,
+ *    only the floating quick-menu control (v6.3.16 geometry:
+ *    44x44 at right 5 / bottom 5) with Disconnect inside it;
+ *  - at phone landscape (844x390) the virtual gamepad overlay
+ *    appears over the player once connected (app default on,
+ *    opacity honoured), its buttons sit at the app anchors
+ *    above the iframe, and a touch on A reaches the player as a
+ *    gamepad input message.
  * jsdom has no layout and stubs the bundle, so this runs headless
  * Chrome (puppeteer-core from /tmp/domtest, binary from the
  * puppeteer cache) against the stub keeper.
@@ -104,6 +110,10 @@ try {
     () => [...document.querySelectorAll('#titleBody button')]
       .some(b => b.textContent === 'Start game'), { timeout: 10000 });
   await fetch(base + '__reset', { method: 'POST' });
+  /* Phone landscape for the stream screen (the owner's play
+   * orientation); the pad layout derives from the size at
+   * stream start, like the app. */
+  await page.setViewport({ width: 844, height: 390, isMobile: true, hasTouch: true });
   await page.evaluate(() => {
     [...document.querySelectorAll('#titleBody button')]
       .find(b => b.textContent === 'Start game').click();
@@ -150,17 +160,19 @@ try {
     && injected.settings && injected.settings.resolution === '1080P(HQ)',
     'launch config intact through injectedObjectJson (streamType/resolution)');
 
-  /* Full-screen stream layout at phone width. */
+  /* Full-screen stream layout at phone landscape: no header,
+   * only the app's floating quick-menu control. */
   const layout = await page.evaluate(() => {
     const f = document.querySelector('#playerFrame').getBoundingClientRect();
     const tabs = document.querySelector('.tabs');
     const qm = document.querySelector('#btnQuickMenu').getBoundingClientRect();
-    const dc = document.querySelector('#btnStreamDisconnect').getBoundingClientRect();
     return {
       frame: { x: f.x, y: f.y, w: f.width, h: f.height },
       tabsDisplay: getComputedStyle(tabs).display,
       qm: { x: qm.x, y: qm.y, w: qm.width, h: qm.height },
-      dc: { x: dc.x, y: dc.y, w: dc.width, h: dc.height },
+      header: !!document.querySelector('#view-stream .view-head'),
+      title: !!document.querySelector('#streamTitle'),
+      disconnectBtn: !!document.querySelector('#btnStreamDisconnect'),
       vw: window.innerWidth, vh: window.innerHeight,
     };
   });
@@ -169,15 +181,104 @@ try {
     'player fills the viewport (' + layout.frame.w + 'x' + layout.frame.h
     + ' vs ' + layout.vw + 'x' + layout.vh + ')');
   ok(layout.tabsDisplay === 'none', 'bottom tab bar hidden while streaming');
-  ok(layout.qm.w > 0 && layout.qm.x >= 0 && layout.qm.x + layout.qm.w <= layout.vw
-    && layout.qm.y >= 0 && layout.qm.y + layout.qm.h <= layout.vh,
-    'quick menu button reachable inside viewport');
-  ok(layout.dc.w > 0 && layout.dc.x >= 0 && layout.dc.x + layout.dc.w <= layout.vw,
-    'disconnect button reachable inside viewport');
+  ok(!layout.header && !layout.title && !layout.disconnectBtn,
+    'no persistent stream header/title/disconnect bar over the game');
+  ok(Math.abs(layout.qm.w - 44) < 1 && Math.abs(layout.qm.h - 44) < 1
+    && Math.abs((layout.vw - (layout.qm.x + layout.qm.w)) - 5) < 1
+    && Math.abs((layout.vh - (layout.qm.y + layout.qm.h)) - 5) < 1,
+    'quick menu is the app floating control (44x44 at right 5/bottom 5, got '
+    + layout.qm.w + 'x' + layout.qm.h + ' @' + layout.qm.x + ',' + layout.qm.y + ')');
+
+  /* Connected: the bundle announces it; the stub cannot finish
+   * a real WebRTC handshake, so deliver the bundle's own
+   * connectionstate message to the parent exactly as the
+   * bridge would. The virtual gamepad must appear over the
+   * player (setting default on). */
+  await frame.evaluate(() => {
+    window.__gpMsgs = [];
+    window.addEventListener('message', (e) => {
+      try {
+        const d = typeof e.data === 'string' ? JSON.parse(e.data) : e.data;
+        if (d && d.type === 'gamepad') window.__gpMsgs.push(d.value);
+      } catch (err) {}
+    });
+  });
+  await page.evaluate(() => {
+    window.postMessage(JSON.stringify(
+      { type: 'connectionstate', message: 'connected' }), '*');
+  });
+  await sleep(400);
+  await page.evaluate(() => {
+    const t = document.querySelector('#tipsConfirm');
+    if (t && !document.querySelector('#tipsModal').hidden) t.click();
+  });
+  await sleep(200);
+  const pad = await page.evaluate(() => {
+    const p = document.querySelector('#virtualPad');
+    const pr = p.getBoundingClientRect();
+    const btns = [...p.querySelectorAll('.pad-btn')];
+    const a = btns.find(b => (b.getAttribute('aria-label') || b.textContent) === 'A');
+    const ar = a ? a.getBoundingClientRect() : null;
+    const cx = ar ? ar.x + ar.width / 2 : -1;
+    const cy = ar ? ar.y + ar.height / 2 : -1;
+    const hit = (cx >= 0 && cy >= 0) ? document.elementFromPoint(cx, cy) : null;
+    const qm = document.querySelector('#btnQuickMenu').getBoundingClientRect();
+    return {
+      hidden: p.hidden,
+      opacity: getComputedStyle(p).opacity,
+      rect: { x: pr.x, y: pr.y, w: pr.width, h: pr.height },
+      btnCount: btns.length,
+      segs: p.querySelectorAll('.dpad-seg').length,
+      sticks: p.querySelectorAll('.pad-stick').length,
+      a: ar ? { x: ar.x, y: ar.y, w: ar.width, h: ar.height } : null,
+      hitIsA: !!a && (hit === a || a.contains(hit)),
+      qmOverlapA: !!ar && !(qm.x + qm.width <= ar.x || ar.x + ar.width <= qm.x
+        || qm.y + qm.height <= ar.y || ar.y + ar.height <= qm.y),
+      vw: window.innerWidth, vh: window.innerHeight,
+    };
+  });
+  ok(!pad.hidden && pad.rect.w === pad.vw && pad.rect.h === pad.vh,
+    'virtual gamepad overlay visible over the full viewport once connected');
+  ok(pad.opacity === '0.6', 'virtual gamepad honours opacity setting (got ' + pad.opacity + ')');
+  ok(pad.btnCount >= 13 && pad.segs === 4 && pad.sticks === 2,
+    'virtual gamepad has buttons/dpad/sticks (' + pad.btnCount + '/'
+    + pad.segs + '/' + pad.sticks + ')');
+  ok(!!pad.a && pad.a.x >= 0 && pad.a.y >= 0
+    && pad.a.x + pad.a.w <= pad.vw && pad.a.y + pad.a.h <= pad.vh,
+    'A button inside the landscape viewport (got ' + JSON.stringify(pad.a) + ')');
+  ok(!!pad.a && Math.abs((pad.vw - (pad.a.x + pad.a.w)) - 70) < 1
+    && Math.abs((pad.vh - (pad.a.y + pad.a.h)) - 50) < 1,
+    'A button at the app anchor (right 70/bottom 50)');
+  ok(pad.hitIsA, 'A button is the top element at its centre (above the iframe)');
+  ok(!pad.qmOverlapA, 'quick menu clears the A button (v6.3.16 geometry)');
+
+  /* Touch A: the press must reach the player as gamepad input. */
+  let touchOk = false;
+  if (pad.a && pad.a.x >= 0 && pad.a.y >= 0
+      && pad.a.x + pad.a.w <= pad.vw && pad.a.y + pad.a.h <= pad.vh) {
+    await page.touchscreen.touchStart(pad.a.x + pad.a.w / 2, pad.a.y + pad.a.h / 2);
+    await sleep(250);
+    const msgs = await frame.evaluate(() => window.__gpMsgs || []);
+    touchOk = msgs.some(m => m && m.A === 1);
+    await page.touchscreen.touchEnd();
+    await sleep(200);
+  }
+  ok(touchOk, 'touch on A reaches the player as gamepad input (A=1)');
+
   await page.evaluate(() => document.querySelector('#btnQuickMenu').click());
   await sleep(300);
-  ok(await page.evaluate(() => !document.querySelector('#quickMenuPanel').hidden),
-    'quick menu panel opens over the player');
+  const qmState = await page.evaluate(() => ({
+    open: !document.querySelector('#quickMenuPanel').hidden,
+    items: [...document.querySelectorAll('#quickMenuPanel .qm-item')]
+      .map(b => b.textContent),
+  }));
+  ok(qmState.open, 'quick menu panel opens over the player');
+  ok(qmState.items.includes('Disconnect') && qmState.items.includes('Cancel'),
+    'disconnect reachable inside the quick menu (app route)');
+  await page.evaluate(() => {
+    [...document.querySelectorAll('#quickMenuPanel .qm-item')]
+      .find(b => b.textContent === 'Cancel').click();
+  });
 
   /* Fallback transport: '#/?cfg=...' must also boot the root
    * route with the config intact (storage-unavailable path). */

@@ -138,6 +138,37 @@ function getDefaultButtons(width, height) {
     B('RightStick', width - 255, height - 155),
   ];
 }
+// The STANDARD pad's geometry (components/VirtualGamepad.tsx,
+// used when no custom layout is chosen): 40x40 buttons at the
+// app's anchors, converted to top-left x/y. This is NOT the
+// custom-layout default above — e.g. A sits at right 70 /
+// bottom 50 here, clearing the floating quick menu at
+// right 5 / bottom 5 by the v6.3.16 margins; the custom
+// default would put A under it.
+function getStandardButtons(width, height) {
+  const nexusLeft = width * 0.5 - 20;
+  const viewLeft = width * 0.5 - 100;
+  const menuLeft = width * 0.5 + 60;
+  const B = (name, x, y, extra) => ({ name, x, y, scale: 1, show: true, ...(extra || {}) });
+  return [
+    B('LeftTrigger', 20, 40),
+    B('RightTrigger', width - 60, 40),
+    B('LeftShoulder', 20, 100),
+    B('RightShoulder', width - 60, 100),
+    B('A', width - 110, height - 90),
+    B('B', width - 70, height - 130),
+    B('X', width - 150, height - 130),
+    B('Y', width - 110, height - 170),
+    B('LeftThumb', 130, height - 90),
+    B('RightThumb', width - 250, height - 60),
+    B('View', viewLeft, height - 50),
+    B('Nexus', nexusLeft, height - 50),
+    B('Menu', menuLeft, height - 50),
+    B('Dpad', 30, height - 130, { width: 76, height: 80 }),
+    B('LeftStick', 100, height - 210),
+    B('RightStick', width - 280, height - 180),
+  ];
+}
 const GP_BUTTON_NAMES = ['LeftTrigger', 'RightTrigger', 'LeftShoulder', 'RightShoulder',
   'A', 'B', 'X', 'Y', 'LeftThumb', 'RightThumb', 'View', 'Nexus', 'Menu'];
 // The renderer's validation (components/CustomVirtualGamepad.tsx):
@@ -1993,13 +2024,16 @@ function startStream(mode, targetId, targetName) {
   streamCtx = { mode, targetId, targetName, status: 'connecting', powerOffOnExit: false };
   perfCarry = { br: null, decode: null };
   showView('stream');
-  $('#streamTitle').textContent = targetName || (mode === 'xcloud' ? 'Cloud game' : 'Console');
   $('#streamConnecting').hidden = false;
   $('#streamConnecting').textContent = 'Connecting…';
   $('#streamFailed').hidden = true;
   $('#quickMenuPanel').hidden = true;
   applyPerfVisibility();
   $('#perfStrip').textContent = '';
+  // The app mounts the pad hidden and shows it on CONNECTED
+  // (when the setting is on); a previous stream's toggle must
+  // not leak into this one.
+  vpadVisible = false;
   buildVirtualPad();
   applyVpadVisibility();
   startGpLoop();
@@ -2060,8 +2094,7 @@ function exitStream() {
   $('#tipsModal').hidden = true;
   showView(backTo);
 }
-document.querySelector('#view-stream .back-btn').addEventListener('click', exitStream);
-$('#btnStreamDisconnect').addEventListener('click', exitStream);
+$('#btnStreamFailedDisconnect').addEventListener('click', exitStream);
 $('#btnQuickMenu').addEventListener('click', () => {
   const panel = $('#quickMenuPanel');
   if (!panel.hidden) { panel.hidden = true; return; }
@@ -2702,8 +2735,14 @@ function buildVirtualPad() {
   const chosen = settings.custom_virtual_gamepad;
   if (chosen && names.includes(chosen)) {
     defs = validateLayout(loadLayouts()[chosen]);
+    // A chosen-but-empty/corrupt layout falls back to the
+    // custom defaults, like CustomVirtualGamepad.
+    if (!defs.length) defs = getDefaultButtons(W, H);
+  } else {
+    // No custom layout: the app renders VirtualGamepad, whose
+    // anchors differ from the custom defaults.
+    defs = getStandardButtons(W, H);
   }
-  if (!defs.length) defs = getDefaultButtons(W, H);
   for (const def of defs) {
     if (def.show === false) continue;
     if (def.name === 'Dpad') {
@@ -2716,9 +2755,11 @@ function buildVirtualPad() {
         ['DL', 14, '◀', 'top:33%;left:0;width:34%;height:34%'],
         ['DR', 15, '▶', 'top:33%;right:0;width:34%;height:34%'],
         ['DD', 13, '▼', 'bottom:0;left:33%;width:34%;height:34%']];
-      for (const [, idx, glyph, style] of segs) {
+      for (const [segName, idx, glyph, style] of segs) {
         const seg = el('button', 'dpad-seg', glyph);
         seg.style.cssText = style;
+        seg.setAttribute('aria-label',
+          { DU: 'DPadUp', DL: 'DPadLeft', DR: 'DPadRight', DD: 'DPadDown' }[segName]);
         bindPress(seg, idx);
         d.appendChild(seg);
       }
@@ -2727,6 +2768,7 @@ function buildVirtualPad() {
     }
     if (def.name === 'LeftStick' || def.name === 'RightStick') {
       const stick = el('div', 'pad-stick');
+      stick.setAttribute('aria-label', def.name);
       const size = 100 * (def.scale || 1);
       stick.style.left = def.x + 'px'; stick.style.top = def.y + 'px';
       stick.style.width = size + 'px'; stick.style.height = size + 'px';
@@ -2765,13 +2807,24 @@ function buildVirtualPad() {
     const index = BTN_INDEX[def.name];
     if (index === undefined) continue;
     const b = el('button', 'pad-btn', GP_SHORT_LABELS[def.name] || def.name);
-    const size = 44 * (def.scale || 1);
+    b.setAttribute('aria-label', def.name);
+    // The app's GamepadButton box is 40x40 at scale 1.
+    const w = (def.width || 40) * (def.scale || 1);
+    const h = (def.height || 40) * (def.scale || 1);
     b.style.left = def.x + 'px'; b.style.top = def.y + 'px';
-    b.style.width = size + 'px'; b.style.height = size + 'px';
+    b.style.width = w + 'px'; b.style.height = h + 'px';
     bindPress(b, index);
     pad.appendChild(b);
   }
 }
+// Rotation/resize mid-stream: the app re-derives the pad layout
+// from the new window size (useWindowDimensions); rebuild so
+// anchors follow instead of freezing the start size.
+window.addEventListener('resize', () => {
+  if (!streamCtx) return;
+  buildVirtualPad();
+  applyVpadVisibility();
+});
 function processAxes(axes) {
   // The app's pipeline: dead zone rescale, then edge compensation.
   const out = [...axes];
