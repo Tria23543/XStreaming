@@ -156,6 +156,15 @@ if (mode === 'signedin') {
   ok(allText().includes('Jump back in'), 'Jump back in section (MRU)');
   ok(allText().includes('Included in your subscription'), 'Included section');
   ok(allText().includes('Most popular'), 'Most popular section');
+  // The curated section must be POPULATED from the sigl ids (the
+  // array-shaped gallery response), not merely headed: its row must
+  // hold real tiles. (Regression guard: the sigl parse once read a
+  // `results` field the endpoint never sends, leaving every curated
+  // section silently empty.)
+  const popularSection = [...doc.querySelectorAll('.cloud-section')]
+    .find(s => { const t = s.querySelector('.section-title'); return t && t.textContent === 'Most popular'; });
+  ok(!!popularSection && popularSection.querySelectorAll('.game-tile').length > 0,
+    'Most popular section populated from sigl ids');
   ok(allText().includes('Stream your own game'), 'Own games section');
   ok(allText().includes('GAME PASS'), 'GP badge renders');
   ok(allText().includes('OWNED'), 'OWNED badge renders');

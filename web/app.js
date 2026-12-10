@@ -868,7 +868,8 @@ function pickRegion(regions, wantedName) {
 async function siglIds(siglId) {
   const res = await xbox('catalog.gamepass.com',
     `/sigls/v2?id=${siglId}&market=US&language=en-US`, 'GET');
-  return ((res && res.results) || []).map(item => item && item.id).filter(Boolean);
+  return (Array.isArray(res) ? res : ((res && res.results) || []))
+    .map(item => item && item.id).filter(Boolean);
 }
 async function fetchOfficialTitleIds() {
   const validate = (data) => {
@@ -942,7 +943,9 @@ async function refreshCatalog() {
           const res = await xbox('catalog.gamepass.com',
             '/v3/products?market=US&language=en-US&hydration=RemoteLowJade0',
             'POST', { Products: chunk },
-            { Accept: 'application/json', 'ms-cv': '0' });
+            { Accept: 'application/json', 'ms-cv': '0',
+              'calling-app-name': 'Xbox Cloud Gaming Web',
+              'calling-app-version': '24.17.63' });
           const products = (res && res.Products) || {};
           for (const key of Object.keys(products)) {
             const p = products[key] || {};

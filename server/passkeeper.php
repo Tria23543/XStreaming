@@ -1405,11 +1405,14 @@ function action_xbox(): void
     ];
     // The app's WebApi sends per-endpoint contract/client headers
     // (xccs wants contract v4 + skillplatform for commands, v2 for
-    // lists). The page may pass values for an allowlist of header
+    // lists; the catalog v3 products door requires its calling-app
+    // pair and refuses with MissingOrInvalidCallingAppName without
+    // them). The page may pass values for an allowlist of header
     // NAMES only — Authorization and Host are never page-controlled.
     $allowedHeaders = ['x-xbl-contract-version', 'x-xbl-client-name',
         'x-xbl-client-type', 'x-xbl-client-version', 'skillplatform',
-        'accept-language', 'ms-cv'];
+        'accept-language', 'ms-cv', 'calling-app-name',
+        'calling-app-version', 'accept'];
     if (isset($input['headers']) && is_array($input['headers'])) {
         foreach ($input['headers'] as $hk => $hv) {
             $lk = strtolower((string) $hk);

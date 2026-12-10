@@ -43,7 +43,32 @@ const CONSOLES = { result: [
   { id: 'CONSOLE1', name: 'Living Room Xbox', consoleType: 'XboxSeriesX', powerState: 'Off' },
   { id: 'CONSOLE2', name: 'Bedroom Xbox', consoleType: 'XboxOne', powerState: 'On' },
 ] };
-const SIGLS = { results: [{ id: '9NBLGGH4V7JJ' }, { id: '9P1234567890' }] };
+/* The real sigl endpoint returns a JSON ARRAY: the first element is
+ * the gallery header ({siglId, title, ...}, no product id), the rest
+ * are items carrying `id`. The app consumes it exactly that way. */
+const SIGLS = [
+  { siglId: 'e7590b22-e299-44db-ae22-25c61405454c', title: 'Stub Gallery' },
+  { id: '9NBLGGH4V7JJ' }, { id: '9P1234567890' },
+];
+/* Mirror of the REAL keeper's action_xbox header allowlist: caller
+ * headers outside this set are silently stripped before the upstream
+ * call, exactly as passkeeper.php does. The v3 products door below
+ * judges the FORWARDED set, so a frontend that stops sending a
+ * required header fails here the same way it fails live. */
+const XBOX_ALLOWED_HEADERS = ['x-xbl-contract-version', 'x-xbl-client-name',
+  'x-xbl-client-type', 'x-xbl-client-version', 'skillplatform',
+  'accept-language', 'ms-cv', 'calling-app-name',
+  'calling-app-version', 'accept'];
+function forwardedHeaders(caller) {
+  const out = {};
+  if (caller && typeof caller === 'object') {
+    for (const [k, v] of Object.entries(caller)) {
+      const lk = String(k).toLowerCase();
+      if (XBOX_ALLOWED_HEADERS.includes(lk) && typeof v === 'string') out[lk] = v;
+    }
+  }
+  return out;
+}
 /* App-shaped fixtures: v3 products keyed by id with top-level
  * fields; /v2/titles entries carrying titleId/XCloudTitleId and a
  * details block (productId, entitlement flags, programs). */
@@ -162,7 +187,15 @@ function keeper(req, res, url) {
         if (host === 'xccs.xboxlive.com' && path.startsWith('/lists/devices')) return json(res, CONSOLES);
         if (host === 'xccs.xboxlive.com' && path === '/commands') return json(res, { result: [] });
         if (host === 'catalog.gamepass.com' && path.startsWith('/sigls/')) return json(res, SIGLS);
-        if (host === 'catalog.gamepass.com' && path.startsWith('/v3/products')) return json(res, PRODUCTS);
+        if (host === 'catalog.gamepass.com' && path.startsWith('/v3/products')) {
+          // The real door refuses without its calling-app pair —
+          // judged on the headers that survive the keeper allowlist.
+          const fwd = forwardedHeaders(input.headers);
+          if (fwd['calling-app-name'] !== 'Xbox Cloud Gaming Web') {
+            return json(res, { Error: 'MissingOrInvalidCallingAppName' }, 400);
+          }
+          return json(res, PRODUCTS);
+        }
         if (host === 'peoplehub.xboxlive.com') return json(res, FRIENDS);
         if (host === 'achievements.xboxlive.com' && path.includes('/history/titles')) return json(res, ACH_HISTORY);
         if (host === 'achievements.xboxlive.com') return json(res, ACH_DETAIL);
