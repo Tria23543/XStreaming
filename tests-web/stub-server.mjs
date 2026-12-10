@@ -6,6 +6,12 @@
  * Env: STUB_SIGNED_IN=1 (default) | 0
  *      STUB_PLAN=none (default) | active
  *      STUB_STATE_MODE=provisioned (default) | ready | failed
+ *      STUB_SLOW_CATALOG=<ms> delay the /v2/titles response
+ *        (mobile-data catalog load; loading-state assertions)
+ *      STUB_FAIL_CHUNK_ONCE=1 first v3 products POST -> 500
+ *        (the app retries a chunk once; sections must not shrink)
+ *      STUB_FAIL_SIGL=<id> that gallery -> 500 (aux partial
+ *        failure; the previous section must be kept)
  *      GET /__requests returns the recorded keeper calls; POST /__reset
  *      clears the log and the session state machine.
  */
@@ -128,8 +134,12 @@ const CONFIGURATION = { clientAppInstallId: 'stub-config', iceServers: [] };
  * 'ready' (ReadyToConnect until streamconnect, then Provisioned),
  * 'failed' (Failed with an errorDetails.message). */
 const STATE_MODE = process.env.STUB_STATE_MODE || 'provisioned';
+const SLOW_CATALOG_MS = Number(process.env.STUB_SLOW_CATALOG || 0);
+const FAIL_CHUNK_ONCE = process.env.STUB_FAIL_CHUNK_ONCE === '1';
+const FAIL_SIGL = process.env.STUB_FAIL_SIGL || '';
 const REQUESTS = [];
 const sessionState = { polls: 0, connected: false };
+let chunkAttempts = 0;
 
 function json(res, obj, status = 200) {
   res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
@@ -186,15 +196,32 @@ function keeper(req, res, url) {
         if (host === 'profile.xboxlive.com') return json(res, PROFILE);
         if (host === 'xccs.xboxlive.com' && path.startsWith('/lists/devices')) return json(res, CONSOLES);
         if (host === 'xccs.xboxlive.com' && path === '/commands') return json(res, { result: [] });
-        if (host === 'catalog.gamepass.com' && path.startsWith('/sigls/')) return json(res, SIGLS);
+        if (host === 'catalog.gamepass.com' && path.startsWith('/sigls/')) {
+          if (FAIL_SIGL && path.includes(FAIL_SIGL)) {
+            return json(res, { error: 'stub_sigl_down' }, 500);
+          }
+          return json(res, SIGLS);
+        }
         if (host === 'catalog.gamepass.com' && path.startsWith('/v3/products')) {
+          chunkAttempts++;
+          if (FAIL_CHUNK_ONCE && chunkAttempts === 1) {
+            return json(res, { error: 'stub_chunk_dropped' }, 500);
+          }
           // The real door refuses without its calling-app pair —
           // judged on the headers that survive the keeper allowlist.
           const fwd = forwardedHeaders(input.headers);
           if (fwd['calling-app-name'] !== 'Xbox Cloud Gaming Web') {
             return json(res, { Error: 'MissingOrInvalidCallingAppName' }, 400);
           }
-          return json(res, PRODUCTS);
+          // Only the requested ids come back, like the real door —
+          // a permissive fixture would let a dropped chunk be
+          // silently healed by the official-titles supplement.
+          const wanted = (input.body && input.body.Products) || [];
+          const products = {};
+          for (const id of wanted) {
+            if (PRODUCTS.Products[id]) products[id] = PRODUCTS.Products[id];
+          }
+          return json(res, { Products: products });
         }
         if (host === 'peoplehub.xboxlive.com') return json(res, FRIENDS);
         if (host === 'achievements.xboxlive.com' && path.includes('/history/titles')) return json(res, ACH_HISTORY);
@@ -214,7 +241,12 @@ function keeper(req, res, url) {
         if (!['xcloud', 'xhome'].includes(offering) || (!sessionPath && !catalogPath)) {
           return json(res, { error: 'bad_request' }, 400);
         }
-        if (path === '/v2/titles') return json(res, V2_TITLES);
+        if (path === '/v2/titles') {
+          if (SLOW_CATALOG_MS > 0) {
+            return setTimeout(() => json(res, V2_TITLES), SLOW_CATALOG_MS);
+          }
+          return json(res, V2_TITLES);
+        }
         if (path.startsWith('/v2/titles/mru')) return json(res, MRU);
         if (path.endsWith('/play')) {
           const type = path.includes('/home/') ? 'home' : 'cloud';
@@ -269,6 +301,7 @@ const server = http.createServer(async (req, res) => {
   if (url.pathname === '/__requests' && req.method === 'GET') return json(res, REQUESTS);
   if (url.pathname === '/__reset' && req.method === 'POST') {
     REQUESTS.length = 0;
+    chunkAttempts = 0;
     sessionState.polls = 0;
     sessionState.connected = false;
     return json(res, { reset: true });

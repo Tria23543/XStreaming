@@ -26,10 +26,16 @@
       // through window.ReactNativeWebView — in the iPhone app that is a
       // native object the WebView injects; here the "host" is the parent
       // page. postMessage forwards to the parent window, and the launch
-      // configuration the parent encoded in the URL fragment is served by
-      // injectedObjectJson(), exactly the {settings, streamType} object the
-      // app injects. Installed only when framed, and synchronously in the
-      // head so it exists before the deferred player module runs.
+      // configuration is served by injectedObjectJson(), exactly the
+      // {settings, streamType} object the app injects. The parent writes
+      // it to same-origin sessionStorage ('xs.playerConfig') — it must
+      // NOT ride in the URL fragment, because the bundle's hash router
+      // (routes "/", "/map", "/debug") would match the config JSON as a
+      // route and render its 404 error boundary. A cfg parameter on the
+      // root route's hash query ('#/?cfg=...') is the fallback for when
+      // storage is unavailable. Installed only when framed, and
+      // synchronously in the head so it exists before the deferred
+      // player module runs.
       if (window.parent !== window) {
         window.ReactNativeWebView = {
           postMessage: function (s) {
@@ -37,10 +43,15 @@
           },
           injectedObjectJson: function () {
             try {
-              return decodeURIComponent(window.location.hash.slice(1)) || '{}';
-            } catch (e) {
-              return '{}';
-            }
+              var stored = window.sessionStorage.getItem('xs.playerConfig');
+              if (stored) return stored;
+            } catch (e) { /* storage unavailable: cfg fallback below */ }
+            try {
+              var q = window.location.hash.split('?')[1] || '';
+              var cfg = new URLSearchParams(q).get('cfg');
+              if (cfg) return cfg;
+            } catch (e) { /* fall through */ }
+            return '{}';
           },
         };
       }

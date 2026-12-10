@@ -81,10 +81,18 @@ button.danger { color: #ff8a80; }
 .game-tile { background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
   overflow: hidden; text-align: left; padding: 0; color: var(--text); }
 .game-tile:hover { border-color: var(--green-bright); }
-.game-tile .art { aspect-ratio: 3/4; background: linear-gradient(160deg, #14532d, #0b2e13);
-  display: flex; align-items: flex-end; padding: 10px; }
-.game-tile .art img { width: 100%; height: 100%; object-fit: cover; }
-.game-tile .name { padding: 9px 10px; font-size: 14px; line-height: 1.3; }
+/* Tile geometry is the app's (TitleItem): the artwork box is a
+   fixed 150px tall, full card width, image cover-filling it —
+   Image_Tile artwork is landscape. The web port originally used
+   a 3/4 portrait box with the img as a padded flex item, so on
+   iOS Safari the picture rendered as a horizontal band across
+   the top of a tall green card instead of filling it. */
+.game-tile .art { height: 150px; background: linear-gradient(160deg, #14532d, #0b2e13);
+  position: relative; overflow: hidden; }
+.game-tile .art img { display: block; width: 100%; height: 100%; object-fit: cover; }
+.game-tile .art span { position: absolute; inset: 0; display: flex; align-items: flex-end;
+  padding: 10px; }
+.game-tile .name { padding: 10px; font-size: 12px; font-weight: 700; line-height: 1.3; }
 
 /* Signed-out + empty states */
 .state-box { background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
@@ -106,12 +114,25 @@ button.danger { color: #ff8a80; }
   border: 1px solid var(--border); border-radius: 6px; padding: 9px 10px; font-size: 14px; }
 .handoff-panel .signin-error { margin: 0; }
 
-/* Stream */
-#view-stream.visible { display: block; max-width: none; margin: 0; }
+/* Stream — full-screen like the app: the player fills the
+   viewport, chrome (tab bar / sidebar) is gone, and the header
+   floats over the picture so back / quick menu / disconnect
+   stay reachable. (The iframe rule previously targeted #player
+   while the element is #playerFrame, so the player rendered at
+   the default 300x150 in the top-left under the header.) */
+#view-stream.visible { display: block; max-width: none; margin: 0;
+  position: fixed; inset: 0; z-index: 30; background: #000; }
 #main:has(#view-stream.visible) { padding: 0; }
-#streamWrap { position: relative; width: 100%; height: 100vh; background: #000; }
-#player { width: 100%; height: 100%; border: 0; display: block; }
-.stream-status { position: absolute; top: 14px; left: 50%; transform: translateX(-50%);
+#app:has(#view-stream.visible) #sidebar,
+#app:has(#view-stream.visible) .tabs { display: none; }
+#view-stream .view-head { position: absolute; top: 0; left: 0; right: 0; z-index: 6;
+  margin: 0; padding: calc(10px + env(safe-area-inset-top)) 12px 10px;
+  background: linear-gradient(180deg, rgba(0,0,0,.65), rgba(0,0,0,0)); }
+#view-stream .view-head h1 { font-size: 18px; flex: 1; min-width: 0;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#streamWrap { position: absolute; inset: 0; background: #000; }
+#playerFrame { width: 100%; height: 100%; border: 0; display: block; }
+.stream-status { position: absolute; top: 72px; left: 50%; transform: translateX(-50%); z-index: 6;
   background: rgba(0,0,0,.65); padding: 8px 16px; border-radius: 20px; font-size: 14px; }
 .perf-strip { position: absolute; top: 0; left: 0; right: 0; text-align: center;
   background: rgba(0,0,0,.5); color: #fff; font-size: 13px; padding: 5px; }
@@ -174,7 +195,6 @@ dialog textarea { width: 100%; background: var(--surface2); color: var(--text);
   .search-row { display: flex; }
   .search-row #searchBox { flex: 1; width: 100%; margin-left: 0; }
   .console-list { grid-template-columns: 1fr; }
-  #streamWrap { height: calc(100vh - 57px); }
 }
 
 /* ---- Theme (app parity: Auto / Light / Dark; dark is the default) ---- */

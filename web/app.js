@@ -273,6 +273,12 @@ function showView(name) {
 /* Session + boot                                                      */
 /* ------------------------------------------------------------------ */
 let signedIn = false;
+// False until the boot session check concludes. Before that the
+// sign-in state is UNKNOWN, not signed out: views must show their
+// loading state (or the snapshot), never the signed-out box — the
+// app's pre-token state. A keeper-unreachable boot leaves this
+// false and the snapshot standing.
+let sessionChecked = false;
 let xuid = null;
 let profile = null;   // {gamertag, displayName, gamerscore, pic}
 let consoles = null;  // xccs result array
@@ -282,15 +288,20 @@ async function boot() {
   // Instant-open: paint the snapshot first, network second.
   const snap = loadSnapshot();
   if (snap) {
-    if (snap.profile) { profile = snap.profile; renderConsoles(); }
-    if (snap.consoles) { consoles = snap.consoles; renderConsoles(); }
+    if (snap.profile) profile = snap.profile;
+    if (snap.consoles) consoles = snap.consoles;
     if (snap.catalogData && Array.isArray(snap.catalogData.titles)) {
       applyCatalogData(snap.catalogData.titles, snap.catalogData.sections || {});
     }
-    renderSidebarProfile();
-  } else {
-    renderConsoles(); renderCatalog();
   }
+  // Every boot path paints every surface: a partial snapshot (the
+  // owner's phone had profile/consoles but no catalogData, because
+  // the catalog had never loaded there) must still render the
+  // Xcloud loading state instead of leaving #xcloudBody blank
+  // black for the whole mobile-data load. renderConsoles /
+  // renderCatalog show snapshot content where it exists and their
+  // spinner where it does not.
+  renderConsoles(); renderCatalog(); renderSidebarProfile();
   showView('consoles');
 
   let session;
@@ -303,6 +314,7 @@ async function boot() {
     return;
   }
   signedIn = !!session.signedIn;
+  sessionChecked = true;
   xuid = session.xuid || null;
   if (!signedIn) {
     // Definitive sign-out: the snapshot must not stand (v6.3.27 B1).
@@ -312,6 +324,11 @@ async function boot() {
     renderAll();
     return;
   }
+  // The check concluded signed-in: repaint so snapshot surfaces
+  // pick up signed-in state (FAB, sidebar) even if the refresh
+  // below then fails, and the Xcloud spinner replaces any
+  // pre-check state before the load starts.
+  renderSidebarProfile(); renderConsoles(); renderCatalog();
   refreshAll();
 }
 
@@ -410,8 +427,12 @@ function powerStateInfo(state) {
 function renderConsoles() {
   const body = $('#consolesBody');
   body.innerHTML = '';
-  if (!signedIn && !profile) {
+  if (sessionChecked && !signedIn && !profile) {
     // The app's signed-out Home: the NoConsoles text + Login.
+    // Only once the session check has CONCLUDED signed-out —
+    // before that (or with a snapshot standing) this surface
+    // shows the snapshot or its loading state, never a Login
+    // box flashed at a signed-in user on a slow connection.
     body.appendChild(signedOutBox(NO_CONSOLES_TEXT));
     return;
   }
@@ -901,6 +922,12 @@ async function refreshCatalog() {
   if (!signedIn) { renderCatalog(); return; }
   catalogAttemptAt = Date.now();
   if (catalogGraceTimer) { clearTimeout(catalogGraceTimer); catalogGraceTimer = null; }
+  // Paint the loading state at attempt start (the app's spinner):
+  // a load that only renders on success/failure leaves the tab
+  // blank for its whole duration. Snapshot sections already on
+  // screen stay painted during the refresh, like the app — the
+  // spinner is only for when nothing is painted yet.
+  if (!catalogLoaded) renderCatalog();
   try {
     const regions = await fetchRegions('cloud');
     const region = pickRegion(regions, settings.signaling_cloud);
@@ -935,18 +962,39 @@ async function refreshCatalog() {
       }
     }
     const officialPromise = fetchOfficialTitleIds();
+    const coldLoad = !catalogLoaded;
     const merged = {};
-    const hydrate = async (ids) => {
-      for (let i = 0; i < ids.length; i += 200) {
-        const chunk = ids.slice(i, i + 200);
+    // The app's hydration shape (getGamePassProducts): chunks of
+    // 200 in parallel batches of 4, each chunk RETRIED once, a
+    // chunk that fails twice skipped. The web port originally ran
+    // chunks sequentially with no retry, so one dropped mobile-
+    // data request silently removed 200 titles and every section
+    // intersecting them shrank (owner's phone: Jump back in 6 /
+    // Most popular 6 where a wired check showed 13 / 23).
+    const fetchChunk = async (chunk) => {
+      let lastError = null;
+      for (let attempt = 0; attempt < 2; attempt++) {
         try {
-          const res = await xbox('catalog.gamepass.com',
+          return await xbox('catalog.gamepass.com',
             '/v3/products?market=US&language=en-US&hydration=RemoteLowJade0',
             'POST', { Products: chunk },
             { Accept: 'application/json', 'ms-cv': '0',
               'calling-app-name': 'Xbox Cloud Gaming Web',
               'calling-app-version': '24.17.63' });
-          const products = (res && res.Products) || {};
+        } catch (e) { lastError = e; }
+      }
+      throw lastError;
+    };
+    const hydrate = async (ids, reportProgress) => {
+      const chunks = [];
+      for (let i = 0; i < ids.length; i += 200) chunks.push(ids.slice(i, i + 200));
+      for (let b = 0; b < chunks.length; b += 4) {
+        const batch = chunks.slice(b, b + 4);
+        const results = await Promise.all(batch.map(chunk =>
+          fetchChunk(chunk).catch(() => null)));
+        for (const res of results) {
+          if (!res) continue; // chunk failed twice, skipped (app)
+          const products = res.Products || {};
           for (const key of Object.keys(products)) {
             const p = products[key] || {};
             const lp = (p.LocalizedProperties || [])[0] || {};
@@ -966,10 +1014,18 @@ async function refreshCatalog() {
             }
             merged[key] = { productId: key, ...flat, ...(v2Map[key] || {}) };
           }
-        } catch (e) { /* chunk skipped, like the app */ }
+        }
+        // Progressive fill on a cold load (the app's onProgress):
+        // paint what has hydrated so far instead of holding the
+        // whole library behind the last chunk. A snapshot catalog
+        // already on screen stays untouched until the fresh one
+        // is complete.
+        if (reportProgress && coldLoad && Object.keys(merged).length) {
+          applyCatalogData(Object.values(merged), catalogSectionsIds);
+        }
       }
     };
-    await hydrate(queue);
+    await hydrate(queue, true);
     // Official-titles supplement: hydrate ids the v2 list lacks.
     const official = await officialPromise;
     const extra = official.filter(id => !merged[id] && !v2Map[id]);
@@ -978,6 +1034,10 @@ async function refreshCatalog() {
     all.sort((a, b) => (a.ProductTitle || '').localeCompare(b.ProductTitle || ''));
     if (!all.length) throw new Error('Failed to load games. Please check your connection and try again.');
 
+    // The titles land as soon as they are hydrated, with the
+    // previous sections still in place (the app): one slow
+    // curated list must not hold the whole tab hostage.
+    applyCatalogData(all, catalogSectionsIds);
     const aux = await auxPromise;
     const prev = catalogSectionsIds;
     const sections = {
@@ -1053,7 +1113,7 @@ function renderCatalog() {
   const fab = $('#xcloudFab');
   if (fab) fab.hidden = !(signedIn && catalogLoaded);
 
-  if (!signedIn && !catalogLoaded) {
+  if (sessionChecked && !signedIn && !catalogLoaded) {
     body.appendChild(signedOutBox('You are not signed in. Sign in to browse the cloud game library and start playing.'));
     return;
   }
@@ -1857,6 +1917,7 @@ $('#btnCompleteSignin').addEventListener('click', async () => {
     await keeper('complete', { redirectUrl: $('#pasteBox').value.trim() });
     $('#signinDialog').close();
     signedIn = true;
+    sessionChecked = true;
     const session = await keeper('session').catch(() => null);
     if (session && session.xuid) xuid = session.xuid;
     refreshAll();
@@ -1944,12 +2005,19 @@ function startStream(mode, targetId, targetName) {
   startGpLoop();
   const f = $frame();
   f.src = 'about:blank';
-  // Load the player page fresh, with the launch configuration in the URL
-  // fragment: the bridge script in stream/index.html serves it to the
-  // bundle through injectedObjectJson() — the same {settings, streamType}
-  // object the app injects into its WebView. gamepad_kernal is 'Native'
-  // because the web has no in-player kernel: this page owns the gamepad
-  // (virtual overlay + physical pads) and feeds it to the player.
+  // Load the player page fresh. The launch configuration must NOT
+  // ride in the URL fragment: the bundle uses a hash router
+  // (routes "/", "/map", "/debug"), so a config JSON in the hash
+  // is matched as a route, finds none, and renders its 404 error
+  // boundary instead of the player (owner-hit live 2026-12-10).
+  // In the app the config arrives via native injectedObjectJson
+  // and the hash stays free; here the bridge script in
+  // stream/index.html serves it from same-origin sessionStorage
+  // (written below), falling back to a cfg parameter on the root
+  // route's hash query ('#/?cfg=...') if storage is unavailable.
+  // gamepad_kernal is 'Native' because the web has no in-player
+  // kernel: this page owns the gamepad (virtual overlay +
+  // physical pads) and feeds it to the player.
   streamSession = null;
   streamExiting = false;
   keepaliveFailures = 0;
@@ -1957,7 +2025,12 @@ function startStream(mode, targetId, targetName) {
     settings: { ...settings, gamepad_kernal: 'Native', locale: 'en', streamType: mode },
     streamType: mode === 'xcloud' ? 'cloud' : 'home',
   };
-  const playerUrl = 'stream/index.html#' + encodeURIComponent(JSON.stringify(injected));
+  let playerUrl = 'stream/index.html#/';
+  try {
+    sessionStorage.setItem('xs.playerConfig', JSON.stringify(injected));
+  } catch (e) {
+    playerUrl = 'stream/index.html#/?cfg=' + encodeURIComponent(JSON.stringify(injected));
+  }
   setTimeout(() => { f.src = playerUrl; }, 30);
   applyVideoFormat();
 }

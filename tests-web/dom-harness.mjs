@@ -12,8 +12,11 @@
  * stub keeper's request log.
  * Usage: node dom-harness.mjs <baseUrl> <mode>
  *   mode: signedin | signedout | snapshot | streamready | streamfailed
+ *         | snapshotnocatalog | auxpartial
  *   (streamready/streamfailed need a stub run with the matching
- *   STUB_STATE_MODE)
+ *   STUB_STATE_MODE; snapshotnocatalog needs STUB_SLOW_CATALOG;
+ *   auxpartial needs STUB_FAIL_CHUNK_ONCE=1 and STUB_FAIL_SIGL set
+ *   to the Most-popular gallery id)
  */
 import pkg from '/tmp/domtest/node_modules/jsdom/lib/api.js';
 const { JSDOM, requestInterceptor } = pkg;
@@ -76,18 +79,33 @@ const dom = new JSDOM(html, {
     window.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
     window.HTMLDialogElement.prototype.close = function () { this.open = false; };
     window.open = () => null;
-    if (mode === 'snapshot') {
-      window.localStorage.setItem('xs.snapshot.v1', JSON.stringify({
+    if (mode === 'snapshot' || mode === 'snapshotnocatalog' || mode === 'auxpartial') {
+      const snap = {
         owner: 'StubGamer',
         profile: { gamertag: 'StubGamer', displayName: 'Stub Gamer', gamerscore: '12345', pic: '' },
         consoles: [{ id: 'C0', name: 'Snapshot Console', consoleType: 'XboxSeriesX', powerState: 'Off' }],
-        catalogData: {
+        savedAt: Date.now(),
+      };
+      if (mode === 'snapshot') {
+        snap.catalogData = {
           titles: [{ productId: 'SNAP1', ProductTitle: 'Snapshot Game', PublisherName: 'Snap',
             Categories: [], details: { hasEntitlement: true } }],
           sections: { popular: [], leaving: [], mkb: [], touch: [], newIds: [], recentIds: [] },
-        },
-        savedAt: Date.now(),
-      }));
+        };
+      }
+      if (mode === 'auxpartial') {
+        // Previous catalog on screen, Most popular populated from
+        // the previous fetch: a dead gallery on refresh must keep
+        // it (aux null slot -> previous), not shrink it to empty.
+        snap.catalogData = {
+          titles: [{ productId: '9NBLGGH4V7JJ', ProductTitle: 'Stub Racing', PublisherName: 'Stub Softworks',
+            Categories: ['Racing'], details: { productId: '9NBLGGH4V7JJ', hasEntitlement: true, programs: ['GP'] } }],
+          sections: { popular: ['9NBLGGH4V7JJ'], leaving: [], mkb: [], touch: [], newIds: [], recentIds: [] },
+        };
+      }
+      // snapshotnocatalog: profile/consoles only, NO catalogData —
+      // the owner's phone state (catalog had never loaded there).
+      window.localStorage.setItem('xs.snapshot.v1', JSON.stringify(snap));
     }
   },
 });
@@ -462,6 +480,49 @@ if (mode === 'snapshot') {
     'snapshot or fresh catalogue visible after boot');
   ok(allText().includes('Snapshot Console') || allText().includes('Living Room Xbox'),
     'snapshot or fresh consoles visible after boot');
+}
+
+if (mode === 'snapshotnocatalog') {
+  // Boot with a partial snapshot (profile/consoles, no catalog)
+  // and a slow catalog: the Xcloud body must show its loading
+  // state for the whole load — never blank black (owner-hit
+  // 2026-12-10: banner + empty area, "there was no loading").
+  const body = doc.querySelector('#xcloudBody');
+  ok(body.children.length > 0, 'xcloud body painted during slow catalog load (not blank)');
+  ok(!!body.querySelector('.spinner'), 'xcloud spinner visible during slow catalog load');
+  ok(!allText().includes('You are not signed in'),
+    'no signed-out box while the session/catalog is still loading');
+  ok(text('#consolesBody').includes('Stub Gamer'),
+    'snapshot profile painted on Consoles during load');
+  await waitFor(() => allText().includes('Stub Racing'), 'catalogue sections render after slow load');
+  ok(allText().includes('Most popular'), 'sections render after slow load');
+  ok(!doc.querySelector('#xcloudBody .spinner'), 'spinner replaced by sections');
+}
+
+if (mode === 'auxpartial') {
+  // First hydration chunk drops (stub 500 once) and the Most
+  // popular gallery is dead: the app retries the chunk once and
+  // keeps the previous section for a failed gallery, so nothing
+  // silently shrinks (owner's phone: 13/23 -> 6/6).
+  await waitFor(() => allText().includes('All games'), 'catalogue renders despite chunk drop + dead gallery');
+  const section = (title) => [...doc.querySelectorAll('.cloud-section')]
+    .find(s => { const t = s.querySelector('.section-title'); return t && t.textContent === title; });
+  const count = (title) => {
+    const s = section(title);
+    const c = s && s.querySelector('.section-count');
+    return c ? c.textContent : '';
+  };
+  ok(count('All games') === '(3)',
+    'all titles hydrated after one chunk drop (retry), got ' + count('All games'));
+  const popular = section('Most popular');
+  ok(!!popular && popular.querySelectorAll('.game-tile').length > 0,
+    'Most popular kept from previous fetch when its gallery fails');
+  ok(count('Jump back in') === '(1)',
+    'Jump back in populated from MRU, got ' + count('Jump back in'));
+  const reqs = await getRequests();
+  const chunkPosts = reqs.filter(r => r.action === 'xbox' && r.path
+    && r.path.startsWith('/v3/products'));
+  ok(chunkPosts.length >= 2, 'dropped chunk was retried (' + chunkPosts.length + ' v3 posts)');
 }
 
 /* State-machine branches of the session flow, each against a stub run
