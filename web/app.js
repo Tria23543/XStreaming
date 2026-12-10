@@ -2848,8 +2848,17 @@ function processAxes(axes) {
 }
 // The bundle consumes the app's named gpState shape (src/common/
 // gamepadState.ts) through {type:'gamepad', value} posts. The app's
-// bridge sends on change only; the Y axes are negated (the app's inputs
-// are up-positive, the pads here report down-positive).
+// bridge sends on change only. gpState stick Y is DOWN-positive:
+// the bundle maps Gamepad-API axes[1]/[3] (down-positive) straight
+// into ThumbYAxis and negates only when writing the wire frame,
+// and the app's physical path sends -leftStickY (converting
+// GCController's up-positive axis to down-positive). Both web
+// inputs already report down-positive — the virtual stick's dy
+// (finger below centre = positive) and navigator.getGamepads
+// axes — so Y passes through unnegated. (Negating here inverted
+// both sticks vertically, owner-hit live 2026-12-10; the app's
+// own virtual-stick handler has the same sign error, copied
+// faithfully until now.)
 const GP_BUTTON_FIELDS = {
   0: 'A', 1: 'B', 2: 'X', 3: 'Y', 4: 'LeftShoulder', 5: 'RightShoulder',
   6: 'LeftTrigger', 7: 'RightTrigger', 8: 'View', 9: 'Menu',
@@ -2878,8 +2887,8 @@ function buildGpState() {
     LeftTrigger: 0, RightTrigger: 0, View: 0, Menu: 0, LeftThumb: 0,
     RightThumb: 0, DPadUp: 0, DPadDown: 0, DPadLeft: 0, DPadRight: 0,
     Nexus: 0,
-    LeftThumbXAxis: processed[0] || 0, LeftThumbYAxis: -(processed[1] || 0),
-    RightThumbXAxis: processed[2] || 0, RightThumbYAxis: -(processed[3] || 0),
+    LeftThumbXAxis: processed[0] || 0, LeftThumbYAxis: processed[1] || 0,
+    RightThumbXAxis: processed[2] || 0, RightThumbYAxis: processed[3] || 0,
   };
   for (const [idx, field] of Object.entries(GP_BUTTON_FIELDS)) {
     state[field] = buttons[Number(idx)] || 0;

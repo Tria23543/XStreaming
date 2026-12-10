@@ -265,6 +265,80 @@ try {
   }
   ok(touchOk, 'touch on A reaches the player as gamepad input (A=1)');
 
+  /* Direction mapping (owner-hit live 2026-12-10: "when i press
+   * the up button it goes down when press the down it goes up").
+   * Every D-pad segment and both stick axes must reach the
+   * player with the gpState convention the bundle consumes:
+   * D-pad segment -> its named field; stick Y is DOWN-positive
+   * (the bundle maps Gamepad-API axes[1]/[3] — down-positive —
+   * straight into ThumbYAxis and negates only on the wire; the
+   * app's physical path likewise sends -leftStickY, converting
+   * GCController's up-positive axis to down-positive). So
+   * deflect up -> ThumbYAxis negative, down -> positive;
+   * X is right-positive both ways. */
+  const padRect = (label) => page.evaluate((l) => {
+    const n = [...document.querySelectorAll('#virtualPad [aria-label]')]
+      .find(el => el.getAttribute('aria-label') === l);
+    if (!n) return null;
+    const r = n.getBoundingClientRect();
+    return { x: r.x, y: r.y, w: r.width, h: r.height };
+  }, label);
+  const gpMsgs = async () => frame.evaluate(() => window.__gpMsgs || []);
+  const clearGp = () => frame.evaluate(() => { window.__gpMsgs = []; });
+
+  for (const [label, field, opposite] of [
+    ['DPadUp', 'DPadUp', 'DPadDown'],
+    ['DPadDown', 'DPadDown', 'DPadUp'],
+    ['DPadLeft', 'DPadLeft', 'DPadRight'],
+    ['DPadRight', 'DPadRight', 'DPadLeft'],
+  ]) {
+    const r = await padRect(label);
+    await clearGp();
+    let hit = false, opp = false;
+    if (r) {
+      await page.touchscreen.touchStart(r.x + r.w / 2, r.y + r.h / 2);
+      await sleep(250);
+      const msgs = await gpMsgs();
+      hit = msgs.some(m => m && m[field] === 1);
+      opp = msgs.some(m => m && m[opposite] === 1);
+      await page.touchscreen.touchEnd();
+      await sleep(200);
+    }
+    ok(hit && !opp, 'touch on ' + label + ' segment reaches the player as '
+      + field + '=1 (and not ' + opposite + ')');
+  }
+
+  for (const [label, xField, yField] of [
+    ['LeftStick', 'LeftThumbXAxis', 'LeftThumbYAxis'],
+    ['RightStick', 'RightThumbXAxis', 'RightThumbYAxis'],
+  ]) {
+    const r = await padRect(label);
+    for (const [dir, dx, dy, field, sign] of [
+      ['up', 0, -40, yField, -1],
+      ['down', 0, 40, yField, 1],
+      ['left', -40, 0, xField, -1],
+      ['right', 40, 0, xField, 1],
+    ]) {
+      await clearGp();
+      let val = null;
+      if (r) {
+        const cx = r.x + r.w / 2, cy = r.y + r.h / 2;
+        await page.touchscreen.touchStart(cx, cy);
+        await page.touchscreen.touchMove(cx + dx, cy + dy);
+        await sleep(250);
+        const msgs = await gpMsgs();
+        const last = [...msgs].reverse()
+          .find(m => m && Math.abs(m[field] || 0) > 0.01);
+        val = last ? last[field] : null;
+        await page.touchscreen.touchEnd();
+        await sleep(200);
+      }
+      ok(val !== null && Math.sign(val) === sign && Math.abs(val) > 0.4,
+        label + ' deflect ' + dir + ' reaches the player as ' + field
+        + (sign > 0 ? ' positive' : ' negative') + ' (got ' + val + ')');
+    }
+  }
+
   await page.evaluate(() => document.querySelector('#btnQuickMenu').click());
   await sleep(300);
   const qmState = await page.evaluate(() => ({
