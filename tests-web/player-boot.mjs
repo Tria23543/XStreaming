@@ -208,11 +208,79 @@ try {
       { type: 'connectionstate', message: 'connected' }), '*');
   });
   await sleep(400);
-  await page.evaluate(() => {
-    const t = document.querySelector('#tipsConfirm');
-    if (t && !document.querySelector('#tipsModal').hidden) t.click();
+
+  /* First-connect tips modal (owner-hit live 2026-12-10: the
+   * recommendation sat on the LEFT edge, text edge-to-edge).
+   * The app presents it as a centred Paper Modal/Card
+   * (Stream.jsx styles.modal: 32% side margins, centred text);
+   * the web card must be centred with real margins at phone
+   * landscape AND portrait, Confirm visible and tappable. */
+  const measureBox = (selector) => page.evaluate((sel) => {
+    const n = document.querySelector(sel);
+    if (!n) return null;
+    const r = n.getBoundingClientRect();
+    return {
+      x: r.x, y: r.y, w: r.width, h: r.height,
+      left: r.left, right: window.innerWidth - r.right,
+      top: r.top, bottom: window.innerHeight - r.bottom,
+      vw: window.innerWidth, vh: window.innerHeight,
+      hidden: !!n.hidden, display: getComputedStyle(n).display,
+    };
+  }, selector);
+  const assertCentered = (box, name, minMargin) => {
+    ok(!!box && !box.hidden && box.display !== 'none'
+      && Math.abs(box.left - box.right) <= 2
+      && box.left >= minMargin && box.right >= minMargin
+      && box.top >= 8 && box.bottom >= 8
+      && box.w >= 240 && box.w <= 440,
+    name + ' is a centred card with real margins (got '
+      + JSON.stringify(box) + ')');
+  };
+  const inside = (inner, outer) => !!inner && !!outer
+    && inner.x >= outer.x - 1 && inner.y >= outer.y - 1
+    && inner.x + inner.w <= outer.x + outer.w + 1
+    && inner.y + inner.h <= outer.y + outer.h + 1;
+
+  let tipsCard = await measureBox('#tipsModal .modal-card');
+  let tipsConfirm = await measureBox('#tipsConfirm');
+  assertCentered(tipsCard, 'tips modal (landscape)', 40);
+  ok(inside(tipsConfirm, tipsCard),
+    'tips Confirm sits inside the centred card (got '
+    + JSON.stringify(tipsConfirm) + ')');
+  const tipsTextAlign = await page.evaluate(() => {
+    const p = document.querySelector('#tipsModal .modal-card p');
+    return p ? getComputedStyle(p).textAlign : null;
   });
+  ok(tipsTextAlign === 'center',
+    'tips text is centred like the app (got ' + tipsTextAlign + ')');
+  const tipsHit = await page.evaluate(() => {
+    const b = document.querySelector('#tipsConfirm');
+    const r = b.getBoundingClientRect();
+    const hit = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
+    return hit === b || b.contains(hit);
+  });
+  ok(tipsHit, 'tips Confirm is the top element at its centre (tappable)');
+
+  await page.setViewport({ width: 390, height: 844, isMobile: true, hasTouch: true });
+  await sleep(300);
+  tipsCard = await measureBox('#tipsModal .modal-card');
+  tipsConfirm = await measureBox('#tipsConfirm');
+  assertCentered(tipsCard, 'tips modal (portrait)', 16);
+  ok(inside(tipsConfirm, tipsCard),
+    'tips Confirm inside the card in portrait (got '
+    + JSON.stringify(tipsConfirm) + ')');
+
+  await page.setViewport({ width: 844, height: 390, isMobile: true, hasTouch: true });
+  await sleep(400);
+  tipsConfirm = await measureBox('#tipsConfirm');
+  if (tipsConfirm) {
+    await page.touchscreen.touchStart(
+      tipsConfirm.x + tipsConfirm.w / 2, tipsConfirm.y + tipsConfirm.h / 2);
+    await page.touchscreen.touchEnd();
+  }
   await sleep(200);
+  ok(await page.evaluate(() => document.querySelector('#tipsModal').hidden),
+    'tapping tips Confirm dismisses the modal');
   const pad = await page.evaluate(() => {
     const p = document.querySelector('#virtualPad');
     const pr = p.getBoundingClientRect();
@@ -349,10 +417,76 @@ try {
   ok(qmState.open, 'quick menu panel opens over the player');
   ok(qmState.items.includes('Disconnect') && qmState.items.includes('Cancel'),
     'disconnect reachable inside the quick menu (app route)');
+  /* Same modal-centring class: the app's quick menu is a
+   * centred Paper Modal/Card, and every other stream modal /
+   * status box must sit centred with margins at phone widths —
+   * never left-anchored or edge-to-edge. */
+  assertCentered(await measureBox('#quickMenuPanel'),
+    'quick menu panel (landscape)', 40);
+  await page.evaluate(() => {
+    [...document.querySelectorAll('#quickMenuPanel .qm-item')]
+      .find(b => b.textContent === 'Display').click();
+  });
+  await sleep(300);
+  const displayCard = await measureBox('#displayModal .modal-card');
+  assertCentered(displayCard, 'display modal (landscape)', 40);
+  ok(inside(await measureBox('#btnDisplayClose'), displayCard),
+    'display Back button sits inside the centred card');
+  await page.evaluate(() => document.querySelector('#btnDisplayClose').click());
+  await sleep(200);
+
+  const overlayCases = [
+    ['#textModal', '#textModal .modal-card', 'text modal'],
+    ['#alertModal', '#alertModal .modal-card', 'failure alert modal'],
+    ['#streamFailed', '#streamFailed', 'stream-failed box'],
+    ['#streamConnecting', '#streamConnecting', 'connecting status box'],
+    ['#streamToast', '#streamToast', 'stream toast'],
+  ];
+  const showOverlay = (sel) => page.evaluate((s) => {
+    if (s === '#alertModal') {
+      document.querySelector('#alertTitle').textContent = 'Warning';
+      document.querySelector('#alertMsg').textContent =
+        'Streaming is closed. Please check your connection and try again.';
+    }
+    if (s === '#streamConnecting') {
+      document.querySelector(s).textContent =
+        'Connecting to the stream, exchanging connection details…';
+    }
+    if (s === '#streamToast') {
+      document.querySelector(s).textContent =
+        'Connected to the stream with a deliberately long status message';
+    }
+    document.querySelector(s).hidden = false;
+  }, sel);
+  const hideOverlay = (sel) => page.evaluate((s) => {
+    document.querySelector(s).hidden = true;
+  }, sel);
+
+  for (const [sel, boxSel, name] of overlayCases) {
+    await showOverlay(sel);
+    await sleep(150);
+    assertCentered(await measureBox(boxSel), name + ' (landscape)', 16);
+    await hideOverlay(sel);
+  }
+
+  await page.setViewport({ width: 390, height: 844, isMobile: true, hasTouch: true });
+  await sleep(300);
+  await page.evaluate(() => document.querySelector('#btnQuickMenu').click());
+  await sleep(300);
+  assertCentered(await measureBox('#quickMenuPanel'),
+    'quick menu panel (portrait)', 16);
   await page.evaluate(() => {
     [...document.querySelectorAll('#quickMenuPanel .qm-item')]
       .find(b => b.textContent === 'Cancel').click();
   });
+  for (const [sel, boxSel, name] of overlayCases) {
+    await showOverlay(sel);
+    await sleep(150);
+    assertCentered(await measureBox(boxSel), name + ' (portrait)', 16);
+    await hideOverlay(sel);
+  }
+  await page.setViewport({ width: 844, height: 390, isMobile: true, hasTouch: true });
+  await sleep(300);
 
   /* Fallback transport: '#/?cfg=...' must also boot the root
    * route with the config intact (storage-unavailable path). */
