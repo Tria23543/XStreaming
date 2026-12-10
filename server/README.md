@@ -12,6 +12,7 @@ item it replaces: it is the most sensitive file in the web version.
     vault.enc             (encrypted refresh token + sisu token)
     device.enc            (encrypted device signing key)
     sess_*.json           (browser session records, no token material)
+    handoff_*.enc         (single-use sign-in handoff records, encrypted, 10-min TTL)
     keeper.log            (codes/statuses only — never token material)
 public_html/
     index.html, app.js, app.css, lib/, stream/   (the web/ folder)
@@ -47,9 +48,23 @@ public_html/
   immediately and renews silently from the refresh token afterwards.
   See WEB-BUILD-2026-12-10.md for why (Microsoft offers this client
   no browser-completable redirect and no device-code flow).
+- One-tap sign-in handoff: a browser that is already signed in can
+  mint a single-use link (`?action=handoff`, POST, session +
+  same-origin required) that is valid for 10 minutes. Opening it
+  (`?action=adopt&t=…`, a plain GET link tap) burns the link,
+  mints a normal browser session for THAT browser under the vault
+  lock, and 302-redirects to the app root — so signing in once in
+  any browser (e.g. a desktop browser, where Microsoft's pages
+  behave) is enough to sign the phone's Safari in with one tap,
+  no paste-back. Only the token's SHA-256 is stored (as the
+  record filename, the session-record pattern); the record is
+  encrypted and bound to the vault generation, so a logout or a
+  fresh sign-in kills outstanding links, and logout shreds them.
+  All adopt failures return one generic `handoff_rejected` body —
+  missing, expired, used and forged links are indistinguishable.
 - Logout (Settings → Sign out) destroys the vault, the device key,
-  cached streaming/lpt material and the browser session. After
-  logout the keeper holds nothing.
+  cached streaming/lpt material, outstanding handoff links and
+  the browser session. After logout the keeper holds nothing.
 - The keeper's log (`keeper.log`) contains timestamps, event names
   and HTTP status codes only. If a log line ever appears to contain
   a token, treat it as a bug and report it.

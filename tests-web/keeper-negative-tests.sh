@@ -75,6 +75,26 @@ base=$(echo "$K" | sed 's|/api/passkeeper.php||')
 code=$(curl -s -o /dev/null -w '%{http_code}' "$base/api/keeper-data/vault.enc")
 [ "$code" = "403" ] || [ "$code" = "404" ]; check "vault.enc not web-accessible" $?
 
+# 9. Handoff links: minting is session-gated and POST-only, and
+#    adopt rejects forged/malformed tokens with ONE generic body
+#    (no oracle distinguishing missing/expired/used/forged) and
+#    never sets a session cookie on failure.
+code=$(curl -s -o /dev/null -w '%{http_code}' "$K?action=handoff")
+[ "$code" = "405" ]; check "GET handoff rejected (405)" $?
+code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$K?action=handoff" -H "Origin: $ORIGIN")
+[ "$code" = "401" ]; check "handoff mint refuses signed-out (401)" $?
+forged=$(printf 'a%.0s' $(seq 1 64))
+hdr=$(curl -s -i "$K?action=adopt&t=$forged")
+body=$(echo "$hdr" | tail -1)
+[ "$body" = '{"error":"handoff_rejected"}' ]; check "forged adopt token rejected generically" $?
+echo "$hdr" | grep -qi '^Set-Cookie:'; [ $? -ne 0 ]; check "forged adopt sets no session cookie" $?
+body_malformed=$(curl -s "$K?action=adopt&t=zzz")
+body_missing=$(curl -s "$K?action=adopt")
+[ "$body_malformed" = "$body" ] && [ "$body_missing" = "$body" ]
+check "malformed/missing adopt token: identical generic body" $?
+out=$(curl -s "$K?action=session")
+[ "$out" = '{"signedIn":false}' ]; check "still signed out after forged adopt attempts" $?
+
 echo "---"
 echo "passed=$pass failed=$fail"
 [ "$fail" = "0" ]

@@ -24,6 +24,8 @@
  * Actions (POST JSON unless noted; same-origin only):
  *   ?action=start     -> {authUrl}            begin sign-in
  *   ?action=complete  {redirectUrl}           finish sign-in (paste-back)
+ *   ?action=handoff   -> {url}                mint a one-tap sign-in link (session required)
+ *   ?action=adopt     (GET link tap)          redeem a handoff link -> 302 to the app
  *   ?action=session   -> {signedIn}           (GET ok)
  *   ?action=plan      -> emerald raw JSON     plan banner data
  *   ?action=xbox      {host,path,method,body?}  allowlisted API proxy
@@ -62,6 +64,7 @@ const PLAN_PRODUCT_IDS = [
 const SESSION_COOKIE = 'xs_session';
 const SESSION_TTL    = 30 * 24 * 3600; // browser session cookie lifetime
 const PENDING_TTL    = 600;            // a sign-in attempt lives 10 minutes
+const HANDOFF_TTL    = 600;            // a handoff link lives 10 minutes
 const HTTP_TIMEOUT   = 15;             // matches the app's axios timeout
 
 function data_dir(): string
@@ -1103,6 +1106,14 @@ function action_start(): void
             shred_file($f);
         }
     }
+    // Same sweep for expired handoff links, so they cannot
+    // accumulate either (they are inert once expired — adopt
+    // checks the timestamp itself — this is hygiene).
+    foreach (glob(data_dir() . '/handoff_*.enc') ?: [] as $f) {
+        if (is_file($f) && (time() - filemtime($f)) > HANDOFF_TTL) {
+            shred_file($f);
+        }
+    }
     $device = ms_device_token();
     $verifier = b64url_encode(random_bytes(32));
     $challenge = b64url_encode(hash('sha256', $verifier, true));
@@ -1175,6 +1186,84 @@ function action_complete(): void
     });
     klog('auth', 'signin_completed');
     json_out(['signedIn' => true]);
+}
+
+/**
+ * One-tap sign-in handoff: a browser that already holds a valid
+ * session mints a single-use link; opening the link in ANOTHER
+ * browser (e.g. Safari on the phone, after sign-in was completed
+ * in a desktop browser) adopts the sign-in there — the session
+ * cookie is minted for that browser by action_adopt. The link is
+ * a bearer secret for its 10 minutes, so it is held to the same
+ * standard as the pending sign-in records: 256 bits from
+ * random_bytes, only its SHA-256 is ever stored (as the filename,
+ * the session-record pattern), the record itself is encrypted,
+ * single-use, generation-bound, and never logged.
+ */
+function action_handoff(): void
+{
+    require_session();
+    require_same_origin();
+    $vault = vault_load();
+    $token = bin2hex(random_bytes(32));
+    save_json_file(data_dir() . '/handoff_' . hash('sha256', $token) . '.enc', [
+        'createdAt'  => time(),
+        // Bound to the vault generation (M-3 discipline): a logout
+        // or a fresh sign-in since the mint kills the link, even if
+        // its record somehow survives.
+        'generation' => $vault['generation'] ?? '',
+    ]);
+    klog('auth', 'handoff_created');
+    // The keeper's only notion of its own address is the request's
+    // Host (the same value require_same_origin trusts) plus the
+    // script's path; the keeper serves HTTPS only.
+    $url = 'https://' . ($_SERVER['HTTP_HOST'] ?? '')
+        . ($_SERVER['SCRIPT_NAME'] ?? '')
+        . '?action=adopt&t=' . $token;
+    json_out(['url' => $url]);
+}
+
+function action_adopt(): void
+{
+    $token = $_GET['t'] ?? '';
+    if (!is_string($token) || !preg_match('/^[a-f0-9]{64}$/', $token)) {
+        fail('handoff_rejected', 400, 'handoff');
+    }
+    $path = data_dir() . '/handoff_' . hash('sha256', $token) . '.enc';
+    // The lookup, the burn, the vault check and the session mint
+    // run under the vault lock as one serialised custody mutation
+    // (the H-2 pattern): two taps of the same link cannot both
+    // redeem it, and a concurrent logout cannot interleave.
+    with_vault_lock(function () use ($path): void {
+        $rec = load_json_file($path);
+        if ($rec === null) {
+            fail('handoff_rejected', 400, 'handoff');
+        }
+        // Single-use: burn the record BEFORE anything is minted,
+        // whatever happens next — a found record can never be
+        // replayed or probed twice.
+        shred_file($path);
+        if ((time() - ($rec['createdAt'] ?? 0)) > HANDOFF_TTL
+            || ($rec['generation'] ?? '') === '') {
+            fail('handoff_rejected', 400, 'handoff');
+        }
+        // The vault must still be the one the link was minted
+        // under: destroyed by a logout, or replaced by a fresh
+        // sign-in (new generation), and the link is dead.
+        $vault = vault_load();
+        if ($vault === null
+            || !hash_equals((string) ($vault['generation'] ?? ''), (string) $rec['generation'])) {
+            fail('handoff_rejected', 400, 'handoff');
+        }
+        // Mint exactly like a completed sign-in: same record,
+        // same cookie flags, bound to the current generation.
+        session_start_new();
+    });
+    klog('auth', 'handoff_adopted');
+    // Land in the app root, one level up from api/.
+    header('Cache-Control: no-store');
+    header('Location: ../', true, 302);
+    exit;
 }
 
 function action_session(): void
@@ -1477,6 +1566,9 @@ function action_logout(): void
         foreach (glob(data_dir() . '/pending_*.enc') ?: [] as $f) {
             shred_file($f);
         }
+        foreach (glob(data_dir() . '/handoff_*.enc') ?: [] as $f) {
+            shred_file($f);
+        }
         session_destroy_all();
     });
     klog('auth', 'logout');
@@ -1501,13 +1593,19 @@ try {
     // session. Delta re-review: streamregions is POST-only too —
     // it can trigger a GSSV login, which mints and caches a
     // streaming token, so it is treated as state-changing.)
-    $stateChanging = ['start', 'complete', 'xbox', 'gssv', 'streamconnect', 'logout', 'streamregions'];
+    $stateChanging = ['start', 'complete', 'xbox', 'gssv', 'streamconnect', 'logout', 'streamregions', 'handoff'];
     if (in_array($action, $stateChanging, true)) {
         require_post();
     }
     switch ($action) {
         case 'start':    action_start();    break;
         case 'complete': action_complete(); break;
+        case 'handoff':  action_handoff();  break;
+        // adopt is deliberately NOT state-changing at the router:
+        // it is a link tap (GET). Its custody mutation is guarded
+        // by the unguessable single-use token itself, the burn and
+        // the vault lock inside action_adopt.
+        case 'adopt':    action_adopt();    break;
         case 'session':  action_session();  break;
         case 'plan':     action_plan();     break;
         case 'xbox':     action_xbox();     break;
