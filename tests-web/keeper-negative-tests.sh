@@ -4,6 +4,12 @@
 # Usage: KEEPER_URL=https://<domain>/api/passkeeper.php ./keeper-negative-tests.sh
 set -u
 K="${KEEPER_URL:?set KEEPER_URL}"
+# Same-origin Origin for the checks that must get PAST the keeper's
+# fail-closed origin guard (review H-1) to exercise the validation
+# they actually target. Derived from KEEPER_URL; override with
+# ORIGIN=... for local test rigs (e.g. a plain-HTTP dev server,
+# where the keeper still demands an https Origin).
+ORIGIN="${ORIGIN:-$(echo "$K" | sed -E 's|(https?://[^/]+).*|\1|')}"
 pass=0; fail=0
 check() { # name, condition(0/1)
   if [ "$2" = "0" ]; then echo "PASS $1"; pass=$((pass+1));
@@ -28,11 +34,13 @@ echo "$out" | grep -qi 'passkeeper.php\|/home/'; [ $? -ne 0 ]; check "no path le
 # 4. Complete with a forged state is rejected (state is single-use
 #    and server-issued).
 out=$(curl -s -X POST "$K?action=complete" -H 'Content-Type: application/json' \
+  -H "Origin: $ORIGIN" \
   -d '{"redirectUrl":"ms-xal-000000004c20a908://auth?code= forged &state=deadbeef"}')
 echo "$out" | grep -q 'state_mismatch\|bad_redirect'; check "forged state rejected" $?
 
 # 5. Complete with a non-ms-xal address is rejected.
 out=$(curl -s -X POST "$K?action=complete" -H 'Content-Type: application/json' \
+  -H "Origin: $ORIGIN" \
   -d '{"redirectUrl":"https://evil.example/?code=x&state=y"}')
 echo "$out" | grep -q 'bad_redirect'; check "foreign redirect rejected" $?
 

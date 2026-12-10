@@ -539,8 +539,19 @@ function http_request(string $method, string $url, array $headers, ?string $body
         }
         $hdrs[] = $k . ': ' . $v;
     }
+    // Capture is via the write callback ONLY. Do NOT set
+    // CURLOPT_RETURNTRANSFER anywhere on this handle: in PHP's curl
+    // binding, enabling RETURNTRANSFER and later disabling it around
+    // a CURLOPT_WRITEFUNCTION leaves the callback dead — curl_exec
+    // then streams the raw upstream response (headers + body) to
+    // the page output and the callback never runs, so every caller
+    // saw an empty body and every upstream JSON validation failed
+    // (the live 2026-12-10 sign-in failure: validate_DeviceToken
+    // invalid_upstream_response on a healthy HTTP 200). Verified
+    // against PHP 8.3: write-callback-only captures correctly,
+    // including through a CONNECT proxy, and CURLINFO_HEADER_SIZE
+    // accounts for every header block received.
     curl_setopt_array($ch, [
-        CURLOPT_RETURNTRANSFER => true,
         CURLOPT_CUSTOMREQUEST  => $method,
         CURLOPT_HTTPHEADER     => $hdrs,
         CURLOPT_TIMEOUT        => HTTP_TIMEOUT,
@@ -549,7 +560,7 @@ function http_request(string $method, string $url, array $headers, ?string $body
     // Review L-5: cap the buffered response at 10 MB, like the
     // app's HTTP layer (audit §3.1) — an oversized body aborts the
     // transfer instead of exhausting the shared PHP worker. The
-    // write callback accumulates (RETURNTRANSFER off).
+    // write callback accumulates.
     $received = 0;
     $raw = '';
     curl_setopt($ch, CURLOPT_WRITEFUNCTION,
@@ -561,7 +572,6 @@ function http_request(string $method, string $url, array $headers, ?string $body
             $raw .= $chunk;
             return strlen($chunk);
         });
-    curl_setopt($ch, CURLOPT_RETURNTRANSFER, false);
     if ($body !== null) {
         curl_setopt($ch, CURLOPT_POSTFIELDS, $body);
     }

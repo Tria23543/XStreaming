@@ -53,3 +53,16 @@ public_html/
 - The keeper's log (`keeper.log`) contains timestamps, event names
   and HTTP status codes only. If a log line ever appears to contain
   a token, treat it as a bug and report it.
+- `http_request()` captures upstream responses through the cURL
+  write callback ONLY — never set `CURLOPT_RETURNTRANSFER` on that
+  handle. In PHP's curl binding, enabling RETURNTRANSFER and later
+  disabling it around a `CURLOPT_WRITEFUNCTION` leaves the callback
+  dead: `curl_exec` streams the raw upstream response to the page
+  output and every caller sees an empty body, so every upstream
+  JSON validation fails (`invalid_upstream_response`). This was
+  the root cause of the live sign-in failure on 2026-12-10 (see
+  WEB-BUILD-2026-12-10.md); it is invisible to code review and to
+  any test that does not execute the PHP, so any future change to
+  the capture code must be re-verified by actually running the
+  keeper (e.g. the CLI harness + `tests-web/keeper-negative-tests.sh`
+  against a locally served copy).
