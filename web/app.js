@@ -249,7 +249,7 @@ function showView(name) {
   const view = $('#view-' + name);
   if (view) view.classList.add('visible');
   const tab = TAB_OF_VIEW[name];
-  document.querySelectorAll('.tabs [data-view]').forEach(b =>
+  document.querySelectorAll('#sidebar [data-view], .tabs [data-view]').forEach(b =>
     b.classList.toggle('active', tab !== null && tab !== undefined && b.dataset.view === tab));
   currentView = name;
   if (name !== 'friends') stopFriendsPoll();
@@ -1018,7 +1018,7 @@ function renderCatalog() {
   body.innerHTML = '';
   $('#xcloudTitle').textContent = xcView.view === 'grid' ? xcView.title : 'Xcloud';
   const fab = $('#xcloudFab');
-  if (fab) fab.hidden = !(signedIn && catalogLoaded && xcView.view === 'grid');
+  if (fab) fab.hidden = !(signedIn && catalogLoaded);
 
   if (!signedIn && !catalogLoaded) {
     body.appendChild(signedOutBox('You are not signed in. Sign in to browse the cloud game library and start playing.'));
@@ -1753,6 +1753,7 @@ $('#btnOpenMicrosoft').addEventListener('click', async () => {
   }
 });
 $('#btnCancelSignin').addEventListener('click', () => $('#signinDialog').close());
+$('#btnCloseSignin').addEventListener('click', () => $('#signinDialog').close());
 $('#btnCompleteSignin').addEventListener('click', async () => {
   const err = $('#signinError');
   try {
@@ -2305,7 +2306,7 @@ function renderAll() {
   renderSettings();
   renderBanners();
 }
-document.querySelectorAll('.tabs [data-view]').forEach(b =>
+document.querySelectorAll('#sidebar [data-view], .tabs [data-view]').forEach(b =>
   b.addEventListener('click', () => showView(b.dataset.view)));
 document.querySelectorAll('[data-back]').forEach(b =>
   b.addEventListener('click', () => {

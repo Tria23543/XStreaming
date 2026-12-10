@@ -39,8 +39,9 @@ async function waitFor(fn, name, timeout = 20000) {
 
 const htmlRes = await fetch(base);
 let html = await htmlRes.text();
-/* Swap the module entry for the classic bundle (see stub-server). */
-html = html.replace('<script type="module" src="./app.js"></script>',
+/* Swap the module entry for the classic bundle (see stub-server).
+ * The deployed page cache-busts the entry with a ?v= tag; tolerate it. */
+html = html.replace(/<script type="module" src="\.\/app\.js(\?[^"]*)?"><\/script>/,
   '<script src="./__bundle.js"></script>');
 
 const dom = new JSDOM(html, {
@@ -77,6 +78,7 @@ const doc = window.document;
 const text = (sel) => { const n = doc.querySelector(sel); return n ? n.textContent : ''; };
 const allText = () => doc.body.textContent;
 const visible = (id) => doc.querySelector('#view-' + id).classList.contains('visible');
+const notDisplayed = (sel) => window.getComputedStyle(doc.querySelector(sel)).display === 'none';
 const nav = (view) => doc.querySelector(`.tabs [data-view="${view}"]`).click();
 const frameWin = () => doc.querySelector('#playerFrame').contentWindow;
 const playerMsg = (data) => window.dispatchEvent(new window.MessageEvent('message', {
@@ -88,6 +90,18 @@ await sleep(1500);
 if (mode === 'signedin') {
   await waitFor(() => text('#sidebarProfile').includes('StubGamer'), 'sidebar shows gamertag');
   ok(true, 'sidebar shows gamertag');
+
+  // Navigation: both navs exist with 3 items each, and the sidebar
+  // nav drives the same view switching + active state as the tab bar.
+  ok(doc.querySelectorAll('#sidebar [data-view]').length === 3, 'sidebar nav has 3 items');
+  ok(doc.querySelectorAll('.tabs [data-view]').length === 3, 'tab bar has 3 items');
+  doc.querySelector('#sidebar [data-view="xcloud"]').click();
+  await sleep(200);
+  ok(visible('xcloud'), 'sidebar nav switches to Xcloud');
+  ok(doc.querySelector('#sidebar [data-view="xcloud"]').classList.contains('active'),
+    'sidebar active state follows the view');
+  ok(doc.querySelector('.tabs [data-view="xcloud"]').classList.contains('active'),
+    'tab bar active state follows the view');
   await waitFor(() => allText().includes('Living Room Xbox'), 'consoles render');
   ok(allText().includes('Bedroom Xbox'), 'second console renders');
   ok(allText().includes('Powered on'), 'console power state text (On -> Powered on)');
@@ -113,6 +127,16 @@ if (mode === 'signedin') {
   ok(allText().includes('FREE'), 'FREE badge renders');
   ok(!allText().includes('You are not signed in'), 'no signed-out view while signed in');
 
+  // Category FAB: visible only now the catalogue is displayed, menu
+  // starts closed, and the menu toggles from the FAB button alone.
+  ok(!doc.querySelector('#xcloudFab').hidden, 'FAB visible once the catalogue is displayed');
+  ok(doc.querySelector('#xcloudFabMenu').hidden, 'FAB menu starts closed');
+  ok(notDisplayed('#xcloudFabMenu'), 'FAB menu computes to not-displayed while closed');
+  doc.querySelector('#xcloudFabBtn').click();
+  ok(!doc.querySelector('#xcloudFabMenu').hidden, 'FAB menu opens from the FAB button');
+  doc.querySelector('#xcloudFabBtn').click();
+  ok(doc.querySelector('#xcloudFabMenu').hidden, 'FAB menu closes from the FAB button');
+
   // Title detail -> Start game.
   const tile = [...doc.querySelectorAll('.game-tile')]
     .find(t => t.textContent.includes('Stub Racing'));
@@ -137,6 +161,7 @@ if (mode === 'signedin') {
   ok(doc.querySelector('#streamConnecting').hidden, 'connecting hides on connected');
   ok(text('#streamToast').includes('Connected'), 'Connected toast');
   ok(!doc.querySelector('#tipsModal').hidden, 'first-connect tips modal shows');
+  ok(!notDisplayed('#tipsModal'), 'tips modal computes to displayed while shown');
   doc.querySelector('#tipsConfirm').click();
   ok(doc.querySelector('#tipsModal').hidden, 'tips modal dismisses');
   const pad = doc.querySelector('#virtualPad');
@@ -150,6 +175,13 @@ if (mode === 'signedin') {
   ok(text('#perfStrip').includes('RTT: 42'), 'perf strip RTT');
   ok(text('#perfStrip').includes('1080P(HQ) (HQ)'), 'perf strip resolution label');
   ok(text('#perfStrip').includes('Bitrate: 20'), 'perf strip bitrate');
+  // Panels/modals toggled via [hidden] must compute to
+  // not-displayed while closed (the display:flex override class).
+  ok(notDisplayed('#quickMenuPanel'), 'quick menu panel computes to not-displayed while closed');
+  ok(notDisplayed('#textModal'), 'send-text modal computes to not-displayed while hidden');
+  ok(notDisplayed('#displayModal'), 'display modal computes to not-displayed while hidden');
+  ok(notDisplayed('#alertModal'), 'alert modal computes to not-displayed while hidden');
+
   // Quick menu: app order, cloud-mode items only.
   doc.querySelector('#btnQuickMenu').click();
   await sleep(200);
@@ -217,6 +249,34 @@ if (mode === 'signedout') {
     'Consoles signed-out view shows the app NoConsoles text');
   ok(!allText().includes('not activated XGPU'), 'no misleading XGPU error');
   ok(!allText().includes('No active Game Pass plan'), 'no banner while signed out (unknown renders nothing)');
+
+  // No catalogue while signed out: the FAB and its menu stay hidden
+  // AND compute to not-displayed (the display:flex override class).
+  ok(doc.querySelector('#xcloudFab').hidden, 'no FAB while signed out');
+  ok(notDisplayed('#xcloudFab'), 'FAB computes to not-displayed while signed out');
+  ok(notDisplayed('#xcloudFabMenu'), 'FAB menu computes to not-displayed while signed out');
+
+  // Sign-in dialog: opens as a modal, and its close button dismisses
+  // it from BOTH steps (step 1 previously had no way back at all).
+  const loginBtn = [...doc.querySelectorAll('#consolesBody button')]
+    .find(b => b.textContent === 'Login');
+  ok(!!loginBtn, 'signed-out Login button present');
+  loginBtn.click();
+  await sleep(200);
+  const dlg = doc.querySelector('#signinDialog');
+  ok(dlg.open === true, 'sign-in dialog opens as a modal');
+  ok(!!doc.querySelector('#btnCloseSignin'), 'sign-in dialog has a close button');
+  doc.querySelector('#btnCloseSignin').click();
+  ok(dlg.open === false, 'close button dismisses the dialog from step 1');
+  loginBtn.click();
+  await sleep(200);
+  doc.querySelector('#btnOpenMicrosoft').click();
+  await sleep(300);
+  ok(!doc.querySelector('#signinStep2').hidden, 'sign-in step 2 shows after Open Microsoft sign-in');
+  ok(notDisplayed('#signinError'), 'sign-in error line computes to not-displayed while hidden');
+  doc.querySelector('#btnCloseSignin').click();
+  ok(dlg.open === false, 'close button dismisses the dialog from step 2');
+
   nav('settings');
   await sleep(300);
   ok(!text('#settingsBody').includes('Logout'), 'no Logout row while signed out');

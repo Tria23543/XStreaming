@@ -15,6 +15,14 @@
   --border: #333;
 }
 * { box-sizing: border-box; }
+/* The hidden attribute always wins. Several components declare
+   their own display for the shown state (flex) and toggle
+   visibility purely via [hidden] — the FAB wrap + menu, the
+   quick-menu panel, the stream modals, the gamepad editor menu —
+   and a class-level display silently overrides the UA's
+   [hidden] rule, leaving them on screen. This guard restores
+   the attribute's meaning everywhere at once. */
+[hidden] { display: none !important; }
 html, body { margin: 0; padding: 0; background: var(--bg); color: var(--text);
   font-family: "Segoe UI", system-ui, -apple-system, sans-serif; }
 button { font: inherit; cursor: pointer; }
@@ -31,6 +39,7 @@ button { font: inherit; cursor: pointer; }
   padding: 10px; border-radius: 6px; font-size: 16px; }
 .nav-item:hover { background: var(--surface2); }
 .nav-item.active { background: var(--green); color: #fff; }
+.nav-ico { font-size: 18px; line-height: 1; }
 .sidebar-profile { margin-top: auto; padding: 10px; color: var(--muted); font-size: 14px; }
 .sidebar-profile .gt { color: var(--text); font-weight: 600; }
 
@@ -138,16 +147,25 @@ dialog textarea { width: 100%; background: var(--surface2); color: var(--text);
   border: 1px solid var(--border); border-radius: 6px; padding: 10px; margin: 8px 0 14px; }
 .dialog-actions { display: flex; gap: 10px; }
 .signin-error { color: #ff8a80; }
+.dialog-head { display: flex; align-items: center; justify-content: space-between;
+  gap: 12px; margin-bottom: 14px; }
+.dialog-head h2 { margin: 0; }
+.dialog-close { background: none; border: 0; color: var(--muted); font-size: 17px;
+  line-height: 1; padding: 6px 9px; border-radius: 6px; }
+.dialog-close:hover { background: var(--surface2); color: var(--text); }
 
 /* Bottom tab bar (phone) */
-#tabbar { display: none; }
+.tabs { display: none; }
 @media (max-width: 899px) {
   #sidebar { display: none; }
   #app { flex-direction: column; }
   #main { padding: 16px 14px 96px; }
-  #tabbar { display: flex; position: fixed; left: 0; right: 0; bottom: 0; z-index: 10;
+  .tabs { display: flex; position: fixed; left: 0; right: 0; bottom: 0; z-index: 10;
     background: var(--surface); border-top: 1px solid var(--border); padding: 6px 8px calc(6px + env(safe-area-inset-bottom)); }
-  #tabbar .nav-item { flex-direction: column; justify-content: center; gap: 2px; font-size: 12px; padding: 6px; }
+  .tabs button { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: 2px; background: none; border: 0; color: var(--text); font-size: 12px; padding: 6px; border-radius: 6px; }
+  .tabs button.active { background: var(--green); color: #fff; }
+  .tabs .nav-ico { font-size: 20px; }
   .game-grid { grid-template-columns: repeat(auto-fill, minmax(110px, 1fr)); }
   .console-list { grid-template-columns: 1fr; }
   #streamWrap { height: calc(100vh - 57px); }

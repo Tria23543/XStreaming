@@ -5,12 +5,17 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="dark light">
 <title>XStreaming Web</title>
-<link rel="stylesheet" href="./app.css">
+<link rel="stylesheet" href="./app.css?v=501433c">
 </head>
 <body>
 <div id="app">
   <aside id="sidebar">
     <div class="brand"><span class="brand-mark">▶</span> XStreaming</div>
+    <nav>
+      <button class="nav-item" data-view="consoles"><span class="nav-ico">🎮</span> Consoles</button>
+      <button class="nav-item" data-view="xcloud"><span class="nav-ico">☁</span> Xcloud</button>
+      <button class="nav-item" data-view="settings"><span class="nav-ico">⚙</span> Settings</button>
+    </nav>
     <div class="sidebar-profile" id="sidebarProfile"></div>
   </aside>
 
@@ -178,15 +183,18 @@
   </main>
 
   <nav class="tabs">
-    <button data-view="consoles">Consoles</button>
-    <button data-view="xcloud">Xcloud</button>
-    <button data-view="settings">Settings</button>
+    <button data-view="consoles"><span class="nav-ico">🎮</span><span class="nav-label">Consoles</span></button>
+    <button data-view="xcloud"><span class="nav-ico">☁</span><span class="nav-label">Xcloud</span></button>
+    <button data-view="settings"><span class="nav-ico">⚙</span><span class="nav-label">Settings</span></button>
   </nav>
 </div>
 
 <!-- Sign-in dialog -->
 <dialog id="signinDialog">
-  <h2>Sign in</h2>
+  <div class="dialog-head">
+    <h2>Sign in</h2>
+    <button id="btnCloseSignin" class="dialog-close" aria-label="Close">✕</button>
+  </div>
   <div id="signinStep1">
     <button id="btnOpenMicrosoft" class="primary">Open Microsoft sign-in</button>
   </div>
@@ -213,6 +221,6 @@
   </div>
 </dialog>
 
-<script type="module" src="./app.js"></script>
+<script type="module" src="./app.js?v=501433c"></script>
 </body>
 </html>
