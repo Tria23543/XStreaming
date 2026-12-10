@@ -107,14 +107,20 @@ export const resetButtonState = (): void => {
   });
 };
 
-// Virtual (on-screen) stick move -> gpState axes. The Joystick
-// component reports dist.x/dist.y in screen coordinates: right and
-// DOWN are positive (distY = fingerY - wrapperRadius). gpState uses
-// the same down-positive Y convention the player bundle consumes
-// (it maps Gamepad-API axes[1]/[3] straight into
-// Left/RightThumbYAxis and negates only on the wire frame), which
-// is why the physical-pad path negates GCController's up-positive
-// yAxis. So the virtual values pass through unnegated.
+// Virtual (on-screen) stick move -> gpState axes. CAREFUL with the
+// Y sign: the Joystick wrapper carries transform rotateX '180deg'
+// (src/components/Joystick/index.tsx), so RNGH gesture coordinates
+// are in flipped local space and dist.y is UP-positive in the app
+// (pushing the stick up reports a positive dist.y) — it is NOT
+// screen-coordinate down-positive, despite how the arithmetic in
+// the Joystick component reads. gpState Y is down-positive (the
+// convention the player bundle consumes; it maps Gamepad-API
+// axes[1]/[3] straight into Left/RightThumbYAxis and negates only
+// on the wire frame), which is why the physical-pad path negates
+// GCController's up-positive yAxis. The virtual path must negate
+// dist.y the same way. v6.3.30 removed this negation believing
+// dist.y was down-positive and inverted both on-screen sticks on
+// device; do not "fix" it again without accounting for rotateX.
 export const applyVirtualStickMove = (
   id: string,
   data: {dist: {x: number | string; y: number | string}},
@@ -133,9 +139,9 @@ export const applyVirtualStickMove = (
 
   if (id === 'right') {
     gpState.RightThumbXAxis = Number(leveledX);
-    gpState.RightThumbYAxis = Number(leveledY);
+    gpState.RightThumbYAxis = -Number(leveledY);
   } else {
     gpState.LeftThumbXAxis = Number(leveledX);
-    gpState.LeftThumbYAxis = Number(leveledY);
+    gpState.LeftThumbYAxis = -Number(leveledY);
   }
 };

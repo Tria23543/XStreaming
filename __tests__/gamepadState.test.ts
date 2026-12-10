@@ -84,31 +84,33 @@ describe('resetButtonState', () => {
   });
 });
 
-// v6.3.30: virtual-stick Y was inverted. The Joystick reports
-// dist.y down-positive (finger below centre = positive) and gpState
-// Y is down-positive too (the convention the player bundle
-// consumes; the physical path negates GCController's up-positive
-// yAxis to reach it). Pushing the on-screen stick UP must therefore
-// produce a NEGATIVE gpState Y, and DOWN a positive one — the same
-// values a physical pad produces for the same directions.
+// v6.3.31: virtual-stick Y convention. The Joystick wrapper carries
+// transform rotateX '180deg' (src/components/Joystick/index.tsx), so
+// RNGH gesture coordinates are in flipped local space and dist.y is
+// UP-positive in the app: pushing the on-screen stick UP reports a
+// POSITIVE dist.y. gpState Y is down-positive (the convention the
+// player bundle consumes; the physical path negates GCController's
+// up-positive yAxis to reach it). applyVirtualStickMove must
+// therefore NEGATE dist.y — the original handler did, and v6.3.30
+// wrongly removed that negation, inverting both sticks on device.
 describe('applyVirtualStickMove', () => {
-  it('left stick up (dist.y negative) gives negative LeftThumbYAxis', () => {
-    applyVirtualStickMove('left', {dist: {x: 0, y: -0.8}});
+  it('rotateX flip: left stick up (dist.y positive) gives negative LeftThumbYAxis', () => {
+    applyVirtualStickMove('left', {dist: {x: 0, y: 0.8}});
     expect(gpState.LeftThumbYAxis).toBe(-0.8);
   });
 
-  it('left stick down (dist.y positive) gives positive LeftThumbYAxis', () => {
-    applyVirtualStickMove('left', {dist: {x: 0, y: 0.8}});
+  it('left stick down (dist.y negative) gives positive LeftThumbYAxis', () => {
+    applyVirtualStickMove('left', {dist: {x: 0, y: -0.8}});
     expect(gpState.LeftThumbYAxis).toBe(0.8);
   });
 
-  it('right stick up gives negative RightThumbYAxis', () => {
-    applyVirtualStickMove('right', {dist: {x: 0, y: -0.6}});
+  it('right stick up (dist.y positive) gives negative RightThumbYAxis', () => {
+    applyVirtualStickMove('right', {dist: {x: 0, y: 0.6}});
     expect(gpState.RightThumbYAxis).toBe(-0.6);
   });
 
-  it('right stick down gives positive RightThumbYAxis', () => {
-    applyVirtualStickMove('right', {dist: {x: 0, y: 0.6}});
+  it('right stick down (dist.y negative) gives positive RightThumbYAxis', () => {
+    applyVirtualStickMove('right', {dist: {x: 0, y: -0.6}});
     expect(gpState.RightThumbYAxis).toBe(0.6);
   });
 
@@ -128,6 +130,6 @@ describe('applyVirtualStickMove', () => {
   it('string dist values are normalised to numbers', () => {
     applyVirtualStickMove('left', {dist: {x: '0.25', y: '-0.25'}});
     expect(gpState.LeftThumbXAxis).toBe(0.25);
-    expect(gpState.LeftThumbYAxis).toBe(-0.25);
+    expect(gpState.LeftThumbYAxis).toBe(0.25);
   });
 });
