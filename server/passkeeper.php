@@ -49,7 +49,17 @@ error_reporting(E_ALL);
 
 const APP_ID       = '000000004c20a908';           // src/xal/index.ts _app
 const TITLE_ID     = '328178078';
-const REDIRECT_URI = 'ms-xal-000000004c20a908://auth';
+// The sign-in finish lands on Microsoft's desktop page, whose
+// address a browser can actually show and copy — the app scheme
+// it replaces ('ms-xal-000000004c20a908://auth') dead-ends every
+// browser that is not the app itself. This is the redirect the
+// maintained xal implementation (Rust crate `xal`, APP_GAMEPASS:
+// Constants::OAUTH20_DESKTOP_REDIRECT_URL, annotated "Originally
+// ms-xal-000000004c20a908://auth") uses for this same client, and
+// Sisu accepts it for this client/title. The Sisu authenticate
+// payload and the MSAL code exchange both read this ONE constant:
+// they must name the same redirect or the exchange fails.
+const REDIRECT_URI = 'https://login.live.com/oauth20_desktop.srf';
 const OAUTH_SCOPE  = 'service::user.auth.xboxlive.com::MBI_SSL';
 
 const PLAN_PRODUCT_IDS = [
@@ -1131,22 +1141,63 @@ function action_start(): void
     json_out(['authUrl' => $sisu['MsaOauthRedirect']]);
 }
 
+/**
+ * Extract the query parameters of a pasted sign-in finish
+ * address, or null if the address is not a finish address at
+ * all. Two shapes are genuine:
+ *  - the desktop finish (current): the flow lands on
+ *    https://login.live.com/oauth20_desktop.srf?code=…&state=…
+ *    Scheme, host and path must match EXACTLY, with no userinfo
+ *    or port — a lookalike host, an @-trick or an http downgrade
+ *    is not the finish page. (The xal crate's
+ *    parse_authorization_code_response reads the same two query
+ *    parameters off this URL: code, and state which must be
+ *    present and match.)
+ *  - the legacy app-scheme finish (ms-xal-…://auth?code=…&
+ *    state=…), so a sign-in started before the desktop switch
+ *    can still complete inside its 10-minute window.
+ * Either way the caller still demands a non-empty string code
+ * AND state and binds them to a live pending record — the shape
+ * check only decides what may be parsed, never what is trusted.
+ */
+function finish_query(string $redirectUrl): ?array
+{
+    $parts = parse_url($redirectUrl);
+    if (is_array($parts)
+        && strtolower((string) ($parts['scheme'] ?? '')) === 'https'
+        && strtolower((string) ($parts['host'] ?? '')) === 'login.live.com'
+        && ($parts['path'] ?? '') === '/oauth20_desktop.srf'
+        && !isset($parts['user']) && !isset($parts['pass'])
+        && !isset($parts['port'])) {
+        $q = [];
+        if (isset($parts['query'])) {
+            parse_str($parts['query'], $q);
+        }
+        return $q;
+    }
+    if (strpos($redirectUrl, 'ms-xal-') === 0) {
+        $q = [];
+        $query = parse_url($redirectUrl, PHP_URL_QUERY);
+        if (is_string($query)) {
+            parse_str($query, $q);
+        }
+        return $q;
+    }
+    return null;
+}
+
 function action_complete(): void
 {
     require_same_origin();
     $input = read_json_body();
     $redirectUrl = $input['redirectUrl'] ?? '';
-    if (!is_string($redirectUrl) || strpos($redirectUrl, 'ms-xal-') !== 0) {
+    $q = is_string($redirectUrl) ? finish_query($redirectUrl) : null;
+    if ($q === null) {
         fail('bad_redirect', 400, 'complete');
-    }
-    $q = [];
-    $query = parse_url($redirectUrl, PHP_URL_QUERY);
-    if (is_string($query)) {
-        parse_str($query, $q);
     }
     $code  = $q['code'] ?? '';
     $state = $q['state'] ?? '';
-    if ($code === '' || $state === '') {
+    if (!is_string($code) || !is_string($state) || $code === '' || $state === '') {
         fail('bad_redirect', 400, 'complete');
     }
     $pendingPath = data_dir() . '/pending_' . hash('sha256', $state) . '.enc';

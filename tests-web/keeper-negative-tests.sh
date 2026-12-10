@@ -44,6 +44,31 @@ out=$(curl -s -X POST "$K?action=complete" -H 'Content-Type: application/json' \
   -d '{"redirectUrl":"https://evil.example/?code=x&state=y"}')
 echo "$out" | grep -q 'bad_redirect'; check "foreign redirect rejected" $?
 
+# 5b. The desktop finish shape is accepted for PARSING: a forged
+#     state inside a well-formed oauth20_desktop.srf address gets
+#     past the shape check and dies at the state check instead.
+out=$(curl -s -X POST "$K?action=complete" -H 'Content-Type: application/json' \
+  -H "Origin: $ORIGIN" \
+  -d '{"redirectUrl":"https://login.live.com/oauth20_desktop.srf?code=x&state=deadbeefdeadbeefdeadbeefdeadbeef"}')
+echo "$out" | grep -q 'state_mismatch'; check "desktop finish parses (forged state -> state_mismatch)" $?
+
+# 5c. Desktop-finish LOOKALIKES are rejected as bad redirects:
+#     host-suffix trick, userinfo trick, http downgrade, wrong
+#     path, and a well-formed address missing its state.
+lookalikes_ok=1
+for bad in \
+  'https://login.live.com.evil.example/oauth20_desktop.srf?code=x&state=y' \
+  'https://login.live.com@evil.example/oauth20_desktop.srf?code=x&state=y' \
+  'http://login.live.com/oauth20_desktop.srf?code=x&state=y' \
+  'https://login.live.com/oauth20_desktop.srf/extra?code=x&state=y' \
+  'https://login.live.com/oauth20_desktop.srf?code=x' ; do
+  out=$(curl -s -X POST "$K?action=complete" -H 'Content-Type: application/json' \
+    -H "Origin: $ORIGIN" -d "{\"redirectUrl\":\"$bad\"}")
+  echo "$out" | grep -q 'bad_redirect'
+  [ $? -ne 0 ] && lookalikes_ok=0
+done
+[ "$lookalikes_ok" = "1" ]; check "desktop finish lookalikes rejected" $?
+
 # 6. Proxy host allowlist: a non-xboxlive host is refused even
 #    before auth (400 bad_request path is behind session; with no
 #    session it must still not proxy — expect 401 here).

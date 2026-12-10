@@ -43,11 +43,16 @@ public_html/
 ## Behaviour notes
 
 - Sign-in is a once-in-a-few-months step: Microsoft sign-in happens
-  on Microsoft's own pages; the final address (an `ms-xal-…://auth?…`
-  URL) is pasted into the app once; the keeper exchanges it
+  on Microsoft's own pages; the final address
+  (`https://login.live.com/oauth20_desktop.srf?code=…&state=…` —
+  Microsoft's desktop finish page, the redirect the Sisu request
+  now names) is pasted into the app once; the keeper exchanges it
   immediately and renews silently from the refresh token afterwards.
-  See WEB-BUILD-2026-12-10.md for why (Microsoft offers this client
-  no browser-completable redirect and no device-code flow).
+  The keeper also still accepts the legacy `ms-xal-…://auth?…`
+  finish for a sign-in started before the switch. See
+  WEB-BUILD-2026-12-10.md for why (this client has no device-code
+  flow, and the desktop page is the one redirect a browser can
+  actually land on and copy).
 - One-tap sign-in handoff: a browser that is already signed in can
   mint a single-use link (`?action=handoff`, POST, session +
   same-origin required) that is valid for 10 minutes. Opening it
