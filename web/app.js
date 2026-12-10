@@ -836,6 +836,9 @@ const CATALOG_GRACE_MS = 10000;
 function emptySectionLists() {
   return { recent: [], included: [], popular: [], new: [], leaving: [], own: [], mkb: [], touch: [], all: [] };
 }
+function emptyCatalogSectionsIds() {
+  return { popular: [], leaving: [], mkb: [], touch: [], newIds: [], recentIds: [] };
+}
 function applyCatalogData(allTitles, sectionsIds) {
   const safe = (allTitles || [])
     .filter(item => item && typeof item.productId === 'string')
@@ -893,6 +896,7 @@ function applyCatalogData(allTitles, sectionsIds) {
 }
 function clearCatalog() {
   titles = []; titleMap = {}; sectionLists = emptySectionLists();
+  catalogSectionsIds = emptyCatalogSectionsIds();
   genreSections = []; catalogLoaded = false;
   if (catalogGraceTimer) { clearTimeout(catalogGraceTimer); catalogGraceTimer = null; }
 }
@@ -959,6 +963,72 @@ async function refreshCatalog() {
   // screen stay painted during the refresh, like the app — the
   // spinner is only for when nothing is painted yet.
   if (!catalogLoaded) renderCatalog();
+  // Snapshot-quality guard: capture the catalog already painted
+  // (usually the instant-open snapshot) before the refresh can
+  // replace it. A refresh that turns out PARTIAL — a hydration
+  // chunk failed twice, or a curated list fell back to the
+  // previous section — must not shrink what is on screen or
+  // downgrade the persisted snapshot: the owner's phone painted
+  // Jump back in (6) / Most popular (6) from a snapshot saved by
+  // an earlier partial load, then jumped to (13) when the full
+  // refresh landed. The app only guards the EMPTY case
+  // (catalogCache refuses an empty titles array; Cloud treats an
+  // empty fetch as failure), so a partial catalog replacing and
+  // persisting over a fuller one is inherited behaviour this
+  // guard deliberately strengthens. When no fuller snapshot
+  // exists, a partial catalog still paints and persists, exactly
+  // as the app does.
+  const paintedTitles = catalogLoaded ? titles.slice() : [];
+  const paintedSections = catalogLoaded
+    ? { popular: catalogSectionsIds.popular.slice(),
+        leaving: catalogSectionsIds.leaving.slice(),
+        mkb: catalogSectionsIds.mkb.slice(),
+        touch: catalogSectionsIds.touch.slice(),
+        newIds: catalogSectionsIds.newIds.slice(),
+        recentIds: catalogSectionsIds.recentIds.slice() }
+    : emptyCatalogSectionsIds();
+  const paintedSectionCounts = {
+    popular: sectionLists.popular.length,
+    leaving: sectionLists.leaving.length,
+    mkb: sectionLists.mkb.length,
+    touch: sectionLists.touch.length,
+    newIds: sectionLists.new.length,
+    recentIds: sectionLists.recent.length,
+  };
+  let hydrationPartial = false;
+  // Fresh titles win where they overlap; painted titles the
+  // partial refresh never reached stay, so no count can shrink.
+  const unionWithPainted = (fresh) => {
+    if (!paintedTitles.length) return fresh;
+    const byId = {};
+    for (const item of paintedTitles) byId[item.productId] = item;
+    for (const item of fresh) byId[item.productId] = item;
+    const union = Object.values(byId);
+    union.sort((a, b) => (a.ProductTitle || '').localeCompare(b.ProductTitle || ''));
+    return union;
+  };
+  // Keep the fuller section: where the candidate section would
+  // render fewer titles than the painted one, retain the painted
+  // ids behind the fresh order. Only sections whose data is
+  // known-partial (hydration dropped titles, or that gallery
+  // fell back) are held this way — a fresh gallery's legitimate
+  // shrink still lands.
+  const keepFullerSections = (candidate, candidateTitles, aux) => {
+    const present = new Set(candidateTitles.map(t => String(t.productId).toLowerCase()));
+    const rendered = (ids) => (ids || [])
+      .filter(id => present.has(String(id).toLowerCase())).length;
+    const auxIndex = { popular: 0, leaving: 1, mkb: 2, touch: 3, newIds: 4, recentIds: 5 };
+    const out = { ...candidate };
+    for (const key of Object.keys(auxIndex)) {
+      const knownPartial = hydrationPartial || aux[auxIndex[key]] === null;
+      if (!knownPartial) continue;
+      if (rendered(out[key]) >= paintedSectionCounts[key]) continue;
+      const seen = new Set((out[key] || []).map(id => String(id).toLowerCase()));
+      out[key] = [...(out[key] || []),
+        ...paintedSections[key].filter(id => !seen.has(String(id).toLowerCase()))];
+    }
+    return out;
+  };
   try {
     const regions = await fetchRegions('cloud');
     const region = pickRegion(regions, settings.signaling_cloud);
@@ -1024,7 +1094,13 @@ async function refreshCatalog() {
         const results = await Promise.all(batch.map(chunk =>
           fetchChunk(chunk).catch(() => null)));
         for (const res of results) {
-          if (!res) continue; // chunk failed twice, skipped (app)
+          if (!res) {
+            // Chunk failed twice, skipped (app) — but the catalog
+            // is now KNOWN partial, which the snapshot-quality
+            // guard above acts on.
+            hydrationPartial = true;
+            continue;
+          }
           const products = res.Products || {};
           for (const key of Object.keys(products)) {
             const p = products[key] || {};
@@ -1067,11 +1143,16 @@ async function refreshCatalog() {
 
     // The titles land as soon as they are hydrated, with the
     // previous sections still in place (the app): one slow
-    // curated list must not hold the whole tab hostage.
-    applyCatalogData(all, catalogSectionsIds);
+    // curated list must not hold the whole tab hostage. A partial
+    // hydration lands merged over the painted catalog instead, so
+    // counts never shrink while the curated lists are in flight.
+    applyCatalogData(hydrationPartial ? unionWithPainted(all) : all,
+      paintedSections);
     const aux = await auxPromise;
-    const prev = catalogSectionsIds;
-    const sections = {
+    const auxPartial = aux.some(list => list === null);
+    const partial = hydrationPartial || auxPartial;
+    const prev = paintedSections;
+    let sections = {
       popular: aux[0] !== null ? aux[0] : prev.popular,
       leaving: aux[1] !== null ? aux[1] : prev.leaving,
       mkb: aux[2] !== null ? aux[2] : prev.mkb,
@@ -1079,8 +1160,30 @@ async function refreshCatalog() {
       newIds: aux[4] !== null ? aux[4] : prev.newIds,
       recentIds: aux[5] !== null ? aux[5] : prev.recentIds,
     };
-    applyCatalogData(all, sections);
-    saveSnapshot({ catalogData: { titles: all.map(projectTitle), sections } });
+    // Painted candidate: partial hydration merges over the
+    // painted titles (fresh wins on overlap); a complete
+    // hydration is authoritative even if a gallery fell back.
+    const candidate = hydrationPartial ? unionWithPainted(all) : all;
+    if (partial) sections = keepFullerSections(sections, candidate, aux);
+    applyCatalogData(candidate, sections);
+    // Persist: a complete catalog always replaces the snapshot.
+    // A known-partial one replaces it only when the saved
+    // snapshot is not fuller — fuller by title count, or holding
+    // titles this refresh never reached at equal/greater size.
+    // With no fuller snapshot the partial persists, as in the
+    // app, so the next open still paints instantly.
+    const saved = loadSnapshot();
+    const savedTitles = saved && saved.catalogData
+      && Array.isArray(saved.catalogData.titles)
+      ? saved.catalogData.titles.filter(t => t && typeof t.productId === 'string')
+      : [];
+    const freshIds = new Set(all.map(t => t.productId));
+    const savedIsFuller = savedTitles.length > all.length
+      || (savedTitles.length >= all.length
+        && savedTitles.some(t => !freshIds.has(t.productId)));
+    if (!partial || !savedIsFuller) {
+      saveSnapshot({ catalogData: { titles: candidate.map(projectTitle), sections } });
+    }
   } catch (e) {
     if (!titles.length) {
       catalogFailed = true;

@@ -12,6 +12,10 @@
  *        (the app retries a chunk once; sections must not shrink)
  *      STUB_FAIL_SIGL=<id> that gallery -> 500 (aux partial
  *        failure; the previous section must be kept)
+ *      STUB_BIG_CATALOG=1 401-title catalog (3 named + 398
+ *        generated) so hydration spans multiple 200-chunks
+ *      STUB_FAIL_CHUNK_CONTAINING=<id> every v3 POST whose
+ *        Products list contains <id> -> 500 (chunk fails twice)
  *      GET /__requests returns the recorded keeper calls; POST /__reset
  *      clears the log and the session state machine.
  */
@@ -98,6 +102,43 @@ const V2_TITLES = { results: [
     details: { productId: '9W1234567891', isFreeInStore: true, programs: [] } },
 ] };
 const MRU = { results: [{ details: { productId: '9NBLGGH4V7JJ' } }] };
+/* Big-catalog fixture (snapshot-quality modes): 401 titles so the
+ * 200-chunk hydration spans three chunks; generated ids are
+ * 9GEN0000001..9GEN0000398 and the marker 9GEN0000250 sits in the
+ * second chunk. Galleries/MRU name the marker so a dropped second
+ * chunk visibly shrinks Jump back in / Most popular if the fresh
+ * partial catalog replaces a fuller painted snapshot. */
+const BIG_CATALOG = process.env.STUB_BIG_CATALOG === '1';
+const generatedId = (i) => '9GEN' + String(i).padStart(7, '0');
+const BIG_MARKER = generatedId(250);
+const V2_TITLES_BIG = { results: [
+  ...V2_TITLES.results,
+  ...Array.from({ length: 398 }, (_, k) => {
+    const id = generatedId(k + 1);
+    return { titleId: id, XCloudTitleId: id,
+      details: { productId: id, hasEntitlement: false, programs: [] } };
+  }),
+] };
+const SIGLS_BIG = [
+  { siglId: 'e7590b22-e299-44db-ae22-25c61405454c', title: 'Stub Gallery' },
+  { id: '9NBLGGH4V7JJ' }, { id: BIG_MARKER }, { id: '9W1234567891' },
+];
+const MRU_BIG = { results: [
+  { details: { productId: '9W1234567891' } },
+  { details: { productId: BIG_MARKER } },
+  { details: { productId: '9NBLGGH4V7JJ' } },
+] };
+function stubProduct(id) {
+  if (PRODUCTS.Products[id]) return PRODUCTS.Products[id];
+  if (BIG_CATALOG && /^9GEN\d{7}$/.test(id)) {
+    const n = Number(id.slice(4));
+    return { ProductTitle: 'Stub Generated ' + n, PublisherName: 'Stub Softworks',
+      Categories: ['Adventure'],
+      Image_Tile: { URL: '//store-images.s-microsoft.com/stub-gen.png' },
+      Image_Poster: { URL: '//store-images.s-microsoft.com/stub-gen-poster.png' } };
+  }
+  return null;
+}
 const FRIENDS = { people: [{
   modernGamertag: 'StubFriend', modernGamertagSuffix: '1234',
   displayName: 'Stub Friend', realName: 'Real Friend', displayPicRaw: '',
@@ -136,6 +177,7 @@ const CONFIGURATION = { clientAppInstallId: 'stub-config', iceServers: [] };
 const STATE_MODE = process.env.STUB_STATE_MODE || 'provisioned';
 const SLOW_CATALOG_MS = Number(process.env.STUB_SLOW_CATALOG || 0);
 const FAIL_CHUNK_ONCE = process.env.STUB_FAIL_CHUNK_ONCE === '1';
+const FAIL_CHUNK_CONTAINING = process.env.STUB_FAIL_CHUNK_CONTAINING || '';
 const FAIL_SIGL = process.env.STUB_FAIL_SIGL || '';
 const REQUESTS = [];
 const sessionState = { polls: 0, connected: false };
@@ -200,12 +242,16 @@ function keeper(req, res, url) {
           if (FAIL_SIGL && path.includes(FAIL_SIGL)) {
             return json(res, { error: 'stub_sigl_down' }, 500);
           }
-          return json(res, SIGLS);
+          return json(res, BIG_CATALOG ? SIGLS_BIG : SIGLS);
         }
         if (host === 'catalog.gamepass.com' && path.startsWith('/v3/products')) {
           chunkAttempts++;
           if (FAIL_CHUNK_ONCE && chunkAttempts === 1) {
             return json(res, { error: 'stub_chunk_dropped' }, 500);
+          }
+          const wantedIds = (input.body && input.body.Products) || [];
+          if (FAIL_CHUNK_CONTAINING && wantedIds.includes(FAIL_CHUNK_CONTAINING)) {
+            return json(res, { error: 'stub_chunk_down' }, 500);
           }
           // The real door refuses without its calling-app pair —
           // judged on the headers that survive the keeper allowlist.
@@ -216,10 +262,10 @@ function keeper(req, res, url) {
           // Only the requested ids come back, like the real door —
           // a permissive fixture would let a dropped chunk be
           // silently healed by the official-titles supplement.
-          const wanted = (input.body && input.body.Products) || [];
           const products = {};
-          for (const id of wanted) {
-            if (PRODUCTS.Products[id]) products[id] = PRODUCTS.Products[id];
+          for (const id of wantedIds) {
+            const product = stubProduct(id);
+            if (product) products[id] = product;
           }
           return json(res, { Products: products });
         }
@@ -242,12 +288,13 @@ function keeper(req, res, url) {
           return json(res, { error: 'bad_request' }, 400);
         }
         if (path === '/v2/titles') {
+          const titles = BIG_CATALOG ? V2_TITLES_BIG : V2_TITLES;
           if (SLOW_CATALOG_MS > 0) {
-            return setTimeout(() => json(res, V2_TITLES), SLOW_CATALOG_MS);
+            return setTimeout(() => json(res, titles), SLOW_CATALOG_MS);
           }
-          return json(res, V2_TITLES);
+          return json(res, titles);
         }
-        if (path.startsWith('/v2/titles/mru')) return json(res, MRU);
+        if (path.startsWith('/v2/titles/mru')) return json(res, BIG_CATALOG ? MRU_BIG : MRU);
         if (path.endsWith('/play')) {
           const type = path.includes('/home/') ? 'home' : 'cloud';
           sessionState.polls = 0;

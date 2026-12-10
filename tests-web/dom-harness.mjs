@@ -12,11 +12,14 @@
  * stub keeper's request log.
  * Usage: node dom-harness.mjs <baseUrl> <mode>
  *   mode: signedin | signedout | snapshot | streamready | streamfailed
- *         | snapshotnocatalog | auxpartial
+ *         | snapshotnocatalog | auxpartial | snapshotquality
+ *         | snapshotgrow
  *   (streamready/streamfailed need a stub run with the matching
  *   STUB_STATE_MODE; snapshotnocatalog needs STUB_SLOW_CATALOG;
  *   auxpartial needs STUB_FAIL_CHUNK_ONCE=1 and STUB_FAIL_SIGL set
- *   to the Most-popular gallery id)
+ *   to the Most-popular gallery id; snapshotquality needs
+ *   STUB_BIG_CATALOG=1 and STUB_FAIL_CHUNK_CONTAINING=9GEN0000250;
+ *   snapshotgrow needs STUB_BIG_CATALOG=1)
  */
 import pkg from '/tmp/domtest/node_modules/jsdom/lib/api.js';
 const { JSDOM, requestInterceptor } = pkg;
@@ -79,7 +82,8 @@ const dom = new JSDOM(html, {
     window.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
     window.HTMLDialogElement.prototype.close = function () { this.open = false; };
     window.open = () => null;
-    if (mode === 'snapshot' || mode === 'snapshotnocatalog' || mode === 'auxpartial') {
+    if (mode === 'snapshot' || mode === 'snapshotnocatalog' || mode === 'auxpartial'
+      || mode === 'snapshotquality' || mode === 'snapshotgrow') {
       const snap = {
         owner: 'StubGamer',
         profile: { gamertag: 'StubGamer', displayName: 'Stub Gamer', gamerscore: '12345', pic: '' },
@@ -102,6 +106,46 @@ const dom = new JSDOM(html, {
             Categories: ['Racing'], details: { productId: '9NBLGGH4V7JJ', hasEntitlement: true, programs: ['GP'] } }],
           sections: { popular: ['9NBLGGH4V7JJ'], leaving: [], mkb: [], touch: [], newIds: [], recentIds: [] },
         };
+      }
+      if (mode === 'snapshotquality' || mode === 'snapshotgrow') {
+        // Big-catalog snapshot seeds matching stub-server's
+        // STUB_BIG_CATALOG fixture: 3 named + 398 generated titles,
+        // marker 9GEN0000250 in the second hydration chunk.
+        const generatedId = (i) => '9GEN' + String(i).padStart(7, '0');
+        const named = [
+          { productId: '9NBLGGH4V7JJ', ProductTitle: 'Stub Racing', PublisherName: 'Stub Softworks',
+            Categories: ['Racing'], details: { productId: '9NBLGGH4V7JJ', hasEntitlement: true, programs: ['GP'] } },
+          { productId: '9P1234567890', ProductTitle: 'Stub Space Saga', PublisherName: 'Stub Softworks',
+            Categories: ['Adventure'], details: { productId: '9P1234567890', hasEntitlement: false, programs: ['BYOG'] } },
+          { productId: '9W1234567891', ProductTitle: 'Stub Retro Classics', PublisherName: 'Stub Softworks',
+            Categories: ['Classics'], details: { productId: '9W1234567891', isFreeInStore: true, programs: [] } },
+        ];
+        const generated = Array.from({ length: 398 }, (_, k) => {
+          const id = generatedId(k + 1);
+          return { productId: id, ProductTitle: 'Stub Generated ' + (k + 1),
+            PublisherName: 'Stub Softworks', Categories: ['Adventure'],
+            details: { productId: id, hasEntitlement: false, programs: [] } };
+        });
+        const marker = generatedId(250);
+        if (mode === 'snapshotquality') {
+          // FULL snapshot: the refresh's second chunk fails twice,
+          // so the fresh catalog is partial (201 of 401 titles).
+          snap.catalogData = {
+            titles: [...named, ...generated],
+            sections: { popular: ['9NBLGGH4V7JJ', marker, '9W1234567891'],
+              leaving: [], mkb: [], touch: [], newIds: [],
+              recentIds: ['9W1234567891', marker, '9NBLGGH4V7JJ'] },
+          };
+        } else {
+          // PARTIAL snapshot (owner's phone state): 6 titles only;
+          // a complete refresh must grow counts and replace it.
+          snap.catalogData = {
+            titles: [...named, ...generated.slice(0, 3)],
+            sections: { popular: ['9NBLGGH4V7JJ', '9P1234567890'],
+              leaving: [], mkb: [], touch: [], newIds: [],
+              recentIds: ['9W1234567891', '9NBLGGH4V7JJ'] },
+          };
+        }
       }
       // snapshotnocatalog: profile/consoles only, NO catalogData —
       // the owner's phone state (catalog had never loaded there).
@@ -523,6 +567,78 @@ if (mode === 'auxpartial') {
   const chunkPosts = reqs.filter(r => r.action === 'xbox' && r.path
     && r.path.startsWith('/v3/products'));
   ok(chunkPosts.length >= 2, 'dropped chunk was retried (' + chunkPosts.length + ' v3 posts)');
+}
+
+if (mode === 'snapshotquality' || mode === 'snapshotgrow') {
+  const section = (title) => [...doc.querySelectorAll('.cloud-section')]
+    .find(s => { const t = s.querySelector('.section-title'); return t && t.textContent === title; });
+  const count = (title) => {
+    const s = section(title);
+    const c = s && s.querySelector('.section-count');
+    return c ? c.textContent : '';
+  };
+  const persisted = () => {
+    try { return JSON.parse(window.localStorage.getItem('xs.snapshot.v1')); }
+    catch (e) { return null; }
+  };
+  nav('xcloud');
+  if (mode === 'snapshotquality') {
+    // Full snapshot painted; the refresh's second hydration chunk
+    // fails twice (201 of 401 titles fresh). Painted counts must
+    // not shrink and the persisted snapshot must stay the full
+    // one — a known-partial catalog never downgrades it.
+    await waitForAsync(async () => {
+      const reqs = await getRequests();
+      const posts = reqs.filter(r => r.action === 'xbox' && r.path
+        && r.path.startsWith('/v3/products'));
+      const markerPosts = posts.filter(r => r.body && Array.isArray(r.body.Products)
+        && r.body.Products.includes('9GEN0000250'));
+      return markerPosts.length >= 2 && posts.length >= 6;
+    }, 'partial refresh ran (marker chunk attempted twice)');
+    await sleep(700);
+    const reqs = await getRequests();
+    const markerPosts = reqs.filter(r => r.action === 'xbox' && r.path
+      && r.path.startsWith('/v3/products') && r.body
+      && Array.isArray(r.body.Products) && r.body.Products.includes('9GEN0000250'));
+    ok(markerPosts.length === 2,
+      'marker chunk failed twice (retry exhausted), got ' + markerPosts.length);
+    ok(count('Jump back in') === '(3)',
+      'Jump back in does not shrink on partial refresh, got ' + count('Jump back in'));
+    ok(count('Most popular') === '(3)',
+      'Most popular does not shrink on partial refresh, got ' + count('Most popular'));
+    ok(count('All games') === '(401)',
+      'All games does not shrink on partial refresh, got ' + count('All games'));
+    const snap = persisted();
+    const snapTitles = snap && snap.catalogData && snap.catalogData.titles;
+    ok(Array.isArray(snapTitles) && snapTitles.length === 401,
+      'persisted snapshot stays full (401 titles), got '
+        + (Array.isArray(snapTitles) ? snapTitles.length : 'none'));
+    ok(Array.isArray(snapTitles)
+      && snapTitles.some(t => t.productId === '9GEN0000250'),
+      'persisted snapshot keeps the dropped-chunk marker title');
+    ok(!!(snap && snap.catalogData && snap.catalogData.sections
+      && snap.catalogData.sections.recentIds.includes('9GEN0000250')
+      && snap.catalogData.sections.popular.includes('9GEN0000250')),
+      'persisted snapshot sections keep the marker id');
+  } else {
+    // Partial snapshot (6 titles) + complete refresh: counts grow
+    // to full and the persisted snapshot is replaced by the full
+    // catalog (the owner's 6 -> 13 jump, healed permanently).
+    await waitFor(() => count('All games') === '(401)',
+      'counts grow to full after complete refresh');
+    ok(count('Jump back in') === '(3)',
+      'Jump back in grows to full, got ' + count('Jump back in'));
+    ok(count('Most popular') === '(3)',
+      'Most popular grows to full, got ' + count('Most popular'));
+    await waitFor(() => {
+      const snap = persisted();
+      return !!(snap && snap.catalogData && Array.isArray(snap.catalogData.titles)
+        && snap.catalogData.titles.length === 401);
+    }, 'persisted snapshot replaced by full catalog');
+    const snap = persisted();
+    ok(snap.catalogData.titles.some(t => t.productId === '9GEN0000250'),
+      'persisted full snapshot contains the marker title');
+  }
 }
 
 /* State-machine branches of the session flow, each against a stub run
