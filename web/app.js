@@ -252,6 +252,9 @@ const TAB_OF_VIEW = {
 };
 let currentView = 'consoles';
 function showView(name) {
+  // Leaving the stream view any other way (a tab tap, say) must still stop
+  // the session, like the app's beforeRemove handler on the Stream screen.
+  if (name !== 'stream' && streamCtx) exitStream();
   document.querySelectorAll('.view').forEach(v => v.classList.remove('visible'));
   const view = $('#view-' + name);
   if (view) view.classList.add('visible');
@@ -1877,9 +1880,12 @@ let tipsShown = false;
 let alertCallback = null;
 let toastTimer = null;
 
-function postToPlayer(obj) {
+// The player bundle's host protocol: the parent posts JSON strings of
+// {type, value} and the bundle JSON.parses them — the same shapes Stream.jsx
+// posts through the app's WebView bridge.
+function postToPlayer(type, value) {
   const f = $frame();
-  if (f && f.contentWindow) f.contentWindow.postMessage(obj, '*');
+  if (f && f.contentWindow) f.contentWindow.postMessage(JSON.stringify({ type, value }), '*');
 }
 function showToast(text, ms) {
   const t = $('#streamToast');
@@ -1906,8 +1912,11 @@ function objectFitFor(format) {
   if (format === 'Zoom') return 'cover';
   return 'contain';
 }
+// The app applies the aspect ratio on the host side (it sets the video's
+// object-fit in the WebView); the web equivalent is the iframe element.
 function applyVideoFormat() {
-  postToPlayer({ type: 'updateVideoSettings', data: { objectFit: objectFitFor(settings.video_format) } });
+  const f = $frame();
+  if (f) f.style.objectFit = objectFitFor(settings.video_format);
 }
 function applyPerfVisibility() {
   const strip = $('#perfStrip');
@@ -1932,13 +1941,38 @@ function startStream(mode, targetId, targetName) {
   startGpLoop();
   const f = $frame();
   f.src = 'about:blank';
-  setTimeout(() => { f.src = 'stream/index.html'; }, 30);
+  // Load the player page fresh, with the launch configuration in the URL
+  // fragment: the bridge script in stream/index.html serves it to the
+  // bundle through injectedObjectJson() — the same {settings, streamType}
+  // object the app injects into its WebView. gamepad_kernal is 'Native'
+  // because the web has no in-player kernel: this page owns the gamepad
+  // (virtual overlay + physical pads) and feeds it to the player.
+  streamSession = null;
+  streamExiting = false;
+  keepaliveFailures = 0;
+  const injected = {
+    settings: { ...settings, gamepad_kernal: 'Native', locale: 'en', streamType: mode },
+    streamType: mode === 'xcloud' ? 'cloud' : 'home',
+  };
+  const playerUrl = 'stream/index.html#' + encodeURIComponent(JSON.stringify(injected));
+  setTimeout(() => { f.src = playerUrl; }, 30);
+  applyVideoFormat();
 }
 function exitStream() {
   if (streamCtx && streamCtx.powerOffOnExit && streamCtx.mode === 'xhome') {
     powerConsole(streamCtx.targetId, 'TurnOff').catch(() => {});
   }
   const backTo = streamCtx && streamCtx.mode === 'xcloud' ? 'xcloud' : 'consoles';
+  // Mirror Stream.jsx: requestExit posts 'disconnect' to the player, and
+  // handleExit stops the session (DELETE) so the server frees it. A session
+  // still starting is stopped too — its pending start then settles silently.
+  streamExiting = true;
+  if (streamSession) {
+    postToPlayer('disconnect', {});
+    const session = streamSession;
+    streamSession = null;
+    session.stopStream().catch(() => {});
+  }
   streamCtx = null;
   stopGpLoop();
   const f = $frame();
@@ -1976,52 +2010,354 @@ function onStreamClosed() {
   streamCtx.status = 'closed';
   showAlert('Warning', 'Streaming is closed.', () => exitStream());
 }
-function onPlayerReady() {
-  if (!streamCtx) return;
-  const osName = settings.resolution === '720P' ? 'android'
-    : settings.resolution === '1080P(HQ)' ? 'tizen' : 'windows';
-  postToPlayer({
-    type: 'settings', data: {
-      streamType: streamCtx.mode,
-      targetId: streamCtx.targetId,
-      deviceInfo: { appName: 'XStreaming', appVersion: '6.3.29', osName },
-      resolution: settings.resolution,
-      videoCodec: settings.codec || '',
-      displayOptions: settings.display_options,
-      preferredGameLanguage: settings.preferred_game_language,
-      xcloudBitrate: settings.xcloud_bitrate_mode === 'custom' ? settings.xcloud_bitrate : null,
-      xhomeBitrate: settings.xhome_bitrate_mode === 'custom' ? settings.xhome_bitrate : null,
-      audioBitrate: settings.audio_bitrate_mode === 'custom' ? settings.audio_bitrate : null,
-    },
-  });
-  postToPlayer({ type: 'setDisplayOptions', data: settings.display_options });
-  applyVideoFormat();
-  postToPlayer({ type: 'requestOffer', data: {} });
+/* ------------------------------------------------------------------ */
+/* Stream signalling — a port of src/xCloud/index.ts (StreamSession)   */
+/* and the Stream.jsx bridge, over the keeper's gssv proxy. The player  */
+/* bundle is the same one the app ships: it announces xcloudReady,      */
+/* expects startSessionEnd carrying the session configuration, then     */
+/* relays SDP and ICE through the session's own /sdp and /ice paths.    */
+/* There is no separate ICE channel, in the app or here.                */
+/* ------------------------------------------------------------------ */
+let streamSession = null;
+let streamExiting = false;
+// Stream.jsx: three keepalive failures in a row mean the session is dead.
+const KEEPALIVE_FAILURE_LIMIT = 3;
+let keepaliveFailures = 0;
+
+// Session osName comes from the NUMERIC resolution, like the app:
+// 1081 (1080P HQ) -> 'tizen', 1080 -> 'windows', anything else -> 'android'.
+function sessionOsName() {
+  const numeric = { '720P': 720, '1080P': 1080, '1080P(HQ)': 1081 }[settings.resolution] || 720;
+  return numeric === 1081 ? 'tizen' : numeric === 1080 ? 'windows' : 'android';
 }
-function extractCandidates(msgData) {
-  let payload = msgData && msgData.data;
-  if (typeof payload === 'string') {
-    try { payload = JSON.parse(payload); } catch (e) { return null; }
+function sleepMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+// Reject after ms — the app's HTTP calls time out at 15 s, so a stuck call
+// can never wedge a poll loop or leave a promise pending forever.
+function withTimeout(promise, ms) {
+  return Promise.race([
+    promise,
+    sleepMs(ms).then(() => { throw new Error('Request timed out'); }),
+  ]);
+}
+function expandIpv6(address) {
+  const addr = String(address || '');
+  if (addr.includes('.')) return null; // v4-embedded forms are not Teredo
+  const halves = addr.split('::');
+  if (halves.length > 2) return null;
+  const left = halves[0] ? halves[0].split(':') : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
+  if (halves.length === 1 && left.length !== 8) return null;
+  const missing = 8 - left.length - right.length;
+  if (missing < 0) return null;
+  const hextets = [...left, ...Array(missing).fill('0'), ...right]
+    .map((p) => parseInt(p || '0', 16));
+  return hextets.some((h) => Number.isNaN(h)) ? null : hextets;
+}
+// Teredo decoding, mirroring the ip-address library the app uses: in a
+// Teredo address bits 80-95 hold the client's UDP port and bits 96-127 its
+// IPv4 address, both XOR-obfuscated.
+function inspectTeredo(address) {
+  const hextets = expandIpv6(address);
+  if (!hextets) return null;
+  const udpPort = (hextets[5] ^ 0xffff) >>> 0;
+  const client32 = (((hextets[6] << 16) | hextets[7]) ^ 0xffffffff) >>> 0;
+  const client4 = [client32 >>> 24, (client32 >>> 16) & 255, (client32 >>> 8) & 255, client32 & 255].join('.');
+  return { client4, udpPort };
+}
+const ICE_CANDIDATE_PATTERN = /^(?:a=)?candidate:(\d+) (\d+) (\w+) (\d+) (\S+) (\d+) (.*)/;
+// Port of the candidate computation in XcloudApi.checkIceResponse:
+// Teredo candidates expand into their IPv4 host candidates (a 2001
+// candidate that does not decode is dropped, original included), IPv6
+// sorts first when enabled, foundations are renumbered from 1 and the
+// end-of-candidates marker is appended.
+function computeIceCandidates(exchangeResponse) {
+  const parsed = typeof exchangeResponse === 'string' ? JSON.parse(exchangeResponse) : exchangeResponse;
+  const exchangeIce = Array.isArray(parsed) ? parsed : [];
+  const computedCandidates = [];
+  for (const entry of exchangeIce) {
+    const rawCandidate = entry ? entry.candidate : null;
+    if (typeof rawCandidate !== 'string') {
+      computedCandidates.push(entry);
+      continue;
+    }
+    const candidateAddress = rawCandidate.split(' ');
+    if (candidateAddress.length > 4 && candidateAddress[4].substr(0, 4) === '2001') {
+      const teredo = inspectTeredo(candidateAddress[4]);
+      if (!teredo || !teredo.client4) continue;
+      computedCandidates.push({
+        candidate: 'a=candidate:10 1 UDP 1 ' + teredo.client4 + ' 9002 typ host ',
+        messageType: 'iceCandidate', sdpMLineIndex: '0', sdpMid: '0',
+      });
+      computedCandidates.push({
+        candidate: 'a=candidate:11 1 UDP 1 ' + teredo.client4 + ' ' + teredo.udpPort + ' typ host ',
+        messageType: 'iceCandidate', sdpMLineIndex: '0', sdpMid: '0',
+      });
+    }
+    computedCandidates.push(entry);
   }
-  if (Array.isArray(payload)) return payload;
-  if (payload && Array.isArray(payload.candidates)) return payload.candidates;
-  if (payload && typeof payload.candidate === 'string') return [payload];
-  return null;
-}
-async function sendIce(candidates) {
-  if (!streamCtx || !streamCtx.sessionId) return;
-  let list = candidates.map(c => {
-    const candStr = typeof c === 'string' ? c : (c && c.candidate) || '';
-    return { ...(typeof c === 'object' && c ? c : {}), messageType: 'iceCandidate', candidate: candStr };
-  });
+  const lst = [];
+  for (const item of computedCandidates) {
+    if (!item || typeof item.candidate !== 'string') continue;
+    if (item.candidate === 'a=end-of-candidates') continue;
+    const match = ICE_CANDIDATE_PATTERN.exec(item.candidate);
+    if (!match) continue;
+    lst.push({ ip: match[5], port: match[6], theRest: match[7] });
+  }
   if (settings.ipv6) {
-    // The app sorts IPv6 candidates first when IPv6 is enabled.
-    const isV6 = (c) => /:[0-9a-f]*:/i.test(c.candidate || '');
-    list = [...list.filter(isV6), ...list.filter(c => !isV6(c))];
+    lst.sort((a, b) => {
+      const firstIsV6 = a.ip.includes(':');
+      const secondIsV6 = b.ip.includes(':');
+      if (firstIsV6 === secondIsV6) return 0;
+      return firstIsV6 ? -1 : 1;
+    });
   }
+  const newCandidates = [];
+  let foundation = 1;
+  for (const item of lst) {
+    const priority = foundation === 1 ? 2130706431 : 1;
+    newCandidates.push({
+      candidate: `a=candidate:${foundation} 1 UDP ${priority} ${item.ip} ${item.port} ${item.theRest}`,
+      messageType: 'iceCandidate', sdpMLineIndex: '0', sdpMid: '0',
+    });
+    foundation++;
+  }
+  newCandidates.push({ candidate: 'a=end-of-candidates', messageType: 'iceCandidate', sdpMLineIndex: '0', sdpMid: '0' });
+  return newCandidates;
+}
+
+class StreamSession {
+  // offering is the keeper vocabulary ('xcloud' | 'xhome'); type is the
+  // session path segment the service itself uses ('cloud' | 'home').
+  constructor(offering, host) {
+    this.offering = offering;
+    this.type = offering === 'xcloud' ? 'cloud' : 'home';
+    this.host = host;
+    this.sessionId = '';
+    this.stopped = false;
+  }
+  basePath() { return `/v5/sessions/${this.type}`; }
+  sessionPath() { return `${this.basePath()}/${this.sessionId}`; }
+  call(method, path, body, headers) {
+    return withTimeout(gssv(this.offering, this.host, path, method, body, headers), 15000);
+  }
+  // Mirrors XcloudApi.startSession: create, wait out the state machine,
+  // then fetch and return the configuration the player starts from.
+  async startSession(targetId) {
+    const osName = sessionOsName();
+    const deviceInfo = {
+      appInfo: {
+        env: {
+          clientAppId: 'www.xbox.com',
+          clientAppType: 'browser',
+          clientAppVersion: '26.1.97',
+          clientSdkVersion: '10.3.7',
+          httpEnvironment: 'prod',
+          sdkInstallId: '',
+        },
+      },
+      dev: {
+        hw: { make: 'Microsoft', model: 'unknown', sdktype: 'web' },
+        os: { name: osName, ver: '22631.2715', platform: 'desktop' },
+        displayInfo: {
+          dimensions: { widthInPixels: 1920, heightInPixels: 1080 },
+          pixelDensity: { dpiX: 1, dpiY: 1 },
+        },
+        browser: { browserName: 'chrome', browserVersion: '130.0' },
+      },
+    };
+    const body = {
+      clientSessionId: '',
+      titleId: this.type === 'cloud' ? targetId : '',
+      systemUpdateGroup: '',
+      settings: {
+        nanoVersion: 'V3;WebrtcTransport.dll',
+        enableTextToSpeech: false,
+        highContrast: 0,
+        locale: settings.preferred_game_language || 'en-US',
+        useIceConnection: false,
+        timezoneOffsetMinutes: 120,
+        sdkType: 'web',
+        osName,
+      },
+      serverId: this.type === 'home' ? targetId : '',
+      fallbackRegionNames: [],
+    };
+    const created = await this.call('POST', `${this.basePath()}/play`, body, {
+      'x-ms-device-info': JSON.stringify(deviceInfo),
+    });
+    const sessionPath = created && created.sessionPath;
+    const sessionId = typeof sessionPath === 'string' ? sessionPath.split('/')[3] : '';
+    if (!sessionId) throw new Error('Streaming failed');
+    this.sessionId = sessionId;
+    await this.waitState();
+    if (this.stopped) throw '';
+    return this.call('GET', `${this.sessionPath()}/configuration`);
+  }
+  // Mirrors XcloudApi.waitState: 1 s polls, a 180-attempt cap, the MSAL
+  // connect handshake ONLY when the server reports ReadyToConnect (the
+  // keeper performs it server-side; the lpt never reaches the browser),
+  // and the server's own failure message when the session fails.
+  async waitState() {
+    let attempts = 0;
+    for (;;) {
+      if (this.stopped) throw '';
+      const res = await this.call('GET', `${this.sessionPath()}/state`);
+      const state = res && res.state;
+      if (state === 'Provisioned') return;
+      if (state === 'Failed') {
+        throw 'Streaming failed: ' + ((res.errorDetails && res.errorDetails.message) || 'unknown error');
+      }
+      if (state === 'ReadyToConnect') {
+        if (attempts >= 180) throw 'Streaming failed: timed out waiting for the session to become ready';
+        attempts++;
+        await keeper('streamconnect', { offering: this.offering, host: this.host, sessionId: this.sessionId });
+        await sleepMs(1000);
+        continue;
+      }
+      if (state === 'WaitingForResources' || state === 'Provisioning') {
+        if (attempts >= 180) throw 'Streaming failed: timed out waiting for the session to become ready';
+        attempts++;
+        await sleepMs(1000);
+        continue;
+      }
+      throw 'Streaming failed';
+    }
+  }
+  // Mirrors XcloudApi.sendSDPOffer: POST the offer, then read the answer
+  // back, polling at 1 s with the app's 120-poll cap.
+  async sendSDPOffer(offer) {
+    await this.call('POST', `${this.sessionPath()}/sdp`, {
+      messageType: 'offer',
+      sdp: offer && offer.sdp,
+      configuration: {
+        chatConfiguration: {
+          bytesPerSample: 2,
+          expectedClipDurationMs: 20,
+          format: { codec: 'opus', container: 'webm' },
+          numChannels: 1,
+          sampleFrequencyHz: 24000,
+        },
+        chat: { minVersion: 1, maxVersion: 1 },
+        control: { minVersion: 1, maxVersion: 3 },
+        input: { minVersion: 1, maxVersion: 8 },
+        message: { minVersion: 1, maxVersion: 1 },
+      },
+    });
+    for (let polls = 0; ; polls++) {
+      if (this.stopped) throw new Error('[sendSDPOffer] canceled: the stream was stopped');
+      const res = await this.call('GET', `${this.sessionPath()}/sdp`);
+      if (res && res.exchangeResponse) return res;
+      if (polls >= 120) throw new Error('[sendSDPOffer] timed out waiting for the SDP answer');
+      await sleepMs(1000);
+    }
+  }
+  // Mirrors XcloudApi.sendICECandidates + checkIceResponse: POST our
+  // candidates, then read the server's back (empty answer means keep
+  // polling, same 120 cap) and run the candidate computation.
+  async sendICECandidates(candidates) {
+    await this.call('POST', `${this.sessionPath()}/ice`, {
+      messageType: 'iceCandidate',
+      candidate: candidates,
+    });
+    for (let polls = 0; ; polls++) {
+      if (this.stopped) throw new Error('[sendICECandidates] canceled: the stream was stopped');
+      const res = await this.call('GET', `${this.sessionPath()}/ice`);
+      // Only an exchangeResponse ends the poll; an empty answer (or an
+      // answer object without one) means keep polling until the cap.
+      if (res && res !== '' && res.exchangeResponse) return computeIceCandidates(res.exchangeResponse);
+      if (polls >= 120) throw new Error('[sendICECandidates] timed out waiting for ICE candidates');
+      await sleepMs(1000);
+    }
+  }
+  async sendKeepalive() {
+    await this.call('POST', `${this.sessionPath()}/keepalive`, {});
+  }
+  // Mirrors XcloudApi.stopStream: pending polls settle via the stopped
+  // flag at their next check, and the session is deleted if it exists.
+  async stopStream() {
+    this.stopped = true;
+    if (!this.sessionId) return;
+    await this.call('DELETE', this.sessionPath());
+  }
+}
+
+function errText(e) {
+  if (typeof e === 'string') return e;
+  return (e && e.message) || String(e);
+}
+// Stream.jsx's start-failure composition: strings pass through, a 400
+// becomes the plan/permission message, anything else shows its message.
+function startFailMessage(e) {
+  if (typeof e === 'string') return '[StartSession] Fail:' + e;
+  if (e && typeof e.message === 'string' && e.message.indexOf('400') > -1) {
+    return '[StartSession] Fail:Permission denied for streaming or cloud gaming. Please verify your login status and try logging in again. For cloud gaming, ensure you have an active XGPU subscription. For non-XGPU games, verify that you own the game.';
+  }
+  return '[StartSession] Fail:' + errText(e);
+}
+async function onXcloudReady() {
+  if (!streamCtx || streamSession) return;
+  const ctx = streamCtx;
   try {
-    await keeper('ice', { sessionId: streamCtx.sessionId, candidates: list });
-  } catch (e) {}
+    // The region is the signaling-name pick, exactly like the app
+    // (Home.jsx sets the token's default region from the signaling
+    // setting before Stream constructs its session object).
+    const regions = await fetchRegions(ctx.mode);
+    const region = pickRegion(regions, ctx.mode === 'xcloud' ? settings.signaling_cloud : settings.signaling_home);
+    if (!region || !region.baseUri) throw new Error('Streaming failed');
+    const host = region.baseUri.replace(/^https?:\/\//, '').replace(/\/+$/, '');
+    const session = new StreamSession(ctx.mode, host);
+    streamSession = session;
+    const configuration = await session.startSession(ctx.targetId);
+    if (streamSession !== session || streamExiting) return;
+    postToPlayer('startSessionEnd', configuration);
+  } catch (e) {
+    if (streamExiting || e === '') return; // stopped mid-start: the app stays silent
+    showAlert('Warning', startFailMessage(e), () => exitStream());
+  }
+}
+async function onOfferReady(offer) {
+  const session = streamSession;
+  if (!session || !offer) return;
+  try {
+    const res = await session.sendSDPOffer(offer);
+    if (streamSession !== session || streamExiting) return;
+    let answer = res && res.exchangeResponse;
+    if (typeof answer === 'string') {
+      try { answer = JSON.parse(answer); } catch (e) { /* keep the raw string */ }
+    }
+    postToPlayer('sendSDPOfferEnd', answer);
+  } catch (e) {
+    if (streamExiting) return;
+    showAlert('Warning', '[sendSDPOffer] fail:' + errText(e), () => exitStream());
+  }
+}
+async function onIceReady(candidates) {
+  const session = streamSession;
+  if (!session) return;
+  try {
+    const computed = await session.sendICECandidates(candidates);
+    if (streamSession !== session || streamExiting) return;
+    postToPlayer('sendIceEnd', computed);
+  } catch (e) {
+    if (streamExiting) return;
+    showAlert('Warning', '[sendICECandidates] fail:' + errText(e), () => exitStream());
+  }
+}
+async function onPlayerKeepalive() {
+  const session = streamSession;
+  if (!session) return;
+  try {
+    await session.sendKeepalive();
+    keepaliveFailures = 0;
+  } catch (e) {
+    keepaliveFailures++;
+    if (keepaliveFailures >= KEEPALIVE_FAILURE_LIMIT && streamCtx && !streamExiting) {
+      keepaliveFailures = 0;
+      onStreamClosed();
+    }
+  }
 }
 function updatePerf(data) {
   if (data.br !== undefined && data.br !== null) perfCarry.br = data.br;
@@ -2044,51 +2380,17 @@ function updatePerf(data) {
   const strip = $('#perfStrip');
   strip.textContent = settings.performance_style === false ? parts.join('\n') : parts.join(' | ');
 }
-let lastGamepadIndex = 0;
-function handlePlayerMessage(data) {
-  if (!data || typeof data !== 'object') return;
-  switch (data.type) {
-    case 'connectionstate':
-      if (data.state === 'connected') onConnected();
-      else if (data.state === 'closed') onStreamClosed();
-      else if (data.state === 'connecting' && streamCtx) {
-        $('#streamConnecting').hidden = false;
-        $('#streamConnecting').textContent = 'Connecting…';
-      }
-      break;
-    case 'remoteCandidatesResponse':
-      {
-        const cands = extractCandidates(data);
-        if (cands && cands.length) sendIce(cands);
-      }
-      break;
-    case 'performance':
-      updatePerf(data);
-      break;
-    case 'streamingClosed':
-      onStreamClosed();
-      break;
-    case 'gamepadChanged':
-      if (typeof data.gamepadIndex === 'number') lastGamepadIndex = data.gamepadIndex;
-      break;
-    case 'sendSDPOffer fail':
-    case 'sendICECandidates fail':
-      showAlert('Warning', '[' + data.type.replace(' fail', '') + '] fail:'
-        + (data.error ? String(data.error) : ''), () => exitStream());
-      break;
-    default:
-      break;
-  }
-}
-function onDeviceVibration(msg) {
+function onDeviceVibration(rd) {
+  if (!rd) return;
   if (!settings.vibration || settings.vibration_mode !== 'Device') return;
-  const weak = msg.weakMagnitude || 0;
-  const strong = msg.strongMagnitude || 0;
+  const weak = rd.weakMagnitude || 0;
+  const strong = rd.strongMagnitude || 0;
   if (!navigator.vibrate) return;
   if (weak === 0 && strong === 0) { navigator.vibrate(0); return; }
-  navigator.vibrate(Math.max(1, Math.round((msg.duration || 0) / 10)));
+  navigator.vibrate(Math.max(1, Math.round((rd.duration || 0) / 10)));
 }
-function onNativeVibration(msg) {
+function onNativeVibration(rd) {
+  if (!rd) return;
   if (!settings.vibration || settings.vibration_mode !== 'Native') return;
   if (!navigator.getGamepads) return;
   const pad = [...navigator.getGamepads()].find(p => p && p.vibrationActuator);
@@ -2097,18 +2399,74 @@ function onNativeVibration(msg) {
   const strongScale = [0, 0.4, 0.9, 1, 2, 2.5][settings.rumble_intensity] || 1;
   const clamp01 = (v) => Math.min(1, Math.max(0, v));
   pad.vibrationActuator.playEffect('dual-rumble', {
-    duration: msg.duration || 0,
-    weakMagnitude: clamp01((msg.weakMagnitude || 0) * weakScale),
-    strongMagnitude: clamp01((msg.strongMagnitude || 0) * strongScale),
+    duration: rd.duration || 0,
+    weakMagnitude: clamp01((rd.weakMagnitude || 0) * weakScale),
+    strongMagnitude: clamp01((rd.strongMagnitude || 0) * strongScale),
   }).catch(() => {});
 }
+// The bundle's real host protocol: messages arrive as JSON strings of
+// {type, message} through the bridge (see stream/index.html).
+function handlePlayerMessage(data) {
+  switch (data.type) {
+    case 'xcloudReady':
+      onXcloudReady();
+      break;
+    case 'xcloudOfferReady':
+      onOfferReady(data.message);
+      break;
+    case 'sendICEReady':
+      onIceReady(data.message);
+      break;
+    case 'sendKeepalive':
+      onPlayerKeepalive();
+      break;
+    case 'connectionstate':
+      if (data.message === 'connected') onConnected();
+      else if (data.message === 'closed') onStreamClosed();
+      else if (data.message === 'connecting' && streamCtx) {
+        $('#streamConnecting').hidden = false;
+        $('#streamConnecting').textContent = 'Connecting…';
+      }
+      break;
+    case 'performance':
+      updatePerf(data.message || {});
+      break;
+    case 'streamingClosed':
+      onStreamClosed();
+      break;
+    case 'exit':
+      exitStream();
+      break;
+    case 'timeoutExit':
+      // The app refreshes its token bookkeeping and restarts; on the web
+      // the keeper mints fresh tokens per call, so a plain exit is the
+      // equivalent.
+      exitStream();
+      break;
+    case 'other':
+      if (typeof data.message === 'string' && data.message) showAlert('Warning', data.message);
+      break;
+    case 'deviceVibration':
+      onDeviceVibration(data.message && data.message.rumbleData);
+      break;
+    case 'nativeVibration':
+      onNativeVibration(data.message && data.message.rumbleData);
+      break;
+    default:
+      break;
+  }
+}
 window.addEventListener('message', (e) => {
-  if (e.source !== $frame().contentWindow) return;
-  const msg = e.data || {};
-  if (msg.type === 'readyToLoad') onPlayerReady();
-  else if (msg.type === 'message') handlePlayerMessage(msg.data);
-  else if (msg.type === 'deviceVibration') onDeviceVibration(msg);
-  else if (msg.type === 'nativeVibration') onNativeVibration(msg);
+  // The app receives these through the WebView bridge, which has no
+  // source identity to check — the player frame is the only frame on
+  // this page, and the protocol shape is the guard: a JSON string (or
+  // object) carrying a string type we dispatch on.
+  let data = e.data;
+  if (typeof data === 'string') {
+    try { data = JSON.parse(data); } catch (err) { return; }
+  }
+  if (!data || typeof data !== 'object' || typeof data.type !== 'string') return;
+  handlePlayerMessage(data);
 });
 $frame().addEventListener('error', () => {
   if (streamCtx) $('#streamFailed').hidden = false;
@@ -2177,11 +2535,11 @@ function buildQuickMenu() {
 function openDisplayModal() {
   const host = $('#displayEditorHost');
   buildDisplayEditor(host, settings.display_options, {
-    onPreview: (o) => postToPlayer({ type: 'refreshVideo', data: o }),
+    onPreview: (o) => postToPlayer('refreshVideo', o),
     onCommit: (o) => {
       settings.display_options = o;
       saveSettings(settings);
-      postToPlayer({ type: 'refreshVideo', data: o });
+      postToPlayer('refreshVideo', o);
     },
   });
   $('#displayModal').hidden = false;
@@ -2359,28 +2717,56 @@ function processAxes(axes) {
   }
   return out;
 }
-function startGpLoop() {
-  stopGpLoop();
-  gpTimer = setInterval(() => {
-    if (!streamCtx) return;
-    const buttons = [...vpadButtons];
-    let axes = [...vpadAxes];
-    if (navigator.getGamepads) {
-      for (const p of navigator.getGamepads()) {
-        if (!p) continue;
-        p.buttons.forEach((b, i) => {
-          if (i < buttons.length && b && b.value > (buttons[i] || 0)) buttons[i] = b.value;
-        });
-        if (p.axes && p.axes.length >= 4
-          && p.axes.some(a => Math.abs(a) > 0.01)) {
-          axes = [p.axes[0] || 0, p.axes[1] || 0, p.axes[2] || 0, p.axes[3] || 0];
-        }
+// The bundle consumes the app's named gpState shape (src/common/
+// gamepadState.ts) through {type:'gamepad', value} posts. The app's
+// bridge sends on change only; the Y axes are negated (the app's inputs
+// are up-positive, the pads here report down-positive).
+const GP_BUTTON_FIELDS = {
+  0: 'A', 1: 'B', 2: 'X', 3: 'Y', 4: 'LeftShoulder', 5: 'RightShoulder',
+  6: 'LeftTrigger', 7: 'RightTrigger', 8: 'View', 9: 'Menu',
+  10: 'LeftThumb', 11: 'RightThumb', 12: 'DPadUp', 13: 'DPadDown',
+  14: 'DPadLeft', 15: 'DPadRight', 16: 'Nexus',
+};
+let lastGpStateJson = '';
+function buildGpState() {
+  const buttons = [...vpadButtons];
+  let axes = [...vpadAxes];
+  if (navigator.getGamepads) {
+    for (const p of navigator.getGamepads()) {
+      if (!p) continue;
+      p.buttons.forEach((b, i) => {
+        if (i < buttons.length && b && b.value > (buttons[i] || 0)) buttons[i] = b.value;
+      });
+      if (p.axes && p.axes.length >= 4
+        && p.axes.some(a => Math.abs(a) > 0.01)) {
+        axes = [p.axes[0] || 0, p.axes[1] || 0, p.axes[2] || 0, p.axes[3] || 0];
       }
     }
-    postToPlayer({
-      type: 'gamepadState',
-      data: { gamepadIndex: lastGamepadIndex, axes: processAxes(axes), buttons },
-    });
+  }
+  const processed = processAxes(axes);
+  const state = {
+    A: 0, B: 0, X: 0, Y: 0, LeftShoulder: 0, RightShoulder: 0,
+    LeftTrigger: 0, RightTrigger: 0, View: 0, Menu: 0, LeftThumb: 0,
+    RightThumb: 0, DPadUp: 0, DPadDown: 0, DPadLeft: 0, DPadRight: 0,
+    Nexus: 0,
+    LeftThumbXAxis: processed[0] || 0, LeftThumbYAxis: -(processed[1] || 0),
+    RightThumbXAxis: processed[2] || 0, RightThumbYAxis: -(processed[3] || 0),
+  };
+  for (const [idx, field] of Object.entries(GP_BUTTON_FIELDS)) {
+    state[field] = buttons[Number(idx)] || 0;
+  }
+  return state;
+}
+function startGpLoop() {
+  stopGpLoop();
+  lastGpStateJson = '';
+  gpTimer = setInterval(() => {
+    if (!streamCtx) return;
+    const state = buildGpState();
+    const json = JSON.stringify(state);
+    if (json === lastGpStateJson) return;
+    lastGpStateJson = json;
+    postToPlayer('gamepad', state);
   }, 16);
 }
 function stopGpLoop() {

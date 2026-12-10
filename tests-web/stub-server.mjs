@@ -5,6 +5,9 @@
  *
  * Env: STUB_SIGNED_IN=1 (default) | 0
  *      STUB_PLAN=none (default) | active
+ *      STUB_STATE_MODE=provisioned (default) | ready | failed
+ *      GET /__requests returns the recorded keeper calls; POST /__reset
+ *      clears the log and the session state machine.
  */
 import http from 'node:http';
 import { readFile } from 'node:fs/promises';
@@ -82,7 +85,26 @@ const ACH_DETAIL = { achievements: [
 ] };
 const REGIONS = { regions: [
   { name: 'KoreaCentral', baseUri: 'https://koreacentral.gssv-play-prod.xboxlive.com/', isDefault: true },
+  { name: 'Central India', baseUri: 'https://centralindia.gssv-play-prod.xboxlive.com/', isDefault: false },
 ], market: 'US' };
+/* Session fixtures for the stream-signalling harness. The SDP answer and
+ * the ICE exchange are shaped exactly like the service's: exchangeResponse
+ * is a JSON STRING the host must parse. The ICE pair exercises the app's
+ * candidate computation: one plain IPv4 host candidate and one Teredo
+ * candidate (2001:0:4137:9e76:34c1:8f2a:3d4e:5f60 -> client4
+ * 194.177.160.159, udpPort 28885). */
+const SDP_ANSWER = JSON.stringify({ sdp: 'v=0 stub-answer', type: 'answer' });
+const ICE_EXCHANGE = JSON.stringify([
+  { candidate: 'candidate:1 1 UDP 1234 192.168.1.10 50000 typ host', messageType: 'iceCandidate', sdpMLineIndex: '0', sdpMid: '0' },
+  { candidate: 'candidate:2 1 UDP 999 2001:0:4137:9e76:34c1:8f2a:3d4e:5f60 0 typ host', messageType: 'iceCandidate', sdpMLineIndex: '0', sdpMid: '0' },
+]);
+const CONFIGURATION = { clientAppInstallId: 'stub-config', iceServers: [] };
+/* STUB_STATE_MODE: 'provisioned' (Provisioning -> Provisioned),
+ * 'ready' (ReadyToConnect until streamconnect, then Provisioned),
+ * 'failed' (Failed with an errorDetails.message). */
+const STATE_MODE = process.env.STUB_STATE_MODE || 'provisioned';
+const REQUESTS = [];
+const sessionState = { polls: 0, connected: false };
 
 function json(res, obj, status = 200) {
   res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
@@ -96,6 +118,11 @@ function keeper(req, res, url) {
   req.on('end', () => {
     let input = {};
     try { input = JSON.parse(body || '{}'); } catch (e) {}
+    REQUESTS.push({
+      action, offering: input.offering, host: input.host, path: input.path,
+      method: input.method, body: input.body, headers: input.headers,
+      sessionId: input.sessionId,
+    });
     switch (action) {
       case 'session': return json(res, SIGNED_IN
         ? { signedIn: true, xuid: '2533274790000001' }
@@ -119,7 +146,16 @@ function keeper(req, res, url) {
         }
         return json(res, REGIONS);
       }
-      case 'streamconnect': return json(res, { connected: true });
+      case 'streamconnect': {
+        // Mirror the real keeper's door checks (offering vocabulary +
+        // session id shape); a good call flips a ReadyToConnect session.
+        if (!['xcloud', 'xhome'].includes(input.offering)
+          || !/^[A-Za-z0-9-]+$/.test(input.sessionId || '')) {
+          return json(res, { error: 'bad_request' }, 400);
+        }
+        sessionState.connected = true;
+        return json(res, { connected: true });
+      }
       case 'xbox': {
         const { host, path } = input;
         if (host === 'profile.xboxlive.com') return json(res, PROFILE);
@@ -147,13 +183,29 @@ function keeper(req, res, url) {
         }
         if (path === '/v2/titles') return json(res, V2_TITLES);
         if (path.startsWith('/v2/titles/mru')) return json(res, MRU);
-        if (path.endsWith('/play')) return json(res, { sessionPath: '/v5/sessions/cloud/SESSION1' }, 202);
-        if (path.endsWith('/state')) return json(res, { state: 'Provisioned' });
-        if (path.endsWith('/configuration')) return json(res, { clientAppInstallId: 'stub', ice: [] });
+        if (path.endsWith('/play')) {
+          const type = path.includes('/home/') ? 'home' : 'cloud';
+          sessionState.polls = 0;
+          sessionState.connected = false;
+          // The real service's sessionPath has no leading slash —
+          // the app takes split('/')[3] as the session id.
+          return json(res, { sessionPath: `v5/sessions/${type}/SESSION1` }, 202);
+        }
+        if (path.endsWith('/state')) {
+          sessionState.polls++;
+          if (STATE_MODE === 'failed') {
+            return json(res, { state: 'Failed', errorDetails: { message: 'Stub session failure' } });
+          }
+          if (STATE_MODE === 'ready') {
+            return json(res, { state: sessionState.connected ? 'Provisioned' : 'ReadyToConnect' });
+          }
+          return json(res, { state: sessionState.polls < 2 ? 'Provisioning' : 'Provisioned' });
+        }
+        if (path.endsWith('/configuration')) return json(res, CONFIGURATION);
         if (path.endsWith('/sdp') && method === 'POST') return json(res, {});
-        if (path.endsWith('/sdp')) return json(res, { exchangeResponse: '{"sdp":"v=0 stub"}' });
+        if (path.endsWith('/sdp')) return json(res, { exchangeResponse: SDP_ANSWER });
         if (path.endsWith('/ice') && method === 'POST') return json(res, {});
-        if (path.endsWith('/ice')) return json(res, { exchangeResponse: '[]' });
+        if (path.endsWith('/ice')) return json(res, { exchangeResponse: ICE_EXCHANGE });
         if (path.endsWith('/keepalive')) return json(res, {});
         if (method === 'DELETE') return json(res, {});
         return json(res, { error: 'stub_unhandled' }, 404);
@@ -181,6 +233,13 @@ async function bundle() {
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://localhost');
   if (url.pathname === '/api/passkeeper.php') return keeper(req, res, url);
+  if (url.pathname === '/__requests' && req.method === 'GET') return json(res, REQUESTS);
+  if (url.pathname === '/__reset' && req.method === 'POST') {
+    REQUESTS.length = 0;
+    sessionState.polls = 0;
+    sessionState.connected = false;
+    return json(res, { reset: true });
+  }
   if (url.pathname === '/__bundle.js') {
     res.writeHead(200, { 'Content-Type': 'text/javascript' });
     return res.end(await bundle());

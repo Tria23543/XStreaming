@@ -21,6 +21,30 @@
     <meta name="format-detection" content="telephone=no" />
     <title>XStreaming</title>
     <style id="video-css"></style>
+    <script>
+      // Host bridge for the web build. The player bundle talks to its host
+      // through window.ReactNativeWebView — in the iPhone app that is a
+      // native object the WebView injects; here the "host" is the parent
+      // page. postMessage forwards to the parent window, and the launch
+      // configuration the parent encoded in the URL fragment is served by
+      // injectedObjectJson(), exactly the {settings, streamType} object the
+      // app injects. Installed only when framed, and synchronously in the
+      // head so it exists before the deferred player module runs.
+      if (window.parent !== window) {
+        window.ReactNativeWebView = {
+          postMessage: function (s) {
+            window.parent.postMessage(s, '*');
+          },
+          injectedObjectJson: function () {
+            try {
+              return decodeURIComponent(window.location.hash.slice(1)) || '{}';
+            } catch (e) {
+              return '{}';
+            }
+          },
+        };
+      }
+    </script>
     <script type="module" crossorigin src="./index-BYf5eIF2.js"></script>
     <link rel="stylesheet" crossorigin href="./index-D1T_EcFk.css">
     <script type="module">import.meta.url;import("_").catch(()=>1);(async function*(){})().next();if(location.protocol!="file:"){window.__vite_is_modern_browser=true}</script>

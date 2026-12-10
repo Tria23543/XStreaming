@@ -3,19 +3,29 @@
  * snapshot paint, plan banner states, signed-out views, the full
  * settings surface with settled defaults, catalogue sections and
  * badges, friends/achievements, title detail, and the stream
- * screen (connecting -> connected, perf strip, quick menu, virtual
- * gamepad, disconnect).
+ * screen. The stream flow is driven through the REAL player bridge:
+ * the shipped stream/index.html loads in the iframe (its WebRTC
+ * bundle assets are stubbed — that needs a real browser) and the
+ * harness speaks the bundle's own protocol (xcloudReady,
+ * xcloudOfferReady, sendICEReady, sendKeepalive, connectionstate,
+ * performance) while asserting the session sequence against the
+ * stub keeper's request log.
  * Usage: node dom-harness.mjs <baseUrl> <mode>
- *   mode: signedin | signedout | snapshot
+ *   mode: signedin | signedout | snapshot | streamready | streamfailed
+ *   (streamready/streamfailed need a stub run with the matching
+ *   STUB_STATE_MODE)
  */
 import pkg from '/tmp/domtest/node_modules/jsdom/lib/api.js';
 const { JSDOM, requestInterceptor } = pkg;
 
-/* The stream player bundle needs a real browser (WebRTC); the
- * harness simulates its messages instead, so its subresources are
- * stubbed out. Everything else (the app itself) loads for real. */
+/* The stream player bundle needs a real browser (WebRTC), so its
+ * JS/CSS assets are stubbed out — but the player HOST PAGE
+ * (stream/index.html) loads for real: it carries the bridge script
+ * the whole protocol runs over. Everything else loads for real too. */
 const noStreamBundle = requestInterceptor(async (request) => {
-  if (request.url.includes('/player/') || request.url.includes('/stream/')) return new Response('');
+  const path = new URL(request.url).pathname;
+  if (path === '/stream/index.html') return undefined;
+  if (path.includes('/player/') || path.includes('/stream/')) return new Response('');
   return undefined;
 });
 
@@ -31,6 +41,15 @@ async function waitFor(fn, name, timeout = 20000) {
   const start = Date.now();
   while (Date.now() - start < timeout) {
     if (fn()) return true;
+    await sleep(200);
+  }
+  ok(false, name + ' (timed out)');
+  return false;
+}
+async function waitForAsync(fn, name, timeout = 20000) {
+  const start = Date.now();
+  while (Date.now() - start < timeout) {
+    if (await fn()) return true;
     await sleep(200);
   }
   ok(false, name + ' (timed out)');
@@ -81,9 +100,25 @@ const visible = (id) => doc.querySelector('#view-' + id).classList.contains('vis
 const notDisplayed = (sel) => window.getComputedStyle(doc.querySelector(sel)).display === 'none';
 const nav = (view) => doc.querySelector(`.tabs [data-view="${view}"]`).click();
 const frameWin = () => doc.querySelector('#playerFrame').contentWindow;
-const playerMsg = (data) => window.dispatchEvent(new window.MessageEvent('message', {
-  data, source: frameWin(),
-}));
+/* Speak to the app exactly like the player bundle does: a JSON string
+ * of {type, message} through the frame's ReactNativeWebView bridge. */
+const playerSend = (type, message) => {
+  const w = frameWin();
+  if (w && w.ReactNativeWebView) {
+    w.ReactNativeWebView.postMessage(JSON.stringify({ type, message }));
+  }
+};
+/* Capture what the app posts INTO the player (startSessionEnd and
+ * friends arrive in the frame window as 'message' events). */
+const watchFramePosts = () => {
+  const w = frameWin();
+  w.__posts = [];
+  w.addEventListener('message', (e) => { w.__posts.push(e.data); });
+};
+const framePosts = () => (frameWin().__posts || [])
+  .map(s => { try { return JSON.parse(s); } catch (err) { return null; } })
+  .filter(Boolean);
+const getRequests = async () => (await (await fetch(base + '__requests')).json());
 
 await sleep(1500);
 
@@ -149,14 +184,115 @@ if (mode === 'signedin') {
     .find(b => b.textContent === 'Start game');
   ok(!!startBtn, 'Start game button present');
 
-  // Stream screen.
+  // Stream screen — driven through the REAL player bridge: the shipped
+  // stream/index.html runs in the iframe and the harness speaks the
+  // bundle's own protocol while the stub's request log proves the
+  // session sequence the app performs.
+  await fetch(base + '__reset', { method: 'POST' });
   startBtn.click();
   await sleep(300);
   ok(visible('stream'), 'stream view opens');
   ok(!doc.querySelector('#streamConnecting').hidden, 'connecting state shows');
-  playerMsg({ type: 'readyToLoad' });
-  await sleep(300);
-  playerMsg({ type: 'message', data: { type: 'connectionstate', state: 'connected' } });
+  await waitFor(() => frameWin() && !!frameWin().ReactNativeWebView, 'player bridge installed in frame');
+  ok(true, 'player bridge installed in frame');
+  const injected = JSON.parse(frameWin().ReactNativeWebView.injectedObjectJson());
+  ok(injected.settings && injected.settings.resolution === '1080P(HQ)', 'injected settings carry the resolution');
+  ok(injected.streamType === 'cloud', 'injected streamType is cloud');
+  ok(injected.settings && injected.settings.streamType === 'xcloud', 'injected settings streamType is xcloud');
+  watchFramePosts();
+  playerSend('xcloudReady');
+  let reqs = [];
+  await waitForAsync(async () => {
+    reqs = await getRequests();
+    return reqs.some(r => r.action === 'gssv' && r.path && r.path.endsWith('/configuration'));
+  }, 'session create -> state -> configuration completes');
+  const gssvReqs = reqs.filter(r => r.action === 'gssv');
+  const play = gssvReqs.find(r => r.path && r.path.endsWith('/play'));
+  ok(!!play, 'session create POST sent');
+  ok(play && play.offering === 'xcloud', 'create uses the xcloud offering');
+  ok(play && play.host === 'centralindia.gssv-play-prod.xboxlive.com',
+    'create goes to the signaling-picked region (Central India)');
+  ok(play && play.body && play.body.titleId === '1234567890', 'create body carries the titleId');
+  ok(play && play.body && play.body.serverId === '', 'create body serverId empty for cloud');
+  ok(play && play.body.settings && play.body.settings.osName === 'tizen',
+    'create osName is tizen at 1080P(HQ)');
+  const deviceInfo = play && play.headers ? JSON.parse(play.headers['x-ms-device-info'] || '{}') : null;
+  ok(deviceInfo && deviceInfo.dev && deviceInfo.dev.os && deviceInfo.dev.os.name === 'tizen',
+    'device info os name is tizen');
+  const playIdx = gssvReqs.indexOf(play);
+  const stateIdxs = gssvReqs.map((r, i) => i).filter(i => gssvReqs[i].path.endsWith('/state'));
+  const confIdx = gssvReqs.findIndex(r => r.path.endsWith('/configuration'));
+  ok(stateIdxs.length >= 2, 'state polled until Provisioned');
+  ok(playIdx > -1 && stateIdxs[0] > playIdx && confIdx > stateIdxs[stateIdxs.length - 1],
+    'order: create -> state polls -> configuration');
+  ok(reqs.some(r => r.action === 'streamregions' && r.offering === 'xcloud'),
+    'regions fetched for xcloud before create');
+  ok(!reqs.some(r => r.action === 'streamconnect'), 'no connect call without ReadyToConnect');
+  await waitFor(() => framePosts().some(p => p.type === 'startSessionEnd'), 'player receives startSessionEnd');
+  ok(true, 'player receives startSessionEnd');
+  const startMsg = framePosts().find(p => p.type === 'startSessionEnd');
+  ok(startMsg && startMsg.value && startMsg.value.clientAppInstallId === 'stub-config',
+    'startSessionEnd carries the session configuration');
+
+  // SDP relay: the player's offer goes to the session's /sdp, the
+  // service's answer comes back as sendSDPOfferEnd.
+  playerSend('xcloudOfferReady', { sdp: 'v=0 client-offer', type: 'offer' });
+  await waitForAsync(async () => {
+    reqs = await getRequests();
+    return reqs.some(r => r.action === 'gssv' && r.path && r.path.endsWith('/sdp') && r.method === 'POST');
+  }, 'SDP offer posted to the session');
+  const sdpPost = reqs.find(r => r.action === 'gssv' && r.path.endsWith('/sdp') && r.method === 'POST');
+  ok(sdpPost && sdpPost.body && sdpPost.body.messageType === 'offer'
+    && sdpPost.body.sdp === 'v=0 client-offer', 'SDP POST body is the player offer');
+  ok(sdpPost && sdpPost.body.configuration && sdpPost.body.configuration.input
+    && sdpPost.body.configuration.input.maxVersion === 8,
+    'SDP POST carries the app configuration block');
+  await waitFor(() => framePosts().some(p => p.type === 'sendSDPOfferEnd'), 'player receives sendSDPOfferEnd');
+  const sdpEnd = framePosts().find(p => p.type === 'sendSDPOfferEnd');
+  ok(sdpEnd && sdpEnd.value && sdpEnd.value.sdp === 'v=0 stub-answer',
+    'sendSDPOfferEnd carries the parsed answer');
+
+  // ICE relay: our candidates go to /ice; the service's candidates come
+  // back through the app's computation (Teredo expansion, foundation
+  // renumbering, end-of-candidates).
+  playerSend('sendICEReady', [{
+    candidate: 'candidate:9 1 UDP 777 10.0.0.5 40000 typ host',
+    messageType: 'iceCandidate', sdpMLineIndex: '0', sdpMid: '0',
+  }]);
+  await waitForAsync(async () => {
+    reqs = await getRequests();
+    return reqs.some(r => r.action === 'gssv' && r.path && r.path.endsWith('/ice') && r.method === 'POST');
+  }, 'ICE candidates posted to the session');
+  const icePost = reqs.find(r => r.action === 'gssv' && r.path.endsWith('/ice') && r.method === 'POST');
+  ok(icePost && icePost.body && icePost.body.messageType === 'iceCandidate'
+    && Array.isArray(icePost.body.candidate) && icePost.body.candidate.length === 1,
+    'ICE POST relays the player candidates');
+  await waitFor(() => framePosts().some(p => p.type === 'sendIceEnd'), 'player receives sendIceEnd');
+  const iceEnd = framePosts().find(p => p.type === 'sendIceEnd');
+  const iceCands = (iceEnd && iceEnd.value) || [];
+  ok(iceCands.length === 5, 'sendIceEnd carries the computed candidates + end marker');
+  ok(iceCands.some(c => c.candidate.includes('194.177.160.159') && c.candidate.includes(' 9002 ')),
+    'Teredo client IPv4 candidate synthesized (port 9002)');
+  ok(iceCands.some(c => c.candidate.includes('194.177.160.159') && c.candidate.includes(' 28885 ')),
+    'Teredo mapped-port candidate synthesized');
+  ok(iceCands.some(c => c.candidate.includes('192.168.1.10 50000')), 'original IPv4 candidate kept');
+  ok(iceCands.length > 0 && iceCands[iceCands.length - 1].candidate === 'a=end-of-candidates',
+    'last candidate is end-of-candidates');
+  const foundations = iceCands.slice(0, -1).map(c => c.candidate.split(' ')[0].split(':')[1]);
+  ok(JSON.stringify(foundations) === JSON.stringify(['1', '2', '3', '4']),
+    'foundations renumbered from 1');
+  ok(iceCands.length > 0 && iceCands[0].candidate.includes(' 2130706431 '),
+    'first candidate gets the app priority');
+
+  // Keepalive: the player's 30 s heartbeat becomes the session call.
+  playerSend('sendKeepalive', '');
+  await waitForAsync(async () => {
+    reqs = await getRequests();
+    return reqs.some(r => r.action === 'gssv' && r.path && r.path.endsWith('/keepalive'));
+  }, 'keepalive posted to the session');
+  ok(true, 'keepalive posted to the session');
+
+  playerSend('connectionstate', 'connected');
   await sleep(300);
   ok(doc.querySelector('#streamConnecting').hidden, 'connecting hides on connected');
   ok(text('#streamToast').includes('Connected'), 'Connected toast');
@@ -170,7 +306,10 @@ if (mode === 'signedin') {
   ok(padText.includes('LT') && padText.includes('RT'), 'virtual pad has triggers');
   ok(padText.includes('Nexus') && padText.includes('Menu') && padText.includes('View'),
     'virtual pad has Nexus/Menu/View');
-  playerMsg({ type: 'message', data: { type: 'performance', rtt: 42, fps: 60, fl: 3, pl: 0, br: 20, decode: 5 } });
+  playerSend('performance', {
+    resolution: '1920x1080', rtt: '42 (0%)', fps: 60,
+    fl: '3 (0.10%)', pl: '0 (0.00%)', br: '20', decode: '5',
+  });
   await sleep(200);
   ok(text('#perfStrip').includes('RTT: 42'), 'perf strip RTT');
   ok(text('#perfStrip').includes('1080P(HQ) (HQ)'), 'perf strip resolution label');
@@ -196,6 +335,12 @@ if (mode === 'signedin') {
     'quick menu ends Disconnect/Cancel');
   [...doc.querySelectorAll('#quickMenuPanel .qm-item')]
     .find(b => b.textContent === 'Disconnect').click();
+  await waitForAsync(async () => {
+    reqs = await getRequests();
+    return reqs.some(r => r.action === 'gssv' && r.method === 'DELETE'
+      && r.path === '/v5/sessions/cloud/SESSION1');
+  }, 'session DELETE sent on disconnect');
+  ok(true, 'session DELETE sent on disconnect');
   await sleep(300);
   ok(visible('xcloud'), 'disconnect returns to Xcloud');
 
@@ -308,6 +453,54 @@ if (mode === 'snapshot') {
     'snapshot or fresh catalogue visible after boot');
   ok(allText().includes('Snapshot Console') || allText().includes('Living Room Xbox'),
     'snapshot or fresh consoles visible after boot');
+}
+
+/* State-machine branches of the session flow, each against a stub run
+ * with the matching STUB_STATE_MODE. Reduced boot: catalogue -> title
+ * -> Start game -> drive the real player protocol. */
+if (mode === 'streamready' || mode === 'streamfailed') {
+  doc.querySelector('#sidebar [data-view="xcloud"]').click();
+  await waitFor(() => allText().includes('Stub Racing'), 'catalogue renders');
+  const tile = [...doc.querySelectorAll('.game-tile')]
+    .find(t => t.textContent.includes('Stub Racing'));
+  ok(!!tile, 'Stub Racing tile exists');
+  tile.click();
+  await sleep(300);
+  const startBtn = [...doc.querySelectorAll('#titleBody button')]
+    .find(b => b.textContent === 'Start game');
+  ok(!!startBtn, 'Start game button present');
+  startBtn.click();
+  await sleep(300);
+  ok(visible('stream'), 'stream view opens');
+  await waitFor(() => frameWin() && !!frameWin().ReactNativeWebView, 'player bridge installed in frame');
+  ok(true, 'player bridge installed in frame');
+  watchFramePosts();
+  playerSend('xcloudReady');
+  if (mode === 'streamready') {
+    await waitFor(() => framePosts().some(p => p.type === 'startSessionEnd'),
+      'startSessionEnd arrives after the connect handshake');
+    ok(true, 'startSessionEnd arrives after the connect handshake');
+    const reqs = await getRequests();
+    const connects = reqs.filter(r => r.action === 'streamconnect');
+    ok(connects.length === 1, 'exactly one connect call for ReadyToConnect');
+    ok(connects.length === 1 && connects[0].offering === 'xcloud'
+      && connects[0].sessionId === 'SESSION1', 'connect call carries offering + session id');
+    const stateIdx = reqs.findIndex(r => r.action === 'gssv' && r.path && r.path.endsWith('/state'));
+    const connectIdx = reqs.indexOf(connects[0]);
+    const confIdx = reqs.findIndex(r => r.action === 'gssv' && r.path && r.path.endsWith('/configuration'));
+    ok(stateIdx > -1 && connectIdx > stateIdx && confIdx > connectIdx,
+      'order: state (ReadyToConnect) -> connect -> configuration');
+  } else {
+    await waitFor(() => !doc.querySelector('#alertModal').hidden, 'failure alert shows');
+    ok(true, 'failure alert shows');
+    const alertText = text('#alertModal');
+    ok(alertText.includes('[StartSession] Fail:'), 'alert uses the app start-failure composition');
+    ok(alertText.includes('Stub session failure'), 'alert surfaces the server errorDetails.message');
+    ok(!framePosts().some(p => p.type === 'startSessionEnd'), 'no startSessionEnd on failure');
+    doc.querySelector('#alertOk').click();
+    await sleep(300);
+    ok(visible('xcloud'), 'alert Confirm returns to Xcloud');
+  }
 }
 
 console.log(failures.length ? ('FAILURES: ' + failures.length) : 'ALL PASS');
