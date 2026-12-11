@@ -2061,8 +2061,17 @@ $('#btnCancelSignin').addEventListener('click', () => $('#signinDialog').close()
 $('#btnCloseSignin').addEventListener('click', () => $('#signinDialog').close());
 $('#btnCompleteSignin').addEventListener('click', async () => {
   const err = $('#signinError');
+  const pasted = $('#pasteBox').value.trim();
+  // The Microsoft sign-in (authorize) page address is not the
+  // finish address — catch that paste here instead of sending it
+  // to the keeper and reporting a misleading expiry error.
+  if (pasted.includes('oauth20_authorize') || pasted.includes('code_challenge')) {
+    err.textContent = "That's the sign-in page address. Sign in on that page first, then copy the final page's address (it contains oauth20_desktop and code=) — copy it quickly, Microsoft hides it after a few seconds.";
+    err.hidden = false;
+    return;
+  }
   try {
-    await keeper('complete', { redirectUrl: $('#pasteBox').value.trim() });
+    await keeper('complete', { redirectUrl: pasted });
     $('#signinDialog').close();
     signedIn = true;
     sessionChecked = true;

@@ -505,6 +505,25 @@ if (mode === 'signedout') {
   await sleep(300);
   ok(!doc.querySelector('#signinStep2').hidden, 'sign-in step 2 shows after Open Microsoft sign-in');
   ok(notDisplayed('#signinError'), 'sign-in error line computes to not-displayed while hidden');
+
+  // Pasting the Microsoft AUTHORIZE (sign-in page) address instead
+  // of the finish address: specific message, dialog stays open,
+  // and nothing is submitted to the keeper.
+  await fetch(base + '__reset', { method: 'POST' });
+  const paste = doc.querySelector('#pasteBox');
+  paste.value = 'https://login.live.com/oauth20_authorize.srf?client_id=000000004C20A908'
+    + '&code_challenge=stubchallenge&code_challenge_method=S256&state=stubstate&uaid=stubuaid';
+  doc.querySelector('#btnCompleteSignin').click();
+  await sleep(300);
+  ok(!doc.querySelector('#signinError').hidden
+    && text('#signinError').includes('sign-in page address')
+    && text('#signinError').includes('oauth20_desktop'),
+    'authorize paste shows the specific sign-in-page message');
+  ok(dlg.open === true, 'dialog stays open after authorize paste');
+  let reqs = await getRequests();
+  ok(!reqs.some(r => r.action === 'complete'),
+    'authorize paste makes no keeper complete call');
+
   doc.querySelector('#btnCloseSignin').click();
   ok(dlg.open === false, 'close button dismisses the dialog from step 2');
 
@@ -516,6 +535,23 @@ if (mode === 'signedout') {
     'no sign-in link row while signed out');
   ok(text('#settingsBody').includes('About'), 'About row present while signed out');
   ok(!allText().includes('kept on this device only'), 'removed settings note stays removed');
+
+  // A finish address still submits and completes as before. Last:
+  // completing flips the app to signed-in, which would disturb the
+  // signed-out assertions above.
+  const loginBtn2 = [...doc.querySelectorAll('#consolesBody button')]
+    .find(b => b.textContent === 'Login');
+  loginBtn2.click();
+  await sleep(200);
+  doc.querySelector('#btnOpenMicrosoft').click();
+  await sleep(300);
+  paste.value = 'https://login.live.com/oauth20_desktop.srf?code=stubcode&state=stubstate';
+  doc.querySelector('#btnCompleteSignin').click();
+  await sleep(500);
+  reqs = await getRequests();
+  ok(reqs.some(r => r.action === 'complete'),
+    'finish paste still submits to keeper complete');
+  ok(dlg.open === false, 'dialog closes after finish paste completes');
 }
 
 if (mode === 'snapshot') {
