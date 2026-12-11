@@ -1,6 +1,7 @@
 <?php
 /* Local test rig ONLY — not part of the deliverable.
- * Seeds a fake vault + browser session into a keeper data dir so the
+ * Seeds a fake account vault + browser session into a keeper data
+ * dir so the
  * REAL passkeeper.php can be exercised end to end without Microsoft
  * credentials. The fake Sisu token is "fresh" (far-future NotAfter),
  * so the keeper skips the refresh chain and goes straight to minting
@@ -37,12 +38,14 @@ $vault = [
     'sisuSessionId' => '',
     'generation' => $generation,
 ];
-vault_save($vault);
+$vault['xuid'] = '2533274790000099';
+$uid = uid_for_xuid($vault['xuid']);
+vault_save($uid, $vault);
 
 $id = bin2hex(random_bytes(32));
 file_put_contents(
     session_path($id),
-    json_encode(['createdAt' => time(), 'generation' => $generation]),
+    json_encode(['createdAt' => time(), 'generation' => $generation, 'uid' => $uid]),
     LOCK_EX
 );
 echo $id, "\n";

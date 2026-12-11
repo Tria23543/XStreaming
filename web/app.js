@@ -208,11 +208,24 @@ function loadSnapshot() {
 function saveSnapshot(patch) {
   const cur = loadSnapshot() || {};
   const next = { ...cur, ...patch, savedAt: Date.now() };
+  if (xuid) next.ownerXuid = xuid;
   try { localStorage.setItem(SNAPSHOT_KEY, JSON.stringify(next)); } catch (e) {}
   return next;
 }
 function clearSnapshot() {
   localStorage.removeItem(SNAPSHOT_KEY);
+}
+/* Multi-account: a snapshot saved by a different account than the
+ * one now signed in must not stand (profile/consoles/catalogue of
+ * the previous account). Snapshots from before owner-stamping
+ * carry no ownerXuid and are left to the normal refresh. */
+function dropSnapshotIfOtherAccount(newXuid) {
+  const snap = loadSnapshot();
+  if (snap && snap.ownerXuid && newXuid && snap.ownerXuid !== newXuid) {
+    clearSnapshot();
+    profile = null; consoles = null;
+    clearCatalog();
+  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -347,6 +360,7 @@ async function boot() {
   signedIn = !!session.signedIn;
   sessionChecked = true;
   xuid = session.xuid || null;
+  if (signedIn) dropSnapshotIfOtherAccount(xuid);
   if (!signedIn) {
     // Definitive sign-out: the snapshot must not stand (v6.3.27 B1).
     clearSnapshot();
@@ -2054,9 +2068,12 @@ $('#btnCompleteSignin').addEventListener('click', async () => {
     sessionChecked = true;
     const session = await keeper('session').catch(() => null);
     if (session && session.xuid) xuid = session.xuid;
+    dropSnapshotIfOtherAccount(xuid);
     refreshAll();
   } catch (e) {
-    err.textContent = 'That address did not complete sign-in (it may have expired — sign-in links live about 10 minutes). Try again from the start.';
+    err.textContent = $('#pasteBox').value.includes('removed=true')
+      ? 'That address no longer contains the sign-in code — Microsoft hides it a few seconds after the page opens. Try again and copy the address straight away.'
+      : 'That address did not complete sign-in (it may have expired — sign-in links live about 10 minutes). Try again from the start.';
     err.hidden = false;
   }
 });

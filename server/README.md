@@ -1,17 +1,26 @@
 # Pass-Keeper — deployment notes (Hostinger shared hosting)
 
-`passkeeper.php` holds the account's Microsoft refresh token
+`passkeeper.php` holds each account's Microsoft refresh token
 server-side so the web app never has to. Treat it like the Keychain
 item it replaces: it is the most sensitive file in the web version.
+It is multi-user: any Microsoft account can sign in on any device,
+and every account's material is isolated from every other.
 
 ## Layout on the hosting
 
 ```
 ~/keeper-data/            <- PASSKEEPER_DATA_DIR (OUTSIDE public_html)
-    vault.key             (0600, auto-created)
-    vault.enc             (encrypted refresh token + sisu token)
-    device.enc            (encrypted device signing key)
-    sess_*.json           (browser session records, no token material)
+    vault.key             (0600, global wrap key: pending + handoff records)
+    device.enc            (encrypted device signing key, shared — see below)
+    users/<sha256(xuid)>/ (one directory per Microsoft account)
+        vault.key         (0600, that account's own wrap key)
+        vault.enc         (encrypted refresh token + sisu token)
+        gs_xcloud.enc     (cached streaming token, account-encrypted)
+        gs_xhome.enc      (ditto, home offering)
+        lpt.enc           (cached console-transfer token)
+        vault.lock        (per-account custody lock)
+    pending_*.enc         (in-flight sign-ins, encrypted, 10-min TTL)
+    sess_*.json           (browser session records {uid, generation}, no token material)
     handoff_*.enc         (single-use sign-in handoff records, encrypted, 10-min TTL)
     keeper.log            (codes/statuses only — never token material)
 public_html/
@@ -42,17 +51,42 @@ public_html/
 
 ## Behaviour notes
 
-- Sign-in is a once-in-a-few-months step: Microsoft sign-in happens
-  on Microsoft's own pages; the final address
-  (`https://login.live.com/oauth20_desktop.srf?code=…&state=…` —
-  Microsoft's desktop finish page, the redirect the Sisu request
+- Sign-in is a once-in-a-few-months step per account per device:
+  Microsoft sign-in happens on Microsoft's own pages; the final
+  address (`https://login.live.com/oauth20_desktop.srf?code=…&state=…`
+  — Microsoft's desktop finish page, the redirect the Sisu request
   now names) is pasted into the app once; the keeper exchanges it
   immediately and renews silently from the refresh token afterwards.
-  The keeper also still accepts the legacy `ms-xal-…://auth?…`
-  finish for a sign-in started before the switch. See
-  WEB-BUILD-2026-12-10.md for why (this client has no device-code
-  flow, and the desktop page is the one redirect a browser can
-  actually land on and copy).
+  The account a sign-in belongs to is read from the Sisu token
+  Microsoft issues (its xid claim) — a new account creates its own
+  vault, a returning account replaces only its own vault and keeps
+  its other devices signed in. There is no owner lock: completing
+  a sign-in can never touch another account's material. The keeper
+  also still accepts the legacy `ms-xal-…://auth?…` finish for a
+  sign-in started before the switch. See WEB-BUILD-2026-12-10.md
+  for why (this client has no device-code flow, and the desktop
+  page is the one redirect a browser can actually land on and copy).
+- Copy the finish address QUICKLY: the desktop page's own script
+  replaces the address with `?removed=true` 3 seconds after it
+  opens (verified against the live page 2026-12-11), scrubbing the
+  code from the address bar and history. After that the address is
+  useless — start sign-in again and copy straight away. This is
+  Microsoft's anti-sharing scrub; there is no keeper-side way
+  around it, and the sign-in dialog says so in one line.
+- Migration: a pre-multi-user data directory (single `vault.enc`
+  at the top level) is migrated in place on the first request —
+  vault, streaming caches, browser sessions and outstanding
+  handoff links move under the owner's account with the generation
+  preserved, so signed-in browsers keep working with no forced
+  re-sign-in. It is idempotent and serialised; a legacy vault
+  whose account cannot be identified is left untouched (fail
+  closed) for manual recovery. `device.enc` and the global
+  `vault.key` stay where they are.
+- The device signing key is shared by all accounts on purpose: it
+  is this server's Xbox device identity, needed before the account
+  is known (device token + Sisu authorize) and the proof key the
+  Sisu tokens were authorised under. It is not account material
+  and one account's logout never deletes it.
 - Plan check (`?action=plan`): the emerald entitlements request
   is the app's frozen recipe, field for field — POST
   `emerald.xboxservices.com/xboxcomfd/entitlements/bulk?locale=en-US`,
@@ -68,14 +102,16 @@ public_html/
   mint a single-use link (`?action=handoff`, POST, session +
   same-origin required) that is valid for 10 minutes. Opening it
   (`?action=adopt&t=…`, a plain GET link tap) burns the link,
-  mints a normal browser session for THAT browser under the vault
-  lock, and 302-redirects to the app root — so signing in once in
+  mints a normal browser session for THAT browser under the
+  account's lock, and 302-redirects to the app root — so signing in once in
   any browser (e.g. a desktop browser, where Microsoft's pages
   behave) is enough to sign the phone's Safari in with one tap,
   no paste-back. Only the token's SHA-256 is stored (as the
   record filename, the session-record pattern); the record is
-  encrypted and bound to the vault generation, so a logout or a
-  fresh sign-in kills outstanding links, and logout shreds them.
+  encrypted and bound to the minting account and its vault
+  generation, so that account's logout kills outstanding links
+  (and logout shreds them); a link can only ever sign in as the
+  account that minted it.
   All adopt failures return one generic `handoff_rejected` body —
   missing, expired, used and forged links are indistinguishable.
 - Streaming data plane (`gssv` / `streamregions`): the keeper's
@@ -93,9 +129,13 @@ public_html/
   token mint, which applies it as the `x-forwarded-for` header
   on the GSSV login — the regions call included, since it is
   the call that usually mints first.
-- Logout (Settings → Sign out) destroys the vault, the device key,
-  cached streaming/lpt material, outstanding handoff links and
-  the browser session. After logout the keeper holds nothing.
+- Logout (Settings → Sign out) destroys ONLY the caller's account:
+  its vault, its wrap key, its cached streaming/lpt material, its
+  outstanding handoff links and all of its browser sessions.
+  Other accounts, the shared device key and other accounts'
+  in-flight sign-ins are untouched. After logout the keeper holds
+  nothing of that account; signing in again starts a fresh vault
+  generation, so pre-logout sessions can never revive.
 - The keeper's log (`keeper.log`) contains timestamps, event names
   and HTTP status codes only. If a log line ever appears to contain
   a token, treat it as a bug and report it.

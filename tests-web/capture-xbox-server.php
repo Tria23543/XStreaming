@@ -70,10 +70,11 @@ eval(substr($src, strlen('<?php'), $cut - strlen('<?php')));
 
 /* Seed the fake vault + fixed session once (keeper storage functions,
  * the seed-keeper.php pattern). */
-if (!is_file(data_dir() . '/vault.enc')) {
+$captureUid = uid_for_xuid('2533274790000099');
+if (vault_load($captureUid) === null) {
     $generation = bin2hex(random_bytes(16));
     $future = gmdate('Y-m-d\TH:i:s\Z', time() + 86400);
-    vault_save([
+    vault_save($captureUid, [
         'refreshToken' => 'capture-refresh-token',
         'sisuToken' => [
             'TitleToken' => ['Token' => 'capture.title.token', 'NotAfter' => $future],
@@ -88,10 +89,11 @@ if (!is_file(data_dir() . '/vault.enc')) {
         ],
         'sisuSessionId' => '',
         'generation' => $generation,
+        'xuid' => '2533274790000099',
     ]);
     file_put_contents(
         session_path(CAPTURE_SESSION_ID),
-        json_encode(['createdAt' => time(), 'generation' => $generation]),
+        json_encode(['createdAt' => time(), 'generation' => $generation, 'uid' => $captureUid]),
         LOCK_EX
     );
 }

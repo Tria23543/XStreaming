@@ -21,6 +21,22 @@
  * the bundled .htaccess; set PASSKEEPER_DATA_DIR to a directory
  * outside the web root. See server/README.md.
  *
+ * Multi-user: every Microsoft account gets its own vault under
+ * users/<sha256(xuid)>/ (own wrap key, refresh token, streaming
+ * caches, generation, sessions, handoff links). A browser session
+ * is bound to exactly one account; every action operates strictly
+ * on that account. Any account may sign in on any device: a new
+ * account creates its vault, a returning account replaces its own
+ * vault and keeps its other devices' sessions. The device signing
+ * key stays shared — it is this server's Xbox device identity
+ * (needed before the account is known, and the proof key the
+ * Sisu tokens were authorised under), not account material.
+ * A pre-multi-user (single-owner) data directory is migrated in
+ * place on the first request: the legacy vault, caches, sessions
+ * and handoff links move under the owner's account with the
+ * generation preserved, so existing browser sessions keep working
+ * with no forced re-sign-in.
+ *
  * Actions (POST JSON unless noted; same-origin only):
  *   ?action=start     -> {authUrl}            begin sign-in
  *   ?action=complete  {redirectUrl}           finish sign-in (paste-back)
@@ -107,10 +123,46 @@ function data_dir(): string
     return $dir;
 }
 
-function vault_path(): string  { return data_dir() . '/vault.enc'; }
 function key_path(): string    { return data_dir() . '/vault.key'; }
 function device_path(): string { return data_dir() . '/device.enc'; }
 function log_path(): string    { return data_dir() . '/keeper.log'; }
+/** Pre-multi-user single-owner vault location (migration source). */
+function legacy_vault_path(): string { return data_dir() . '/vault.enc'; }
+
+/**
+ * Account identity: the Xbox user id (xid) from the Sisu
+ * authorization token's claims. On disk an account is named by
+ * the SHA-256 of its xuid — fixed-shape, traversal-proof, and it
+ * keeps account ids out of directory listings.
+ */
+function uid_for_xuid(string $xuid): string
+{
+    return hash('sha256', 'xuid:' . $xuid);
+}
+function valid_uid($uid): bool
+{
+    return is_string($uid) && preg_match('/^[a-f0-9]{64}$/', $uid) === 1;
+}
+function user_dir(string $uid): string
+{
+    // Callers pass uids minted by uid_for_xuid() or validated by
+    // valid_uid() (session/handoff records); re-check here so no
+    // path in this file can ever be built from an unvalidated id.
+    if (!valid_uid($uid)) {
+        fail('not_signed_in', 401, 'session');
+    }
+    $dir = data_dir() . '/users/' . $uid;
+    if (!is_dir($dir)) {
+        mkdir($dir, 0700, true);
+    }
+    return $dir;
+}
+function user_vault_path(string $uid): string { return user_dir($uid) . '/vault.enc'; }
+function user_key_path(string $uid): string   { return user_dir($uid) . '/vault.key'; }
+function user_cache_path(string $uid, string $name): string
+{
+    return user_dir($uid) . '/' . $name;
+}
 
 // ---------------------------------------------------------------------
 // Logging — codes and statuses ONLY. Token material, request bodies
@@ -168,7 +220,17 @@ function fail(string $code, int $status = 400, string $event = ''): void
 
 function wrap_key(): string
 {
-    $path = key_path();
+    return wrap_key_file(key_path());
+}
+
+/** Per-account wrap key: logout shreds it with the account. */
+function user_wrap_key(string $uid): string
+{
+    return wrap_key_file(user_key_path($uid));
+}
+
+function wrap_key_file(string $path): string
+{
     // Review L-2: creation is serialised with an exclusive lock and
     // the file is re-read inside it, so two concurrent first-ever
     // requests cannot generate different keys and orphan each
@@ -193,9 +255,9 @@ function wrap_key(): string
     return $key;
 }
 
-function encrypt_to_file(string $path, string $plaintext): void
+function encrypt_to_file(string $path, string $plaintext, ?string $key = null): void
 {
-    $key = wrap_key();
+    $key = $key ?? wrap_key();
     $iv  = random_bytes(12);
     $tag = '';
     $cipher = openssl_encrypt($plaintext, 'aes-256-gcm', $key, OPENSSL_RAW_DATA, $iv, $tag);
@@ -220,7 +282,7 @@ function encrypt_to_file(string $path, string $plaintext): void
     }
 }
 
-function decrypt_from_file(string $path): ?string
+function decrypt_from_file(string $path, ?string $key = null): ?string
 {
     if (!is_file($path)) {
         return null;
@@ -236,7 +298,7 @@ function decrypt_from_file(string $path): ?string
     $plain = openssl_decrypt(
         b64url_decode($blob['data']),
         'aes-256-gcm',
-        wrap_key(),
+        $key ?? wrap_key(),
         OPENSSL_RAW_DATA,
         b64url_decode($blob['iv']),
         b64url_decode($blob['tag'])
@@ -244,9 +306,9 @@ function decrypt_from_file(string $path): ?string
     return $plain === false ? null : $plain;
 }
 
-function load_json_file(string $path): ?array
+function load_json_file(string $path, ?string $key = null): ?array
 {
-    $plain = decrypt_from_file($path);
+    $plain = decrypt_from_file($path, $key);
     if ($plain === null) {
         return null;
     }
@@ -254,16 +316,18 @@ function load_json_file(string $path): ?array
     return is_array($data) ? $data : null;
 }
 
-function save_json_file(string $path, array $data): void
+function save_json_file(string $path, array $data, ?string $key = null): void
 {
-    encrypt_to_file($path, json_encode($data));
+    encrypt_to_file($path, json_encode($data), $key);
 }
 
 // ---------------------------------------------------------------------
 // Device key (EC P-256) + Xbox proof-of-possession signing.
 // In the app this lives in the native XalManager module; on web the
 // keeper is the only place it can live. The key is generated once,
-// stored encrypted, and bound to the vault: logout deletes both.
+// stored encrypted. It is shared by every account on this keeper
+// (see the header: device identity, not account material), so one
+// account's logout never deletes it.
 // ---------------------------------------------------------------------
 
 function device_key(): array
@@ -806,21 +870,48 @@ function xbl_auth_header(array $xsts): string
 }
 
 // ---------------------------------------------------------------------
-// Vault: the ONLY long-life material. {refreshToken, sisuToken,
-// sisuSessionId, updatedAt}. Everything else is minted on demand and
-// cached in memory of the request only (PHP is per-request; short
-// caches live in the session record below, never the refresh token).
+// Vaults: the ONLY long-life material, one per Microsoft account.
+// {refreshToken, sisuToken, sisuSessionId, generation, xuid,
+// updatedAt} in users/<uid>/vault.enc, encrypted under that
+// account's own wrap key. Everything else is minted on demand.
 // ---------------------------------------------------------------------
 
-function vault_load(): ?array
+/** The account id (xid) a Sisu token belongs to, or null. */
+function sisu_xuid($sisu): ?string
 {
-    return load_json_file(vault_path());
+    if (!is_array($sisu)) {
+        return null;
+    }
+    foreach (['AuthorizationToken', 'UserToken'] as $part) {
+        $xid = $sisu[$part]['DisplayClaims']['xui'][0]['xid'] ?? null;
+        if (is_string($xid) && preg_match('/^[0-9]{1,20}$/', $xid) === 1) {
+            return $xid;
+        }
+        if (is_int($xid) && $xid > 0) {
+            return (string) $xid;
+        }
+    }
+    return null;
 }
 
-function vault_save(array $vault): void
+function vault_load(string $uid): ?array
+{
+    // Read path must not create anything: a session/handoff record
+    // naming an account that does not exist is simply invalid.
+    if (!valid_uid($uid)) {
+        return null;
+    }
+    $path = data_dir() . '/users/' . $uid . '/vault.enc';
+    if (!is_file($path)) {
+        return null;
+    }
+    return load_json_file($path, user_wrap_key($uid));
+}
+
+function vault_save(string $uid, array $vault): void
 {
     $vault['updatedAt'] = time();
-    save_json_file(vault_path(), $vault);
+    save_json_file(user_vault_path($uid), $vault, user_wrap_key($uid));
 }
 
 /** Overwrite-then-unlink (shared hosting, best effort). */
@@ -835,14 +926,24 @@ function shred_file(string $p): void
     }
 }
 
-function vault_destroy(): void
+/**
+ * Destroy ONE account's custody material: its vault, its wrap key
+ * (without it, any ciphertext of this account left behind anywhere
+ * is dead bytes), and its streaming caches. The shared device key
+ * and the global wrap key (pending sign-ins, handoff records)
+ * belong to the keeper, not the account, and stay.
+ */
+function user_destroy(string $uid): void
 {
-    // Review L-3: destruction is uniform — vault, device key, AND
-    // the wrap key (without it, any ciphertext left behind anywhere
-    // is dead bytes), all overwritten before unlink.
-    foreach ([vault_path(), device_path(), key_path()] as $p) {
-        shred_file($p);
+    foreach (['vault.enc', 'vault.key', 'gs_xcloud.enc',
+              'gs_xhome.enc', 'lpt.enc'] as $name) {
+        shred_file(user_cache_path($uid, $name));
     }
+    // Lock file and directory go last; a concurrent request for
+    // this account re-creates an empty directory and then finds
+    // no vault, which is the signed-out state.
+    shred_file(user_cache_path($uid, 'vault.lock'));
+    @rmdir(user_dir($uid));
 }
 
 /**
@@ -853,10 +954,12 @@ function vault_destroy(): void
  * exact failure the app fixed with single-flight + revision
  * guards (audit A-12 / P1-07). One flock around the whole
  * check-refresh-save sequence is the server-side equivalent.
+ * Multi-user: the lock is per account, so one friend's refresh
+ * never blocks another's.
  */
-function with_vault_lock(callable $fn)
+function with_user_lock(string $uid, callable $fn)
 {
-    $fh = fopen(data_dir() . '/vault.lock', 'c');
+    $fh = fopen(user_cache_path($uid, 'vault.lock'), 'c');
     if ($fh === false) {
         fail('storage_failed', 500, 'lock');
     }
@@ -883,8 +986,8 @@ function sisu_is_fresh($sisu): bool
     return true;
 }
 
-/** Ensure the vault's Sisu token is fresh; refresh the chain if not. */
-function vault_fresh_sisu(array $vault): array
+/** Ensure the account's Sisu token is fresh; refresh the chain if not. */
+function vault_fresh_sisu(string $uid, array $vault): array
 {
     if (sisu_is_fresh($vault['sisuToken'] ?? null)) {
         return $vault;
@@ -896,7 +999,7 @@ function vault_fresh_sisu(array $vault): array
     // old token may already be dead the moment the rotation lands.
     if ($user['refresh_token'] !== $vault['refreshToken']) {
         $vault['refreshToken'] = $user['refresh_token'];
-        vault_save($vault);
+        vault_save($uid, $vault);
     }
     $device = ms_device_token();
     $vault['sisuToken'] = ms_sisu_authorize(
@@ -904,30 +1007,143 @@ function vault_fresh_sisu(array $vault): array
         $device,
         $vault['sisuSessionId'] ?? null
     );
-    vault_save($vault);
+    vault_save($uid, $vault);
     klog('auth', 'chain_refreshed');
     return $vault;
 }
 
-function require_vault(): array
+function require_vault(string $uid): array
 {
-    // Review H-2: the whole load-check-refresh runs under the vault
-    // lock, and the vault is RE-LOADED inside it — a concurrent
-    // request may already have refreshed while this one waited.
-    return with_vault_lock(function (): array {
-        $vault = vault_load();
+    // Review H-2: the whole load-check-refresh runs under the
+    // account's lock, and the vault is RE-LOADED inside it — a
+    // concurrent request may already have refreshed while this
+    // one waited.
+    return with_user_lock($uid, function () use ($uid): array {
+        $vault = vault_load($uid);
         if ($vault === null || empty($vault['refreshToken'])) {
             fail('not_signed_in', 401, 'session');
         }
-        return vault_fresh_sisu($vault);
+        return vault_fresh_sisu($uid, $vault);
     });
+}
+
+// ---------------------------------------------------------------------
+// Migration: pre-multi-user data directories hold ONE vault at
+// vault.enc (global wrap key) plus gs_*.enc / lpt.enc caches,
+// sess_*.json records {createdAt, generation} and handoff records
+// {createdAt, generation}. On the first request that sees the
+// legacy vault, move everything under the owner's account,
+// preserving the generation and the session records (they gain
+// the uid), so her signed-in browsers keep working untouched.
+// Idempotent and serialised; a legacy vault whose account cannot
+// be identified is left exactly as found (fail closed, nothing
+// destroyed) for manual recovery.
+// ---------------------------------------------------------------------
+
+function migrate_legacy(): void
+{
+    if (!is_file(legacy_vault_path())) {
+        return;
+    }
+    // A legacy vault that could not be identified is retried only
+    // when the file changes, not on every request (log spam and
+    // lock contention on a fail-closed path).
+    $deferred = data_dir() . '/migration.deferred';
+    if (is_file($deferred)
+        && filemtime($deferred) >= filemtime(legacy_vault_path())) {
+        return;
+    }
+    $fh = fopen(data_dir() . '/migration.lock', 'c');
+    if ($fh === false) {
+        return;
+    }
+    flock($fh, LOCK_EX);
+    try {
+        if (!is_file(legacy_vault_path())) {
+            return; // a concurrent request already migrated
+        }
+        $legacy = load_json_file(legacy_vault_path());
+        $xuid = $legacy !== null ? sisu_xuid($legacy['sisuToken'] ?? null) : null;
+        if ($legacy === null || $xuid === null || empty($legacy['refreshToken'])) {
+            klog('migration', 'deferred_unidentified');
+            touch(data_dir() . '/migration.deferred');
+            return;
+        }
+        $uid = uid_for_xuid($xuid);
+        $generation = (string) ($legacy['generation'] ?? '');
+        if ($generation === '') {
+            $generation = bin2hex(random_bytes(16));
+        }
+        with_user_lock($uid, function () use ($uid, $xuid, $legacy, $generation): void {
+            // An account vault already present wins: never let a
+            // stale legacy file overwrite a live multi-user vault.
+            if (vault_load($uid) === null) {
+                $vault = $legacy;
+                $vault['generation'] = $generation;
+                $vault['xuid'] = $xuid;
+                vault_save($uid, $vault);
+                // Streaming caches move with the account,
+                // re-encrypted under its wrap key. A cache that
+                // does not decrypt is disposable: drop it.
+                foreach (['gs_xcloud.enc', 'gs_xhome.enc', 'lpt.enc'] as $name) {
+                    $old = data_dir() . '/' . $name;
+                    if (is_file($old)) {
+                        $cache = load_json_file($old);
+                        if ($cache !== null) {
+                            save_json_file(user_cache_path($uid, $name),
+                                $cache, user_wrap_key($uid));
+                        }
+                    }
+                }
+            }
+            // Browser sessions keep working: records from the
+            // legacy generation gain the account binding. Records
+            // of any other generation were already invalid and
+            // stay unbound (hence invalid).
+            foreach (glob(data_dir() . '/sess_*.json') ?: [] as $f) {
+                $rec = json_decode((string) file_get_contents($f), true);
+                if (is_array($rec) && !isset($rec['uid'])
+                    && hash_equals($generation, (string) ($rec['generation'] ?? ''))) {
+                    $rec['uid'] = $uid;
+                    file_put_contents($f, json_encode($rec), LOCK_EX);
+                    chmod($f, 0600);
+                }
+            }
+            // Outstanding handoff links likewise gain the binding;
+            // links of another generation are dead — shred them
+            // rather than leave an unbound record behind.
+            foreach (glob(data_dir() . '/handoff_*.enc') ?: [] as $f) {
+                $rec = load_json_file($f);
+                if ($rec !== null && !isset($rec['uid'])
+                    && hash_equals($generation, (string) ($rec['generation'] ?? ''))) {
+                    $rec['uid'] = $uid;
+                    save_json_file($f, $rec);
+                } elseif ($rec !== null && !isset($rec['uid'])) {
+                    shred_file($f);
+                }
+            }
+        });
+        // Legacy custody files are gone once the account copy is
+        // durable. device.enc and vault.key stay: the device key
+        // is shared, and the global wrap key still protects
+        // pending sign-ins and handoff records.
+        shred_file(legacy_vault_path());
+        foreach (['gs_xcloud.enc', 'gs_xhome.enc', 'lpt.enc'] as $name) {
+            shred_file(data_dir() . '/' . $name);
+        }
+        klog('migration', 'legacy_migrated');
+    } finally {
+        flock($fh, LOCK_UN);
+        fclose($fh);
+    }
 }
 
 // ---------------------------------------------------------------------
 // Browser session: a random id in an HttpOnly cookie; the id itself
 // is stored only as a SHA-256 filename. The session record carries
 // NO token material — it only proves "this browser completed
-// sign-in while the vault exists".
+// sign-in for this account", bound to the account (uid) and to
+// the account vault's generation.
 // ---------------------------------------------------------------------
 
 function session_id_from_cookie(): ?string
@@ -941,19 +1157,23 @@ function session_path(string $id): string
     return data_dir() . '/sess_' . hash('sha256', $id) . '.json';
 }
 
-function session_start_new(): void
+function session_start_new(string $uid): void
 {
     $id = bin2hex(random_bytes(32));
-    // Review M-3: the session is bound to the vault's generation.
-    // A sign-in mints a fresh generation; a session from an older
-    // generation (e.g. one stolen before a logout) can never become
-    // valid again just because a new vault exists.
-    $vault = vault_load();
+    // Review M-3: the session is bound to the account vault's
+    // generation. Logout destroys the vault, so the next sign-in
+    // starts a new generation and a session from before the
+    // logout (e.g. one stolen earlier) can never become valid
+    // again. A same-account re-sign-in on another device keeps
+    // the generation, so existing devices stay signed in.
+    $vault = vault_load($uid);
     $rec = [
         'createdAt'  => time(),
         'generation' => $vault['generation'] ?? '',
+        'uid'        => $uid,
     ];
     file_put_contents(session_path($id), json_encode($rec), LOCK_EX);
+    chmod(session_path($id), 0600);
     setcookie(SESSION_COOKIE, $id, [
         'expires'  => time() + SESSION_TTL,
         'path'     => '/',
@@ -963,24 +1183,40 @@ function session_start_new(): void
     ]);
 }
 
-function session_valid(): bool
+/**
+ * The account this browser is signed in as, or null. The record's
+ * uid must be well-formed, its generation must match THAT
+ * account's vault, and the vault must still exist — a record
+ * edited to name another account fails the generation check
+ * against that account's vault.
+ */
+function session_user(): ?string
 {
     $id = session_id_from_cookie();
     if ($id === null) {
-        return false;
+        return null;
     }
     $p = session_path($id);
     if (!is_file($p)) {
-        return false;
+        return null;
     }
     $rec = json_decode((string) file_get_contents($p), true);
-    if (!is_array($rec) || (time() - ($rec['createdAt'] ?? 0)) >= SESSION_TTL) {
-        return false;
+    if (!is_array($rec) || (time() - ($rec['createdAt'] ?? 0)) >= SESSION_TTL
+        || !valid_uid($rec['uid'] ?? null)
+        || ($rec['generation'] ?? '') === '') {
+        return null;
     }
-    $vault = vault_load();
-    return $vault !== null
-        && ($rec['generation'] ?? '') !== ''
-        && hash_equals((string) ($vault['generation'] ?? ''), (string) $rec['generation']);
+    $vault = vault_load($rec['uid']);
+    if ($vault === null
+        || !hash_equals((string) ($vault['generation'] ?? ''), (string) $rec['generation'])) {
+        return null;
+    }
+    return $rec['uid'];
+}
+
+function session_valid(): bool
+{
+    return session_user() !== null;
 }
 
 function keeper_session_destroy(): void
@@ -998,20 +1234,37 @@ function keeper_session_destroy(): void
     ]);
 }
 
-/** Logout destroys EVERY session record, not just the caller's. */
-function session_destroy_all(): void
+/** Logout destroys every session record OF THAT ACCOUNT only. */
+function session_destroy_user(string $uid): void
 {
     foreach (glob(data_dir() . '/sess_*.json') ?: [] as $f) {
-        shred_file($f);
+        $rec = json_decode((string) file_get_contents($f), true);
+        if (is_array($rec) && ($rec['uid'] ?? '') === $uid) {
+            shred_file($f);
+        }
     }
     keeper_session_destroy();
 }
 
-function require_session(): void
+/** Logout also shreds that account's outstanding handoff links. */
+function handoff_destroy_user(string $uid): void
 {
-    if (!session_valid()) {
+    foreach (glob(data_dir() . '/handoff_*.enc') ?: [] as $f) {
+        $rec = load_json_file($f);
+        if ($rec !== null && ($rec['uid'] ?? '') === $uid) {
+            shred_file($f);
+        }
+    }
+}
+
+/** The signed-in account, or a 401. Every custody action starts here. */
+function require_session(): string
+{
+    $uid = session_user();
+    if ($uid === null) {
         fail('not_signed_in', 401, 'session');
     }
+    return $uid;
 }
 
 /**
@@ -1186,6 +1439,41 @@ function finish_query(string $redirectUrl): ?array
     return null;
 }
 
+/**
+ * Custody mutation of a completed sign-in, split out so tests can
+ * drive it with fake accounts: the account is whoever the Sisu
+ * token says it is. A new account creates its vault; a returning
+ * account replaces ONLY its own vault, keeping its generation so
+ * its other devices stay signed in. No other account's material
+ * is read or touched.
+ */
+function complete_signin(string $refreshToken, array $sisu, ?string $sisuSessionId): string
+{
+    $xuid = sisu_xuid($sisu);
+    if ($xuid === null) {
+        // Without the account identity there is no vault to key
+        // this sign-in to — fail closed rather than guess.
+        fail('invalid_upstream_response', 502, 'validate_SisuClaims');
+    }
+    $uid = uid_for_xuid($xuid);
+    with_user_lock($uid, function () use ($uid, $xuid, $refreshToken, $sisu, $sisuSessionId): void {
+        $existing = vault_load($uid);
+        vault_save($uid, [
+            'refreshToken'  => $refreshToken,
+            'sisuToken'     => $sisu,
+            'sisuSessionId' => $sisuSessionId,
+            // Generation (M-3) identifies the vault epoch: kept
+            // across same-account re-sign-ins (other devices stay
+            // signed in), fresh after a logout destroyed the vault.
+            'generation'    => ($existing['generation'] ?? '') !== ''
+                ? $existing['generation'] : bin2hex(random_bytes(16)),
+            'xuid'          => $xuid,
+        ]);
+        session_start_new($uid);
+    });
+    return $uid;
+}
+
 function action_complete(): void
 {
     require_same_origin();
@@ -1209,32 +1497,18 @@ function action_complete(): void
     // State is single-use: burn the pending record before exchanging.
     shred_file($pendingPath);
 
-    // Review C-3 (owner lock): this keeper holds ONE account. If a
-    // vault already exists, completing a sign-in requires holding
-    // a valid session for it — otherwise any visitor who finds the
-    // endpoint could replace the owner's vault with their own
-    // account (or wipe hers by overwriting it).
-    // Delta re-review: the owner-lock check, the exchange, the
-    // vault save and the session mint run under the vault lock as
-    // one serialised custody mutation (the H-2 pattern), so a
-    // concurrent logout or refresh cannot interleave with the
-    // vault replacement.
-    with_vault_lock(function () use ($code, $pending): void {
-        if (vault_load() !== null && !session_valid()) {
-            fail('vault_exists', 409, 'complete_owner_lock');
-        }
-        $user = ms_exchange_code($code, $pending['verifier']);
-        $sisu = ms_sisu_authorize($user['access_token'], $pending['deviceToken'], $pending['sessionId'] ?? null);
-        vault_save([
-            'refreshToken'  => $user['refresh_token'],
-            'sisuToken'     => $sisu,
-            'sisuSessionId' => $pending['sessionId'] ?? null,
-            // Session generation (M-3): every completed sign-in starts
-            // a new generation; older sessions die with the old vault.
-            'generation'    => bin2hex(random_bytes(16)),
-        ]);
-        session_start_new();
-    });
+    // Multi-user: there is no owner lock any more. Whoever
+    // completes a Microsoft sign-in gets a session for THEIR
+    // account and no one else's — the vault written is keyed by
+    // the identity inside the Sisu token Microsoft just issued,
+    // so completing a sign-in can never replace, read or destroy
+    // another account's vault. The exchange runs outside any
+    // account lock (the account is not known until it returns);
+    // the save + session mint are serialised per account inside
+    // complete_signin().
+    $user = ms_exchange_code($code, $pending['verifier']);
+    $sisu = ms_sisu_authorize($user['access_token'], $pending['deviceToken'], $pending['sessionId'] ?? null);
+    complete_signin($user['refresh_token'], $sisu, $pending['sessionId'] ?? null);
     klog('auth', 'signin_completed');
     json_out(['signedIn' => true]);
 }
@@ -1253,16 +1527,18 @@ function action_complete(): void
  */
 function action_handoff(): void
 {
-    require_session();
+    $uid = require_session();
     require_same_origin();
-    $vault = vault_load();
+    $vault = vault_load($uid);
     $token = bin2hex(random_bytes(32));
     save_json_file(data_dir() . '/handoff_' . hash('sha256', $token) . '.enc', [
         'createdAt'  => time(),
-        // Bound to the vault generation (M-3 discipline): a logout
-        // or a fresh sign-in since the mint kills the link, even if
-        // its record somehow survives.
+        // Bound to the minting account and its vault generation
+        // (M-3 discipline): the link can only ever sign in as
+        // that account, and that account's logout kills it even
+        // if its record somehow survives.
         'generation' => $vault['generation'] ?? '',
+        'uid'        => $uid,
     ]);
     klog('auth', 'handoff_created');
     // The keeper's only notion of its own address is the request's
@@ -1281,11 +1557,16 @@ function action_adopt(): void
         fail('handoff_rejected', 400, 'handoff');
     }
     $path = data_dir() . '/handoff_' . hash('sha256', $token) . '.enc';
+    $rec = load_json_file($path);
+    if ($rec === null || !valid_uid($rec['uid'] ?? null)) {
+        fail('handoff_rejected', 400, 'handoff');
+    }
+    $uid = $rec['uid'];
     // The lookup, the burn, the vault check and the session mint
-    // run under the vault lock as one serialised custody mutation
-    // (the H-2 pattern): two taps of the same link cannot both
-    // redeem it, and a concurrent logout cannot interleave.
-    with_vault_lock(function () use ($path): void {
+    // run under the account's lock as one serialised custody
+    // mutation: two taps of the same link cannot both redeem it,
+    // and a concurrent logout of that account cannot interleave.
+    with_user_lock($uid, function () use ($path, $uid): void {
         $rec = load_json_file($path);
         if ($rec === null) {
             fail('handoff_rejected', 400, 'handoff');
@@ -1295,20 +1576,21 @@ function action_adopt(): void
         // replayed or probed twice.
         shred_file($path);
         if ((time() - ($rec['createdAt'] ?? 0)) > HANDOFF_TTL
+            || ($rec['uid'] ?? '') !== $uid
             || ($rec['generation'] ?? '') === '') {
             fail('handoff_rejected', 400, 'handoff');
         }
         // The vault must still be the one the link was minted
-        // under: destroyed by a logout, or replaced by a fresh
-        // sign-in (new generation), and the link is dead.
-        $vault = vault_load();
+        // under: destroyed by that account's logout (new
+        // generation on the next sign-in) and the link is dead.
+        $vault = vault_load($uid);
         if ($vault === null
             || !hash_equals((string) ($vault['generation'] ?? ''), (string) $rec['generation'])) {
             fail('handoff_rejected', 400, 'handoff');
         }
         // Mint exactly like a completed sign-in: same record,
-        // same cookie flags, bound to the current generation.
-        session_start_new();
+        // same cookie flags, bound to this account + generation.
+        session_start_new($uid);
     });
     klog('auth', 'handoff_adopted');
     // Land in the app root, one level up from api/.
@@ -1319,15 +1601,16 @@ function action_adopt(): void
 
 function action_session(): void
 {
-    $out = ['signedIn' => session_valid()];
-    if ($out['signedIn']) {
+    $uid = session_user();
+    $out = ['signedIn' => $uid !== null];
+    if ($uid !== null) {
         // The user's own Xbox user id — a public identifier, not
         // token material (it appears in profile URLs). The page
         // needs it to build the achievements API paths, which embed
-        // the xuid; it is read from the stored Sisu authorization
-        // token's claims, so no extra mint happens for this check.
-        $vault = vault_load();
-        $xid = $vault['sisuToken']['AuthorizationToken']['DisplayClaims']['xui'][0]['xid'] ?? null;
+        // the xuid; it is read from the account's stored vault, so
+        // no extra mint happens for this check.
+        $vault = vault_load($uid);
+        $xid = $vault['xuid'] ?? sisu_xuid($vault['sisuToken'] ?? null);
         if (is_string($xid) && $xid !== '') {
             $out['xuid'] = $xid;
         }
@@ -1351,8 +1634,8 @@ function make_correlation_vector(): string
 
 function action_plan(): void
 {
-    require_session();
-    $vault = require_vault();
+    $uid = require_session();
+    $vault = require_vault($uid);
     $mp = ms_xsts($vault['sisuToken'], 'http://mp.microsoft.com/');
     $body = json_encode(['ProductIds' => PLAN_PRODUCT_IDS]);
     // The app's emerald attempt sends psbox's four-header set —
@@ -1384,7 +1667,7 @@ function action_plan(): void
 
 function action_xbox(): void
 {
-    require_session();
+    $uid = require_session();
     require_same_origin();
     $input = read_json_body();
     $host = validated_host((string) ($input['host'] ?? ''), true);
@@ -1394,7 +1677,7 @@ function action_xbox(): void
         || !in_array($method, ['GET', 'POST', 'PUT', 'DELETE'], true)) {
         fail('bad_request', 400, 'xbox_proxy');
     }
-    $vault = require_vault();
+    $vault = require_vault($uid);
     $web = ms_xsts($vault['sisuToken'], 'http://xboxlive.com');
     $url = 'https://' . $host . $path;
     $body = isset($input['body']) ? json_encode($input['body']) : null;
@@ -1434,7 +1717,7 @@ function action_xbox(): void
 
 function action_gssv(): void
 {
-    require_session();
+    $uid = require_session();
     require_same_origin();
     $input = read_json_body();
     $offering = (string) ($input['offering'] ?? '');
@@ -1460,8 +1743,8 @@ function action_gssv(): void
         || !in_array($method, ['GET', 'POST', 'PUT', 'DELETE'], true)) {
         fail('bad_request', 400, 'gssv_proxy');
     }
-    $vault = require_vault();
-    $gsToken = gssv_token($vault, $offering, $input);
+    $vault = require_vault($uid);
+    $gsToken = gssv_token($uid, $vault, $offering, $input);
     $url = 'https://' . $host . $path;
     $body = isset($input['body']) ? json_encode($input['body']) : null;
     $headers = [
@@ -1490,10 +1773,12 @@ function action_gssv(): void
 }
 
 /** Mint (and briefly cache in the session record) a GSSV streaming token. */
-function gssv_token(array $vault, string $offering, array $input): string
+function gssv_token(string $uid, array $vault, string $offering, array $input): string
 {
-    $cacheFile = data_dir() . '/gs_' . $offering . '.enc';
-    $cached = load_json_file($cacheFile);
+    // The streaming token is account material: cached per account,
+    // encrypted under that account's wrap key.
+    $cacheFile = user_cache_path($uid, 'gs_' . $offering . '.enc');
+    $cached = load_json_file($cacheFile, user_wrap_key($uid));
     if ($cached !== null && ($cached['expiresAt'] ?? 0) > time() + 60
         && !empty($cached['gsToken'])) {
         return $cached['gsToken'];
@@ -1533,23 +1818,24 @@ function gssv_token(array $vault, string $offering, array $input): string
         // page must call through this proxy); the token is.
         'offeringSettings' => $data['offeringSettings'] ?? null,
         'market'           => $data['market'] ?? null,
-    ]);
+    ], user_wrap_key($uid));
     return $data['gsToken'];
 }
 
 /** Region list for an offering (from the GSSV login response). */
 function action_streamregions(): void
 {
-    require_session();
+    $uid = require_session();
     require_same_origin();
     $input = read_json_body();
     $offering = (string) ($input['offering'] ?? 'xcloud');
     if (!in_array($offering, ['xcloud', 'xhome'], true)) {
         fail('bad_request', 400, 'streamregions');
     }
-    $vault = require_vault();
-    gssv_token($vault, $offering, $input); // ensures the login happened
-    $cached = load_json_file(data_dir() . '/gs_' . $offering . '.enc');
+    $vault = require_vault($uid);
+    gssv_token($uid, $vault, $offering, $input); // ensures the login happened
+    $cached = load_json_file(user_cache_path($uid, 'gs_' . $offering . '.enc'),
+        user_wrap_key($uid));
     $regions = $cached['offeringSettings']['regions'] ?? [];
     json_out(['regions' => is_array($regions) ? $regions : [], 'market' => $cached['market'] ?? null]);
 }
@@ -1565,7 +1851,7 @@ function action_streamregions(): void
  */
 function action_streamconnect(): void
 {
-    require_session();
+    $uid = require_session();
     require_same_origin();
     $input = read_json_body();
     $offering = (string) ($input['offering'] ?? '');
@@ -1577,10 +1863,11 @@ function action_streamconnect(): void
         || !preg_match('/^[A-Za-z0-9\-]+$/', $sessionId)) {
         fail('bad_request', 400, 'streamconnect');
     }
-    $vault = require_vault();
+    $vault = require_vault($uid);
 
-    $cacheFile = data_dir() . '/lpt.enc';
-    $cached = load_json_file($cacheFile);
+    // The lpt is account material: per-account cache, account key.
+    $cacheFile = user_cache_path($uid, 'lpt.enc');
+    $cached = load_json_file($cacheFile, user_wrap_key($uid));
     $lpt = null;
     if ($cached !== null && ($cached['expiresAt'] ?? 0) > time() + 60 && !empty($cached['lpt'])) {
         $lpt = $cached['lpt'];
@@ -1605,22 +1892,22 @@ function action_streamconnect(): void
             // concurrent refresh's newer state is never clobbered
             // by this request's older copy (review H-2).
             $rotated = $data['refresh_token'];
-            with_vault_lock(function () use ($rotated): void {
-                $fresh = vault_load();
+            with_user_lock($uid, function () use ($uid, $rotated): void {
+                $fresh = vault_load($uid);
                 if ($fresh !== null && ($fresh['refreshToken'] ?? '') !== $rotated) {
                     $fresh['refreshToken'] = $rotated;
-                    vault_save($fresh);
+                    vault_save($uid, $fresh);
                 }
             });
             $vault['refreshToken'] = $rotated;
         }
         $ttl = isset($data['expires_in']) ? (int) $data['expires_in'] : 0;
         if ($ttl > 0) {
-            save_json_file($cacheFile, ['lpt' => $lpt, 'expiresAt' => time() + $ttl]);
+            save_json_file($cacheFile, ['lpt' => $lpt, 'expiresAt' => time() + $ttl], user_wrap_key($uid));
         }
     }
 
-    $gsToken = gssv_token($vault, $offering, $input);
+    $gsToken = gssv_token($uid, $vault, $offering, $input);
     $url = 'https://' . $host
         . '/v5/sessions/' . $type . '/' . $sessionId . '/connect';
     [$status, , , $raw] = http_json('POST', $url, [
@@ -1637,30 +1924,28 @@ function action_streamconnect(): void
 
 function action_logout(): void
 {
-    // Review C-2: logout destroys the vault, so it requires a valid
-    // session like every other custody operation — an
+    // Review C-2: logout destroys custody material, so it requires
+    // a valid session like every other custody operation — an
     // unauthenticated logout let anyone on the internet wipe the
-    // owner's sign-in with a single request.
-    require_session();
+    // owner's sign-in with a single request. Multi-user: it
+    // destroys ONLY the caller's account — vault, wrap key,
+    // streaming caches, sessions and handoff links of that
+    // account; every other account is untouched, as are the
+    // shared device key and other accounts' pending sign-ins.
+    $uid = require_session();
     require_same_origin();
-    // Delta re-review: the destroy sequence runs under the vault
-    // lock, with the session re-validated inside it, so a concurrent
-    // custody mutation (a refresh save, a completing sign-in) cannot
-    // interleave with — or resurrect state after — the wipe.
-    with_vault_lock(function (): void {
-        require_session();
-        vault_destroy();
-        shred_file(data_dir() . '/lpt.enc');
-        foreach (glob(data_dir() . '/gs_*.enc') ?: [] as $f) {
-            shred_file($f);
+    // Delta re-review: the destroy sequence runs under the
+    // account's lock, with the session re-validated inside it, so
+    // a concurrent custody mutation (a refresh save, a completing
+    // sign-in for this account) cannot interleave with — or
+    // resurrect state after — the wipe.
+    with_user_lock($uid, function () use ($uid): void {
+        if (require_session() !== $uid) {
+            fail('not_signed_in', 401, 'session');
         }
-        foreach (glob(data_dir() . '/pending_*.enc') ?: [] as $f) {
-            shred_file($f);
-        }
-        foreach (glob(data_dir() . '/handoff_*.enc') ?: [] as $f) {
-            shred_file($f);
-        }
-        session_destroy_all();
+        handoff_destroy_user($uid);
+        session_destroy_user($uid);
+        user_destroy($uid);
     });
     klog('auth', 'logout');
     json_out(['signedIn' => false]);
@@ -1679,6 +1964,9 @@ function read_json_body(): array
 
 $action = $_GET['action'] ?? '';
 try {
+    // A pre-multi-user data directory migrates on first touch,
+    // whichever action arrives first (see migrate_legacy()).
+    migrate_legacy();
     // Review H-1: state-changing actions are POST-only. (session
     // and plan change no custody state; plan still requires a valid
     // session. Delta re-review: streamregions is POST-only too —

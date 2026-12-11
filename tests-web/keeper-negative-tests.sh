@@ -120,6 +120,21 @@ check "malformed/missing adopt token: identical generic body" $?
 out=$(curl -s "$K?action=session")
 [ "$out" = '{"signedIn":false}' ]; check "still signed out after forged adopt attempts" $?
 
+# 10. Multi-user era: a forged session cookie is signed out (no
+#     account is ever implied by a cookie alone), logout without a
+#     session destroys nothing (401), and the scrubbed finish
+#     address Microsoft leaves behind (?removed=true, code hidden
+#     ~3s after the page opens) is a clean bad_redirect.
+forged_cookie=$(printf 'b%.0s' $(seq 1 64))
+out=$(curl -s "$K?action=session" -H "Cookie: xs_session=$forged_cookie")
+[ "$out" = '{"signedIn":false}' ]; check "forged session cookie signed out" $?
+code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$K?action=logout" -H "Origin: $ORIGIN")
+[ "$code" = "401" ]; check "logout refuses signed-out (401)" $?
+out=$(curl -s -X POST "$K?action=complete" -H 'Content-Type: application/json' \
+  -H "Origin: $ORIGIN" \
+  -d '{"redirectUrl":"https://login.live.com/oauth20_desktop.srf?removed=true"}')
+echo "$out" | grep -q 'bad_redirect'; check "scrubbed finish address (removed=true) rejected" $?
+
 echo "---"
 echo "passed=$pass failed=$fail"
 [ "$fail" = "0" ]
