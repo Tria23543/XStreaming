@@ -212,6 +212,26 @@ function fail(string $code, int $status = 400, string $event = ''): void
     json_out(['error' => $code], $status);
 }
 
+// Codes-only diagnostics for authenticated error responses: HTTP
+// statuses, cache hit/miss, recovery flags. NEVER token material,
+// headers, bodies or account ids — the same rule as klog(), but
+// readable by the signed-in browser so a live failure (plan
+// banner stuck on "Couldn't check", 2026-12-17) can be diagnosed
+// from the response instead of the server log nobody can read.
+function keeper_diag_note(string $key, $value): void
+{
+    $GLOBALS['keeper_diag'][$key] = $value;
+}
+function keeper_diag(): array
+{
+    return $GLOBALS['keeper_diag'] ?? [];
+}
+function fail_with_diag(string $code, int $status, string $event, array $extra = []): void
+{
+    klog('error', $event . ' ' . $code);
+    json_out(array_merge(['error' => $code], $extra, ['diag' => keeper_diag()]), $status);
+}
+
 // ---------------------------------------------------------------------
 // Encryption at rest (AES-256-GCM; key file 0600, outside web root
 // when PASSKEEPER_DATA_DIR points there). The vault and the device
@@ -604,8 +624,12 @@ function uuid4(): string
 // NEVER logged here.
 // ---------------------------------------------------------------------
 
-function http_request(string $method, string $url, array $headers, ?string $body): array
+function http_request(string $method, string $url, array $headers, ?string $body, bool $soft = false): array
 {
+    // $soft: transport/oversized failures return status 0 instead
+    // of exiting, for callers with a recovery/diagnostic path
+    // (XSTS mint, emerald attempts). Other callers keep the
+    // fail-closed exit.
     $ch = curl_init($url);
     $hdrs = [];
     foreach ($headers as $k => $v) {
@@ -660,12 +684,18 @@ function http_request(string $method, string $url, array $headers, ?string $body
         // shrank sections (owner live 2026-12-17).
         curl_close($ch);
         klog('http', 'oversized_body');
+        if ($soft) {
+            return [0, [], ''];
+        }
         fail('upstream_unreachable', 502, 'http');
     }
     if ($ok === false) {
         $errno = curl_errno($ch);
         curl_close($ch);
         klog('http', 'transport_error errno=' . $errno);
+        if ($soft) {
+            return [0, [], ''];
+        }
         fail('upstream_unreachable', 502, 'http');
     }
     $status = curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
@@ -686,9 +716,9 @@ function http_request(string $method, string $url, array $headers, ?string $body
     return [$status, $respHeaders, $respBody];
 }
 
-function http_json(string $method, string $url, array $headers, ?string $body): array
+function http_json(string $method, string $url, array $headers, ?string $body, bool $soft = false): array
 {
-    [$status, $headers, $raw] = http_request($method, $url, $headers, $body);
+    [$status, $headers, $raw] = http_request($method, $url, $headers, $body, $soft);
     $data = json_decode($raw, true);
     return [$status, $headers, is_array($data) ? $data : null, $raw];
 }
@@ -701,6 +731,12 @@ function http_json(string $method, string $url, array $headers, ?string $body): 
 function need($cond, string $what): void
 {
     if (!$cond) {
+        // Attach any codes-only diagnostics collected so far
+        // (mint/chain stage, statuses) — a bare 502 gave the
+        // signed-in browser nothing to diagnose live with.
+        if (keeper_diag() !== []) {
+            fail_with_diag('invalid_upstream_response', 502, 'validate_' . $what);
+        }
         fail('invalid_upstream_response', 502, 'validate_' . $what);
     }
 }
@@ -850,7 +886,18 @@ function ms_sisu_authorize(string $accessToken, array $deviceToken, ?string $ses
     return $data;
 }
 
-function ms_xsts(array $sisuToken, string $relyingParty): array
+/**
+ * One XSTS mint attempt. Returns [token|null, httpStatus] and
+ * NEVER exits: the same validator as before (HTTP 200 + Token +
+ * parseable NotAfter, audit P5-05) decides null vs token, but the
+ * caller gets the chance to recover instead of the request dying
+ * on need(). A Sisu token can be dead server-side (revoked /
+ * session invalidated) while its NotAfter is still in the future;
+ * vault_fresh_sisu() cannot see that, only the mint can — and a
+ * cached GSSV token keeps the catalogue painting meanwhile, so
+ * the failure presents as "plan broken, everything else fine".
+ */
+function ms_xsts_try(array $sisuToken, string $relyingParty): array
 {
     $payload = [
         'Properties' => [
@@ -867,30 +914,247 @@ function ms_xsts(array $sisuToken, string $relyingParty): array
         'Cache-Control'          => 'no-store, must-revalidate, no-cache',
         'Signature'              => xbox_sign($url, '', $body),
         'Content-Type'           => 'application/json',
-    ], $body);
-    need($status === 200 && is_jwt_part($data), 'XstsToken');
-    return $data;
+    ], $body, true);
+    if ($status !== 200 || !is_jwt_part($data)) {
+        klog('xsts', 'mint_failed_status_' . $status);
+        return [null, $status];
+    }
+    return [$data, $status];
+}
+
+function ms_xsts(array $sisuToken, string $relyingParty): array
+{
+    [$xsts, $status] = ms_xsts_try($sisuToken, $relyingParty);
+    if ($xsts === null) {
+        if ($status === 0) {
+            fail('upstream_unreachable', 502, 'http');
+        }
+        need(false, 'XstsToken');
+    }
+    return $xsts;
+}
+
+/** The uhs (user hash) claim of a token part, or null. */
+function token_uhs($tokenPart): ?string
+{
+    $uhs = is_array($tokenPart)
+        ? ($tokenPart['DisplayClaims']['xui'][0]['uhs'] ?? null) : null;
+    return is_string($uhs) && $uhs !== '' ? $uhs : null;
+}
+
+/**
+ * The account identity a Sisu token carries (app:
+ * SisuToken.getUserHash reads UserToken claims). This is the
+ * keeper's equivalent of the app's web-token uhs when it binds
+ * the marketplace token to the session (src/web/index.ts): both
+ * XSTS tokens are minted from this same Sisu user token.
+ */
+function sisu_uhs($sisu): ?string
+{
+    if (!is_array($sisu)) {
+        return null;
+    }
+    return token_uhs($sisu['UserToken'] ?? null)
+        ?? token_uhs($sisu['AuthorizationToken'] ?? null);
+}
+
+/**
+ * Is this XSTS token usable for this Sisu session? Same binding
+ * the app applies to the mp token: a token whose uhs is missing
+ * (when the consumer builds an XBL3.0 header from it) or belongs
+ * to a different session is never sent. $requireUhs is false only
+ * for the GSSV mint, whose consumer sends the raw token; a
+ * present-but-mismatched uhs is rejected there too.
+ */
+function xsts_usable_for_sisu($xsts, $sisu, bool $requireUhs): bool
+{
+    if (!is_jwt_part($xsts)) {
+        return false;
+    }
+    $uhs = token_uhs($xsts);
+    if ($requireUhs && $uhs === null) {
+        return false;
+    }
+    $expected = sisu_uhs($sisu);
+    if ($expected !== null && $uhs !== null && $uhs !== $expected) {
+        return false;
+    }
+    return true;
+}
+
+/**
+ * Should a failed mint force one full chain refresh (refresh
+ * token -> device -> Sisu) and one mint retry? Yes when the
+ * failure says the Sisu session itself is the problem: an auth
+ * rejection (4xx other than throttling), a 200 that fails
+ * validation, or a minted token bound to another session. No
+ * for transport failure, 429 or 5xx: refreshing the chain cannot
+ * fix an unreachable/throttling/erroring upstream, and each
+ * refresh rotates the refresh token — churning it on every tap
+ * during an outage only adds rate-limit risk.
+ */
+function xsts_mint_should_force_refresh(int $status, bool $mintedValid, bool $identityOk): bool
+{
+    if ($mintedValid && !$identityOk) {
+        return true;
+    }
+    if ($status === 200) {
+        return !$mintedValid;
+    }
+    return $status >= 400 && $status < 500 && $status !== 429;
+}
+
+/**
+ * Mint with exactly one recovery: on a Sisu-blaming failure,
+ * force-refresh the chain once and mint once more. $mint returns
+ * [token|null, status]; $usable judges identity binding;
+ * $forceRefresh replaces the caller's vault. Returns
+ * [token|null, lastStatus]. Pure orchestration (callables
+ * injected) so the retry discipline is unit-testable offline.
+ */
+function xsts_recovery_attempt(callable $mint, callable $usable, callable $forceRefresh): array
+{
+    [$xsts, $status] = $mint();
+    if ($xsts !== null && $usable($xsts)) {
+        return [$xsts, $status];
+    }
+    if (!xsts_mint_should_force_refresh($status, $xsts !== null, $xsts !== null && $usable($xsts))) {
+        return [null, $status];
+    }
+    klog('xsts', 'force_chain_refresh');
+    $forceRefresh();
+    [$xsts, $status] = $mint();
+    if ($xsts !== null && $usable($xsts)) {
+        return [$xsts, $status];
+    }
+    klog('xsts', 'mint_failed_after_refresh_status_' . $status);
+    return [null, $status];
+}
+
+function xsts_cache_slot(string $relyingParty): string
+{
+    return 'xsts_' . substr(hash('sha256', $relyingParty), 0, 12) . '.enc';
+}
+
+/** Drop one RP's cached XSTS token (poisoned/stale slot). */
+function xsts_cache_invalidate(string $uid, string $relyingParty): void
+{
+    shred_file(user_cache_path($uid, xsts_cache_slot($relyingParty)));
+}
+
+/**
+ * Drop every cached XSTS token of the account. They are all
+ * derived from the Sisu session, so a chain refresh or a
+ * re-sign-in replacing the vault orphans them: keeping them let
+ * a dead session's mp token poison the plan check until its
+ * NotAfter while the cached GSSV token kept the catalogue
+ * painting (owner live, plan banner stuck on "Couldn't check").
+ * The GSSV/plan/lpt caches are independent bearers/results and
+ * deliberately survive.
+ */
+function xsts_caches_invalidate_all(string $uid): void
+{
+    foreach (glob(user_dir($uid) . '/xsts_*.enc') ?: [] as $f) {
+        shred_file($f);
+    }
+}
+
+/**
+ * The cached XSTS token for an RP, or null. A slot is honoured
+ * only while BOTH its recorded expiry and the token's own
+ * NotAfter are comfortably future AND it is bound to the current
+ * Sisu session — a poisoned slot (wrong/missing uhs, lying
+ * expiresAt) reads as a miss and is reminted over.
+ */
+function xsts_cache_load(string $uid, string $relyingParty, $sisu, bool $requireUhs): ?array
+{
+    $cached = load_json_file(
+        user_cache_path($uid, xsts_cache_slot($relyingParty)),
+        user_wrap_key($uid));
+    if ($cached === null || ($cached['expiresAt'] ?? 0) <= time() + 60
+        || !xsts_usable_for_sisu($cached['xsts'] ?? null, $sisu, $requireUhs)) {
+        return null;
+    }
+    $notAfter = strtotime((string) $cached['xsts']['NotAfter']);
+    if ($notAfter === false || $notAfter <= time() + 60) {
+        return null;
+    }
+    return $cached['xsts'];
+}
+
+function xsts_cache_save(string $uid, string $relyingParty, array $xsts): void
+{
+    $exp = strtotime((string) ($xsts['NotAfter'] ?? ''));
+    save_json_file(user_cache_path($uid, xsts_cache_slot($relyingParty)), [
+        'xsts' => $xsts,
+        'expiresAt' => $exp !== false ? $exp : time() + 300,
+    ], user_wrap_key($uid));
+}
+
+/**
+ * Mint an XSTS token for an RP with dead-Sisu recovery, updating
+ * $vault in place when the chain had to be force-refreshed.
+ * Shared by plan (mp RP), the xbox proxy (web RP) and the GSSV
+ * mint (gssv RP): the failure class is identical at all three.
+ * Cached RPs check the slot first; a slot that fails the
+ * identity/expiry checks is invalidated before reminting so it
+ * cannot be re-read by a concurrent request.
+ */
+function mint_xsts_recovering(string $uid, array &$vault, string $relyingParty, bool $useCache, bool $requireUhs): array
+{
+    keeper_diag_note('rp', $relyingParty);
+    if ($useCache) {
+        $cached = xsts_cache_load($uid, $relyingParty, $vault['sisuToken'] ?? null, $requireUhs);
+        if ($cached !== null) {
+            keeper_diag_note('xstsCache', 'hit');
+            return $cached;
+        }
+        keeper_diag_note('xstsCache', 'miss');
+        xsts_cache_invalidate($uid, $relyingParty);
+    } else {
+        keeper_diag_note('xstsCache', 'bypass');
+    }
+    $mintCount = 0;
+    [$xsts, $status] = xsts_recovery_attempt(
+        function () use (&$vault, $relyingParty, &$mintCount): array {
+            $mintCount++;
+            [$token, $st] = ms_xsts_try($vault['sisuToken'], $relyingParty);
+            keeper_diag_note('mintStatus', $st);
+            keeper_diag_note('mintAttempts', $mintCount);
+            if ($token !== null) {
+                keeper_diag_note('mintUhs', token_uhs($token) !== null ? 'present' : 'missing');
+            }
+            return [$token, $st];
+        },
+        function (array $token) use (&$vault, $requireUhs): bool {
+            $ok = xsts_usable_for_sisu($token, $vault['sisuToken'] ?? null, $requireUhs);
+            keeper_diag_note('uhsMatch', $ok ? 'yes' : 'no');
+            return $ok;
+        },
+        function () use ($uid, &$vault): void {
+            keeper_diag_note('chainRefreshed', true);
+            $vault = vault_force_refresh($uid, $vault);
+        }
+    );
+    if ($xsts === null) {
+        if ($status === 0) {
+            fail_with_diag('upstream_unreachable', 502, 'http');
+        }
+        fail_with_diag('invalid_upstream_response', 502, 'validate_XstsToken');
+    }
+    if ($useCache) {
+        xsts_cache_save($uid, $relyingParty, $xsts);
+    }
+    return $xsts;
 }
 
 /** XSTS mint with per-account cache (app caches web/mp tokens in
  * memory; keeper previously minted fresh on EVERY xbox proxy call
  * — ~24 mints per catalogue load through shared PHP workers,
  * starving plan/catalogue calls, owner live 2026-12-17). */
-function ms_xsts_cached(string $uid, array $vault, string $relyingParty): array
+function ms_xsts_cached(string $uid, array &$vault, string $relyingParty): array
 {
-    $slot = 'xsts_' . substr(hash('sha256', $relyingParty), 0, 12) . '.enc';
-    $cached = load_json_file(user_cache_path($uid, $slot), user_wrap_key($uid));
-    if ($cached !== null && ($cached['expiresAt'] ?? 0) > time() + 60
-        && is_jwt_part($cached['xsts'] ?? null)) {
-        return $cached['xsts'];
-    }
-    $xsts = ms_xsts($vault['sisuToken'], $relyingParty);
-    $exp = strtotime((string) ($xsts['NotAfter'] ?? ''));
-    save_json_file(user_cache_path($uid, $slot), [
-        'xsts' => $xsts,
-        'expiresAt' => $exp !== false ? $exp : time() + 300,
-    ], user_wrap_key($uid));
-    return $xsts;
+    return mint_xsts_recovering($uid, $vault, $relyingParty, true, true);
 }
 
 function xbl_auth_header(array $xsts): string
@@ -1019,12 +1283,15 @@ function sisu_is_fresh($sisu): bool
     return true;
 }
 
-/** Ensure the account's Sisu token is fresh; refresh the chain if not. */
-function vault_fresh_sisu(string $uid, array $vault): array
+/**
+ * Run the full chain refresh (refresh token -> device -> Sisu)
+ * regardless of NotAfter. Caller MUST hold the account lock
+ * (review H-2): the refresh token rotates, and two racing
+ * refreshes can persist a dead token.
+ */
+function vault_chain_refresh(string $uid, array $vault): array
 {
-    if (sisu_is_fresh($vault['sisuToken'] ?? null)) {
-        return $vault;
-    }
+    keeper_diag_note('chainStage', 'refresh_token');
     $user = ms_refresh_user_token($vault['refreshToken']);
     // Review M-1 (A-12 discipline, as the app implements it): a
     // rotated refresh token is persisted IMMEDIATELY — before the
@@ -1034,15 +1301,57 @@ function vault_fresh_sisu(string $uid, array $vault): array
         $vault['refreshToken'] = $user['refresh_token'];
         vault_save($uid, $vault);
     }
+    keeper_diag_note('chainStage', 'device_token');
     $device = ms_device_token();
+    keeper_diag_note('chainStage', 'sisu_authorize');
     $vault['sisuToken'] = ms_sisu_authorize(
         $user['access_token'],
         $device,
         $vault['sisuSessionId'] ?? null
     );
     vault_save($uid, $vault);
+    // Every cached XSTS token was derived from the old Sisu
+    // session; none of them may outlive it.
+    xsts_caches_invalidate_all($uid);
+    keeper_diag_note('chainStage', 'done');
     klog('auth', 'chain_refreshed');
     return $vault;
+}
+
+/** Ensure the account's Sisu token is fresh; refresh the chain if not. */
+function vault_fresh_sisu(string $uid, array $vault): array
+{
+    if (sisu_is_fresh($vault['sisuToken'] ?? null)) {
+        return $vault;
+    }
+    return vault_chain_refresh($uid, $vault);
+}
+
+/**
+ * Force one chain refresh after a mint proved the stored Sisu
+ * session dead-but-unexpired. Serialised under the account lock
+ * with the vault re-loaded inside it: if a concurrent request
+ * already refreshed (or the account re-signed in) since the
+ * caller's snapshot, its fresh Sisu is adopted WITHOUT rotating
+ * the refresh token again; otherwise the refresh runs from the
+ * newest stored vault, never the stale snapshot.
+ */
+function vault_force_refresh(string $uid, array $snapshot): array
+{
+    return with_user_lock($uid, function () use ($uid, $snapshot): array {
+        $vault = vault_load($uid);
+        if ($vault === null || empty($vault['refreshToken'])) {
+            fail('not_signed_in', 401, 'session');
+        }
+        $snapshotToken = $snapshot['sisuToken']['UserToken']['Token'] ?? null;
+        $currentToken = $vault['sisuToken']['UserToken']['Token'] ?? null;
+        if ($currentToken !== null && $currentToken !== $snapshotToken
+            && sisu_is_fresh($vault['sisuToken'] ?? null)) {
+            xsts_caches_invalidate_all($uid);
+            return $vault;
+        }
+        return vault_chain_refresh($uid, $vault);
+    });
 }
 
 function require_vault(string $uid): array
@@ -1502,6 +1811,10 @@ function complete_signin(string $refreshToken, array $sisu, ?string $sisuSession
                 ? $existing['generation'] : bin2hex(random_bytes(16)),
             'xuid'          => $xuid,
         ]);
+        // The vault (and its Sisu session) was just replaced:
+        // XSTS tokens derived from the previous session must not
+        // be served to the new one.
+        xsts_caches_invalidate_all($uid);
         session_start_new($uid);
     });
     return $uid;
@@ -1665,6 +1978,42 @@ function make_correlation_vector(): string
     return substr(base64_encode(random_bytes(16)), 0, 22) . '.1';
 }
 
+/**
+ * The frozen emerald attempt bodies, byte-identical to the app
+ * (src/web/index.ts + PLAN_PRODUCTS in src/subscription/plan.ts):
+ * A {ProductIds:[six ids]}, B {productSkuIds:[{productId,skuId?}]}
+ * with only Ultimate's known skuId '0004'.
+ */
+function plan_attempt_bodies(): array
+{
+    $skuIds = [
+        ['productId' => 'CFQ7TTC0KHS0', 'skuId' => '0004'],
+        ['productId' => 'CFQ7TTC0P85B'],
+        ['productId' => 'CFQ7TTC0KGQ8'],
+        ['productId' => 'CFQ7TTC0K6L8'],
+        ['productId' => 'CFQ7TTC0K5DJ'],
+        ['productId' => 'CFQ7TTC10QFD'],
+    ];
+    return [
+        ['A', json_encode(['ProductIds' => PLAN_PRODUCT_IDS])],
+        ['B', json_encode(['productSkuIds' => $skuIds])],
+    ];
+}
+
+/**
+ * May this emerald response be cached/served as a plan result?
+ * Only a 200 carrying the entitlements/recurrences wrapper the
+ * parser consumes. Failures are NEVER cached (app parity,
+ * planCache.ts) — and a cached entry that no longer meets this
+ * bar is poison, not a result: it must not be served on every
+ * tap-retry for an hour.
+ */
+function plan_response_cacheable(int $status, $data): bool
+{
+    return $status === 200 && is_array($data)
+        && (isset($data['entitlements']) || isset($data['recurrences']));
+}
+
 function action_plan(): void
 {
     $uid = require_session();
@@ -1675,8 +2024,18 @@ function action_plan(): void
     // (owner live 2026-12-17).
     $cached = load_json_file(user_cache_path($uid, 'plan.enc'), user_wrap_key($uid));
     if ($cached !== null && ($cached['expiresAt'] ?? 0) > time()
-        && isset($cached['raw']) && is_array($cached['raw'])) {
+        && plan_response_cacheable(200, $cached['raw'] ?? null)) {
+        keeper_diag_note('planCache', 'hit');
+        header('X-Keeper-Plan-Source: cache');
         json_out($cached['raw']);
+    }
+    if ($cached !== null && ($cached['expiresAt'] ?? 0) > time()) {
+        // Unexpired but unusable shape: poisoned cache. Drop it
+        // and check live instead of serving it until expiry.
+        keeper_diag_note('planCache', 'invalid');
+        shred_file(user_cache_path($uid, 'plan.enc'));
+    } else {
+        keeper_diag_note('planCache', 'miss');
     }
     $vault = require_vault($uid);
     $mp = ms_xsts_cached($uid, $vault, 'http://mp.microsoft.com/');
@@ -1684,40 +2043,52 @@ function action_plan(): void
     // {productSkuIds} when A is refused 4xx (not 429) or returns
     // unparseable; 5xx/429 stops. Same frozen emerald recipe:
     // URL+locale, mp-RP token, exactly four headers.
-    $skuIds = [
-        ['productId' => 'CFQ7TTC0KHS0', 'skuId' => '0004'],
-        ['productId' => 'CFQ7TTC0P85B'],
-        ['productId' => 'CFQ7TTC0KGQ8'],
-        ['productId' => 'CFQ7TTC0K6L8'],
-        ['productId' => 'CFQ7TTC0K5DJ'],
-        ['productId' => 'CFQ7TTC10QFD'],
-    ];
-    $attempts = [
-        ['A', json_encode(['ProductIds' => PLAN_PRODUCT_IDS])],
-        ['B', json_encode(['productSkuIds' => $skuIds])],
-    ];
+    //
+    // Keeper addition (owner live 2026-12-17, catalogue fresh but
+    // plan dead every tap): an emerald 401/403 means the mp token
+    // itself was refused — a cached slot can be stale/poisoned in
+    // ways expiry cannot see. Invalidate that RP slot, remint
+    // (with dead-Sisu chain recovery inside the mint), and retry
+    // attempt A exactly once before the normal A/B flow resumes.
     $cv = make_correlation_vector();
-    foreach ($attempts as [$variant, $body]) {
+    $attemptLog = [];
+    $queue = plan_attempt_bodies();
+    $tokenRetried = false;
+    while ($queue !== []) {
+        [$variant, $body] = array_shift($queue);
         [$status, , $data] = http_json('POST',
             'https://emerald.xboxservices.com/xboxcomfd/entitlements/bulk?locale=en-US', [
                 'Authorization'    => xbl_auth_header($mp),
                 'Content-Type'     => 'application/json',
                 'x-ms-api-version' => '1.0',
                 'ms-cv'            => $cv,
-            ], $body);
+            ], $body, true);
         klog('plan', 'attempt_' . $variant . '_status_' . $status);
-        if ($status === 200 && $data !== null
-            && (isset($data['entitlements']) || isset($data['recurrences']))) {
+        $attemptLog[] = ['variant' => $variant, 'status' => $status];
+        if (plan_response_cacheable($status, $data)) {
             save_json_file(user_cache_path($uid, 'plan.enc'), [
                 'raw' => $data, 'expiresAt' => time() + 3600,
             ], user_wrap_key($uid));
+            header('X-Keeper-Plan-Source: live');
             json_out($data);
+        }
+        if (($status === 401 || $status === 403) && !$tokenRetried) {
+            $tokenRetried = true;
+            keeper_diag_note('emeraldTokenRetry', true);
+            klog('plan', 'emerald_auth_refused_remint');
+            xsts_cache_invalidate($uid, 'http://mp.microsoft.com/');
+            $mp = mint_xsts_recovering($uid, $vault, 'http://mp.microsoft.com/', true, true);
+            $queue = plan_attempt_bodies();
+            continue;
         }
         if ($status === 429 || $status >= 500 || $status === 0) {
             break;
         }
     }
-    fail('plan_check_failed', 502, 'plan');
+    // Codes-only detail for the signed-in browser: attempt
+    // variants/statuses plus mint/cache diagnostics. No token
+    // material, no upstream body.
+    fail_with_diag('plan_check_failed', 502, 'plan', ['attempts' => $attemptLog]);
 }
 function action_xbox(): void
 {
@@ -1833,7 +2204,7 @@ function action_gssv(): void
 }
 
 /** Mint (and briefly cache in the session record) a GSSV streaming token. */
-function gssv_token(string $uid, array $vault, string $offering, array $input): string
+function gssv_token(string $uid, array &$vault, string $offering, array $input): string
 {
     // The streaming token is account material: cached per account,
     // encrypted under that account's wrap key.
@@ -1846,7 +2217,7 @@ function gssv_token(string $uid, array $vault, string $offering, array $input): 
         && ($cached['forceRegionIp'] ?? '') === $wantIp) {
         return $cached['gsToken'];
     }
-    $xsts = ms_xsts($vault['sisuToken'], 'http://gssv.xboxlive.com/');
+    $xsts = mint_xsts_recovering($uid, $vault, 'http://gssv.xboxlive.com/', false, false);
     $headers = [
         'Content-Type'  => 'application/json',
         'Cache-Control' => 'no-store, must-revalidate, no-cache',

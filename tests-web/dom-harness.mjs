@@ -13,13 +13,18 @@
  * Usage: node dom-harness.mjs <baseUrl> <mode>
  *   mode: signedin | signedout | snapshot | streamready | streamfailed
  *         | snapshotnocatalog | auxpartial | snapshotquality
- *         | snapshotgrow
+ *         | snapshotgrow | planretry | snapshotmru
  *   (streamready/streamfailed need a stub run with the matching
  *   STUB_STATE_MODE; snapshotnocatalog needs STUB_SLOW_CATALOG;
  *   auxpartial needs STUB_FAIL_CHUNK_ONCE=1 and STUB_FAIL_SIGL set
  *   to the Most-popular gallery id; snapshotquality needs
  *   STUB_BIG_CATALOG=1 and STUB_FAIL_CHUNK_CONTAINING=9GEN0000250;
- *   snapshotgrow needs STUB_BIG_CATALOG=1)
+ *   snapshotgrow needs STUB_BIG_CATALOG=1; planretry needs
+ *   STUB_FAIL_PLAN_TIMES=4 so the boot series exhausts to unknown,
+ *   then drives tap-to-retry on the Home pill and both banner
+ *   slots via /__plan_control; snapshotmru needs STUB_BIG_CATALOG=1
+ *   and STUB_FAIL_CHUNK_CONTAINING=9GEN0000250, seeding a pre-v2
+ *   snapshot whose recentIds order is stale/wrong)
  */
 import pkg from '/tmp/domtest/node_modules/jsdom/lib/api.js';
 const { JSDOM, requestInterceptor } = pkg;
@@ -83,7 +88,8 @@ const dom = new JSDOM(html, {
     window.HTMLDialogElement.prototype.close = function () { this.open = false; };
     window.open = () => null;
     if (mode === 'snapshot' || mode === 'snapshotnocatalog' || mode === 'auxpartial'
-      || mode === 'snapshotquality' || mode === 'snapshotgrow') {
+      || mode === 'snapshotquality' || mode === 'snapshotgrow'
+      || mode === 'snapshotmru') {
       const snap = {
         owner: 'StubGamer',
         profile: { gamertag: 'StubGamer', displayName: 'Stub Gamer', gamerscore: '12345', pic: '' },
@@ -147,6 +153,32 @@ const dom = new JSDOM(html, {
           };
         }
       }
+      if (mode === 'snapshotmru') {
+        // Pre-v2 snapshot (no schemaVersion — the owner's phone):
+        // titles + other sections are good, but recentIds carries
+        // the stale spliced order (Racing first, Retro demoted,
+        // an extra Space Saga) while the stub's fresh MRU is
+        // [Retro, marker, Racing]. The refresh is partial (marker
+        // chunk fails twice), the exact case that used to keep
+        // the painted MRU whole. Only recentIds may be discarded;
+        // titles/popular counts must stand.
+        const marker = '9GEN0000250';
+        snap.catalogData = {
+          titles: [
+            { productId: '9NBLGGH4V7JJ', ProductTitle: 'Stub Racing', PublisherName: 'Stub Softworks',
+              Categories: ['Racing'], details: { productId: '9NBLGGH4V7JJ', hasEntitlement: true, programs: ['GP'] } },
+            { productId: '9P1234567890', ProductTitle: 'Stub Space Saga', PublisherName: 'Stub Softworks',
+              Categories: ['Adventure'], details: { productId: '9P1234567890', hasEntitlement: false, programs: ['BYOG'] } },
+            { productId: '9W1234567891', ProductTitle: 'Stub Retro Classics', PublisherName: 'Stub Softworks',
+              Categories: ['Classics'], details: { productId: '9W1234567891', isFreeInStore: true, programs: [] } },
+            { productId: marker, ProductTitle: 'Stub Generated 250', PublisherName: 'Stub Softworks',
+              Categories: ['Adventure'], details: { productId: marker, hasEntitlement: false, programs: [] } },
+          ],
+          sections: { popular: ['9NBLGGH4V7JJ', marker, '9W1234567891'],
+            leaving: [], mkb: [], touch: [], newIds: [],
+            recentIds: ['9NBLGGH4V7JJ', '9P1234567890', '9W1234567891', marker] },
+        };
+      }
       // snapshotnocatalog: profile/consoles only, NO catalogData —
       // the owner's phone state (catalog had never loaded there).
       window.localStorage.setItem('xs.snapshot.v1', JSON.stringify(snap));
@@ -206,6 +238,16 @@ if (mode === 'signedin') {
   if (process.env.EXPECT_PLAN === 'unknown') {
     await waitFor(() => allText().includes("Couldn't check"), 'grey unknown banner with tap-to-retry');
     ok(!!doc.querySelector('#bannerSlotXcloud .plan-banner.unknown'), 'unknown banner in Xcloud slot');
+    // The Home pill mirrors the resolved unknown state: once the
+    // banner settles on "Couldn't check", the pill must not stay
+    // stuck on "Checking…" — and it is a tap-to-retry button.
+    const unknownPill = doc.querySelector('.home-plan-pill');
+    ok(!!unknownPill && unknownPill.textContent.includes("Couldn't check")
+      && !unknownPill.textContent.includes('Checking'),
+      'Home pill mirrors unknown (Couldn\'t check, not stuck Checking…), got '
+        + (unknownPill ? unknownPill.textContent : 'none'));
+    ok(!!unknownPill && unknownPill.tagName === 'BUTTON',
+      'Home unknown pill is a tap-to-retry button');
   } else if (process.env.EXPECT_PLAN === 'active') {
     await waitFor(() => text('.home-plan-pill').includes('Ultimate'),
       'Home plan pill shows the active plan');
@@ -615,6 +657,155 @@ if (mode === 'signedin') {
   ok(selects.includes('true'), 'boolean select present (show performance default on)');
   ok(!allText().includes('kept on this device only'), 'removed settings note stays removed');
   ok(!allText().includes('Sign-in happens on Microsoft'), 'removed sign-in paragraph stays removed');
+}
+
+if (mode === 'planretry') {
+  // Tap-to-retry (owner-hit live 2026-12-17): boot plan series
+  // exhausts to unknown (stub STUB_FAIL_PLAN_TIMES=4); every tap
+  // target — Home pill, Xcloud banner, Settings banner — must
+  // visibly act at once (Loading/Checking, synchronously with the
+  // click, before the delayed stub responds), must put new plan
+  // requests on the stub log, must survive the re-render cycles
+  // each series causes, and must recover once the stub stops
+  // failing. Exhaustion must settle back on "Couldn't check" on
+  // banner AND pill (never a pill stuck on "Checking…").
+  const planCount = async () =>
+    (await getRequests()).filter(r => r.action === 'plan').length;
+  const planControl = (body) => fetch(base + '__plan_control', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  const bannerText = (slot) => text(slot + ' .plan-banner');
+  const pillText = () => text('.home-plan-pill');
+  const waitExhausted = (name) => waitFor(
+    () => bannerText('#bannerSlotXcloud').includes("Couldn't check")
+      && bannerText('#bannerSlotSettings').includes("Couldn't check"),
+    name, 30000);
+
+  await waitExhausted('boot plan series exhausts to unknown banner');
+  ok(bannerText('#bannerSlotXcloud').includes('Tap to retry'),
+    'unknown banner offers tap to retry after exhaustion');
+  ok(pillText().includes("Couldn't check") && !pillText().includes('Checking'),
+    'Home pill mirrors unknown after exhaustion (not stuck Checking…), got ' + pillText());
+  const pill0 = doc.querySelector('.home-plan-pill');
+  ok(!!pill0 && pill0.tagName === 'BUTTON', 'Home unknown pill is a button');
+  ok((await planCount()) === 4, 'boot series made exactly 4 plan requests');
+
+  // Keep failing, with a slow response, so immediate feedback is
+  // distinguishable from feedback after the first attempt settles.
+  await planControl({ failures: 100, delayMs: 300 });
+
+  // 1. Home pill tap (not in flight): fresh series, instant state.
+  let before = await planCount();
+  doc.querySelector('.home-plan-pill').click();
+  ok(pillText().includes('Checking') && !pillText().includes("Couldn't check"),
+    'pill tap shows Checking immediately, got ' + pillText());
+  ok(bannerText('#bannerSlotXcloud').includes('Loading'),
+    'pill tap shows banner Loading immediately');
+  await waitForAsync(async () => (await planCount()) > before,
+    'pill tap puts a new plan request on the stub', 6000);
+  const loadingNode = doc.querySelector('#bannerSlotXcloud .plan-banner');
+  await sleep(800); // first attempt fails -> re-render cycle
+  ok(doc.querySelector('#bannerSlotXcloud .plan-banner') === loadingNode,
+    'unchanged Loading banner node is not replaced mid-series (mid-tap safe)');
+  await waitExhausted('pill-tap series exhausts back to Couldn\'t check');
+  ok(pillText().includes("Couldn't check"),
+    'pill settles back to Couldn\'t check after pill-tap exhaustion');
+
+  // 2. Entering Xcloud auto-rechecks: Loading at once, and a tap
+  // during that in-flight series is not swallowed silently.
+  nav('xcloud');
+  ok(bannerText('#bannerSlotXcloud').includes('Loading'),
+    'entering Xcloud shows Loading immediately (auto-recheck visible)');
+  doc.querySelector('#bannerSlotXcloud .plan-banner').click();
+  ok(bannerText('#bannerSlotXcloud').includes('Loading'),
+    'tap during in-flight check keeps Loading visible (not swallowed)');
+  await waitExhausted('auto-recheck series exhausts back to Couldn\'t check');
+
+  // 3. Xcloud banner tap (not in flight, after many re-renders).
+  before = await planCount();
+  doc.querySelector('#bannerSlotXcloud .plan-banner').click();
+  ok(bannerText('#bannerSlotXcloud').includes('Loading'),
+    'Xcloud banner tap shows Loading immediately');
+  ok(pillText().includes('Checking'),
+    'Xcloud banner tap shows pill Checking immediately');
+  await waitForAsync(async () => (await planCount()) > before,
+    'Xcloud banner tap puts a new plan request on the stub', 6000);
+  await waitExhausted('Xcloud-tap series exhausts back to Couldn\'t check');
+
+  // 4. Settings banner tap, then the stub stops failing: the
+  // same tap series must recover the banner and the pill.
+  nav('settings');
+  ok(bannerText('#bannerSlotSettings').includes('Loading'),
+    'entering Settings shows Loading immediately (auto-recheck visible)');
+  await waitExhausted('Settings auto-recheck exhausts back to Couldn\'t check');
+  before = await planCount();
+  doc.querySelector('#bannerSlotSettings .plan-banner').click();
+  ok(bannerText('#bannerSlotSettings').includes('Loading'),
+    'Settings banner tap shows Loading immediately');
+  await waitForAsync(async () => (await planCount()) > before,
+    'Settings banner tap puts a new plan request on the stub', 6000);
+  await planControl({ failures: 0, delayMs: 0 });
+  await waitFor(() => bannerText('#bannerSlotSettings').includes('No active Game Pass plan'),
+    'banner recovers once the stub stops failing', 15000);
+  ok(bannerText('#bannerSlotXcloud').includes('No active Game Pass plan'),
+    'Xcloud banner recovers too');
+  ok(pillText().includes('No active plan'),
+    'Home pill recovers to No active plan, got ' + pillText());
+}
+
+if (mode === 'snapshotmru') {
+  // Stale persisted MRU (owner's phone): pre-v2 snapshot with the
+  // wrong recentIds order + a partial refresh (marker chunk
+  // fails twice). Jump back in must land in the stub's fresh MRU
+  // order [Retro, marker, Racing] — not the painted order kept
+  // whole — while titles and other section counts stand.
+  const section = (title) => [...doc.querySelectorAll('.cloud-section')]
+    .find(s => { const t = s.querySelector('.section-title'); return t && t.textContent === title; });
+  const count = (title) => {
+    const s = section(title);
+    const c = s && s.querySelector('.section-count');
+    return c ? c.textContent : '';
+  };
+  const tileOrder = (sec) => sec
+    ? [...sec.querySelectorAll('.game-tile .name')].map(n => n.textContent) : [];
+  nav('xcloud');
+  await waitForAsync(async () => {
+    const reqs = await getRequests();
+    const markerPosts = reqs.filter(r => r.action === 'xbox' && r.path
+      && r.path.startsWith('/v3/products') && r.body
+      && Array.isArray(r.body.Products) && r.body.Products.includes('9GEN0000250'));
+    return markerPosts.length >= 2;
+  }, 'partial refresh ran (marker chunk attempted twice)');
+  await sleep(700);
+  const jump = section('Jump back in');
+  ok(JSON.stringify(tileOrder(jump)) === JSON.stringify(
+    ['Stub Retro Classics', 'Stub Generated 250', 'Stub Racing']),
+    'Jump back in order is the fresh MRU order, got ' + tileOrder(jump).join(' | '));
+  ok(count('Jump back in') === '(3)',
+    'Jump back in count is the fresh MRU count, got ' + count('Jump back in'));
+  ok(count('Most popular') === '(3)',
+    'Most popular count kept (titles/counts stand), got ' + count('Most popular'));
+  ok(count('All games') === '(202)',
+    'All games is fresh-partial union painted (202), got ' + count('All games'));
+  nav('home');
+  await sleep(300);
+  ok(text('.home-hero-title').includes('Stub Retro Classics'),
+    'Home hero is the fresh MRU first game, got ' + text('.home-hero-title'));
+  const homeJump = [...doc.querySelectorAll('.home-section')]
+    .find(sec => sec.querySelector('.home-section-head h2').textContent === 'Jump back in');
+  ok(JSON.stringify(tileOrder(homeJump)) === JSON.stringify(
+    ['Stub Retro Classics', 'Stub Generated 250', 'Stub Racing']),
+    'Home Jump back in order is the fresh MRU order, got ' + tileOrder(homeJump).join(' | '));
+  const snap = JSON.parse(window.localStorage.getItem('xs.snapshot.v1'));
+  ok(snap.schemaVersion === 2,
+    'persisted snapshot carries schemaVersion 2, got ' + snap.schemaVersion);
+  ok(JSON.stringify(snap.catalogData.sections.recentIds) === JSON.stringify(
+    ['9W1234567891', '9GEN0000250', '9NBLGGH4V7JJ']),
+    'persisted recentIds is the fresh MRU order, got '
+      + JSON.stringify(snap.catalogData.sections.recentIds));
+  ok(snap.catalogData.titles.length === 202,
+    'persisted snapshot titles kept/grown (202), got ' + snap.catalogData.titles.length);
 }
 
 if (mode === 'signedout') {

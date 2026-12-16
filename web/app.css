@@ -803,9 +803,22 @@ html[data-theme="light"] dialog::before { background: #c9d8c9; }
 
 /* Full-site parity pass 2026-12-17 */
 .plan-banner.unknown { background: var(--panel); border: 1px solid var(--line);
-  color: var(--text); width: 100%; text-align: left; cursor: pointer; font: inherit; }
+  color: var(--text); width: 100%; text-align: left; cursor: pointer; font: inherit;
+  touch-action: manipulation; }
 .plan-banner.unknown .plan-title::before { background: var(--amber);
   box-shadow: 0 0 0 5px rgba(255,185,0,.16); }
+/* Unknown plan pill is a tap-to-retry button (same pill look);
+   while a check is in flight its dot pulses so the tap visibly
+   acted even before the banner label is seen. */
+button.home-plan-pill.plan-unknown { cursor: pointer; touch-action: manipulation; }
+.home-plan-pill.plan-loading .home-pill-dot,
+.plan-banner.plan-loading .plan-title::before {
+  animation: plan-check-pulse 1s ease-in-out infinite; }
+@keyframes plan-check-pulse { 50% { opacity: .35; } }
+@media (prefers-reduced-motion: reduce) {
+  .home-plan-pill.plan-loading .home-pill-dot,
+  .plan-banner.plan-loading .plan-title::before { animation: none; }
+}
 .welcome-card { background: var(--panel); border: 1px solid var(--line);
   border-radius: 26px; padding: 28px 22px; margin-top: 18px; display: grid; gap: 14px; }
 .home-fine { color: var(--faint); font-size: 12.5px; margin: 0; }

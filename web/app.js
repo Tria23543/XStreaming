@@ -21,6 +21,17 @@ import { parseSubscriptionPlan } from './lib/plan.js';
 const KEEPER = window.XS_KEEPER || './api/passkeeper.php';
 const SETTINGS_KEY = 'xs.settings.v1';
 const SNAPSHOT_KEY = 'xs.snapshot.v1';
+/* Snapshot schema version. v2 (2026-12-17): pre-v2 snapshots may
+ * carry a spliced/stale MRU order in catalogData.sections.recentIds
+ * (painted ids appended behind fresh ones by the old partial-
+ * catalog guard, then persisted), which kept the wrong game first
+ * in Jump back in across opens. A snapshot without the current
+ * version therefore has ONLY its recentIds discarded on load —
+ * titles and every other section (and their counts) are kept, so
+ * instant-open and counts-never-shrink are unchanged — and the
+ * fresh MRU from the next catalogue refresh lands in its true
+ * order. Every save stamps the current version. */
+const SNAPSHOT_SCHEMA = 2;
 const LAYOUTS_KEY = 'xs.vgamepad.v1';
 
 /* ------------------------------------------------------------------ */
@@ -224,12 +235,21 @@ function validateLayout(saved) {
 function loadSnapshot() {
   try {
     const raw = localStorage.getItem(SNAPSHOT_KEY);
-    return raw ? JSON.parse(raw) : null;
+    const snap = raw ? JSON.parse(raw) : null;
+    if (snap && snap.schemaVersion !== SNAPSHOT_SCHEMA
+      && snap.catalogData && snap.catalogData.sections) {
+      // Pre-v2 snapshot: its MRU order cannot be trusted (see
+      // SNAPSHOT_SCHEMA). Drop recentIds only; titles and the
+      // other sections stand exactly as saved.
+      snap.catalogData = { ...snap.catalogData,
+        sections: { ...snap.catalogData.sections, recentIds: [] } };
+    }
+    return snap;
   } catch (e) { return null; }
 }
 function saveSnapshot(patch) {
   const cur = loadSnapshot() || {};
-  const next = { ...cur, ...patch, savedAt: Date.now() };
+  const next = { ...cur, ...patch, schemaVersion: SNAPSHOT_SCHEMA, savedAt: Date.now() };
   if (xuid) next.ownerXuid = xuid;
   try { localStorage.setItem(SNAPSHOT_KEY, JSON.stringify(next)); } catch (e) {}
   return next;
@@ -464,7 +484,19 @@ async function refreshProfileAndConsoles() {
 let planResult = { kind: 'unknown' };
 let planInFlight = null;
 async function refreshPlan() {
-  if (planInFlight) return planInFlight;
+  if (planInFlight) {
+    // A check is already running (boot, or the showView auto-
+    // recheck on entering Xcloud/Settings/Home): a tap during it
+    // must still visibly act. Repaint so the banner/pill show the
+    // Loading state of the check that is already on its way,
+    // instead of leaving "Couldn't check • Tap to retry" standing
+    // while the tap is swallowed by this guard — the owner-hit
+    // "tapping does nothing" (2026-12-17). The running series
+    // (attempt + backoff retries) is the fresh check; no duplicate
+    // series is started.
+    renderBanners();
+    return planInFlight;
+  }
   planInFlight = (async () => {
     // One failed plan check must not hide the banner for the whole
     // session (owner-hit live 2026-12-17: banner gone after the
@@ -495,17 +527,33 @@ async function refreshPlan() {
       }
     }
   })();
+  // Paint the Loading state NOW, synchronously with the tap (or
+  // the auto-recheck) that started this series — not after the
+  // first attempt settles. A slow keeper/upstream otherwise left
+  // "Couldn't check • Tap to retry" standing for the whole first
+  // attempt, so the tap looked dead even though a check was
+  // running; exhaustion likewise repaints "Couldn't check" in the
+  // finally below, so a failed retry is visibly finished, not
+  // silently unchanged.
+  renderBanners();
   try { await planInFlight; } finally { planInFlight = null; renderBanners(); }
 }
 function bannerNode() {
   if (planResult.kind === 'unknown') {
     // App parity: grey banner, tap to retry (never invisible).
+    // The click itself is handled by the delegated listener below,
+    // not a per-node listener: renderBanners/renderHome replace
+    // these nodes on every repaint, and a tap must survive that.
     if (!signedIn) return null;
-    const box = el('button', 'plan-banner unknown');
+    const loading = !!planInFlight;
+    const box = el('button', 'plan-banner unknown' + (loading ? ' plan-loading' : ''));
     box.type = 'button';
+    box.setAttribute('aria-busy', loading ? 'true' : 'false');
+    box.setAttribute('aria-label', loading
+      ? 'Game Pass plan, checking' : "Game Pass plan, couldn't check, tap to retry");
     box.appendChild(el('div', 'plan-title', 'Game Pass plan'));
-    box.appendChild(el('div', 'plan-sub', planInFlight ? 'Loading...' : "Couldn't check • Tap to retry"));
-    box.addEventListener('click', () => refreshPlan());
+    box.appendChild(el('div', 'plan-sub', loading ? 'Loading...' : "Couldn't check • Tap to retry"));
+    box.dataset.planSig = 'unknown|' + (loading ? 'loading' : 'retry');
     return box;
   }
   const box = el('div', 'plan-banner ' + (planResult.kind === 'active' ? 'active' : 'none'));
@@ -524,20 +572,45 @@ function bannerNode() {
     box.appendChild(el('div', 'plan-sub',
       'Not subscribed' + (planResult.lastPlanName ? ' • Last plan: ' + planResult.lastPlanName : '')));
   }
+  box.dataset.planSig = planResult.kind + '|' + box.textContent;
   return box;
 }
 function renderBanners() {
   for (const slotId of ['#bannerSlotXcloud', '#bannerSlotSettings']) {
     const slot = $(slotId);
     if (!slot) continue;
-    slot.innerHTML = '';
     const node = bannerNode();
+    const existing = slot.firstElementChild;
+    // Idempotent repaint: an unchanged banner node is left in
+    // place instead of being replaced under the user's finger.
+    // renderBanners runs on every view entry, every plan attempt
+    // and every retry exhaustion; replacing the button mid-tap
+    // (touchstart on the old node, click retargeted/lost) is one
+    // way a tap on "Tap to retry" did nothing. Only a real state
+    // change (retry <-> Loading <-> known plan) swaps the node.
+    if (node && existing && existing.dataset.planSig === node.dataset.planSig) continue;
+    slot.innerHTML = '';
     if (node) slot.appendChild(node);
   }
   // The Home plan pill reads the same planResult (banner states
   // and placement on Xcloud/Settings are unchanged).
   renderHome();
 }
+/* Tap-to-retry, delegated once on the document: the unknown
+ * banner (both slots) and the Home plan pill are recreated by
+ * innerHTML re-renders (renderBanners, renderHome on every
+ * catalogue/profile/plan landing), so per-node listeners die with
+ * each repaint and a node swapped between touchstart and click
+ * loses the tap entirely. Delegation on the static document
+ * survives every re-render; refreshPlan itself shows Loading
+ * immediately and always starts a fresh series when none is in
+ * flight. */
+document.addEventListener('click', (event) => {
+  const target = event.target && event.target.closest
+    ? event.target.closest('.plan-banner.unknown, .home-plan-pill.plan-unknown')
+    : null;
+  if (target) refreshPlan();
+});
 
 /* ------------------------------------------------------------------ */
 /* Home view — the approved mock's first tab (2026-12-16): greeting,  */
@@ -608,8 +681,20 @@ function renderHome() {
     'Pick up right where you left off — cloud or your own console.'));
 
   // Status pills: plan (the plan-banner state), region, quality.
+  // The unknown pill is a real button: tapping it retries the
+  // plan check, exactly like the unknown banner (the delegated
+  // listener above handles both, so it survives renderHome's
+  // innerHTML repaints). Known states stay plain spans.
   const pills = el('div', 'home-pills');
-  const planPill = el('span', 'home-pill home-plan-pill');
+  const planUnknown = planResult.kind !== 'active' && planResult.kind !== 'none';
+  const planPill = el(planUnknown ? 'button' : 'span', 'home-pill home-plan-pill');
+  if (planUnknown) {
+    planPill.type = 'button';
+    planPill.setAttribute('aria-busy', planInFlight ? 'true' : 'false');
+    planPill.setAttribute('aria-label', planInFlight
+      ? 'Game Pass plan, checking' : "Game Pass plan, couldn't check, tap to retry");
+    if (planInFlight) planPill.classList.add('plan-loading');
+  }
   planPill.appendChild(el('i', 'home-pill-dot'));
   if (planResult.kind === 'active') {
     planPill.classList.add('plan-active');
@@ -621,9 +706,16 @@ function renderHome() {
     planPill.appendChild(document.createTextNode('Game Pass '));
     planPill.appendChild(el('b', '', 'No active plan'));
   } else {
+    // Mirror the banner's unknown state exactly: "Checking…"
+    // only while a check is actually in flight; once it resolves
+    // unknown (retry series exhausted) the pill must say so —
+    // "Couldn't check" — and tapping it retries. It previously
+    // read "Checking…" for the whole session even after the
+    // banner had settled on "Couldn't check • Tap to retry"
+    // (owner-hit live 2026-12-17).
     planPill.classList.add('plan-unknown');
     planPill.appendChild(document.createTextNode('Game Pass '));
-    planPill.appendChild(el('b', '', 'Checking…'));
+    planPill.appendChild(el('b', '', planInFlight ? 'Checking…' : "Couldn't check"));
   }
   pills.appendChild(planPill);
   const regionPill = el('span', 'home-pill');
@@ -1369,13 +1461,21 @@ async function refreshCatalogInner(gen) {
     for (const key of Object.keys(auxIndex)) {
       const knownPartial = hydrationPartial || aux[auxIndex[key]] === null;
       if (!knownPartial) continue;
-      // MRU order is recency: never splice stale ids behind fresh
-      // (Forza-first/Retro-demoted owner symptom). Keep painted
-      // MRU whole when fresh renders fewer.
-      if (key === 'recentIds' && rendered(out[key]) < paintedSectionCounts[key]) {
-        out[key] = paintedSections[key].slice();
-        continue;
-      }
+      // MRU order is recency, and a fresh MRU list from aux is
+      // authoritative: it wins exactly as returned whenever it
+      // arrived (non-null), even when it renders fewer titles
+      // than the painted section — a shorter fresh MRU is the
+      // server's current recency, not a partial-catalog shrink.
+      // Keeping the painted MRU whole in that case (the old
+      // rule) froze the stale order (Forza first, Retro Classics
+      // demoted) across every refresh; splicing painted ids
+      // behind fresh is likewise wrong, as that spliced list is
+      // what persisted into the snapshot. Counts-never-shrink
+      // still guards every other section, and the painted titles
+      // themselves stay via unionWithPainted. Only when the MRU
+      // fetch itself failed (aux[5] null, candidate already the
+      // painted list) does the painted order stand.
+      if (key === 'recentIds' && aux[5] !== null) continue;
       if (rendered(out[key]) >= paintedSectionCounts[key]) continue;
       const seen = new Set((out[key] || []).map(id => String(id).toLowerCase()));
       out[key] = [...(out[key] || []),
@@ -1544,6 +1644,18 @@ async function refreshCatalogInner(gen) {
         && savedTitles.some(t => !freshIds.has(t.productId)));
     if (!partial || !savedIsFuller) {
       saveSnapshot({ catalogData: { titles: candidate.map(projectTitle), sections } });
+    } else if (aux[5] !== null && saved && saved.catalogData) {
+      // The fuller snapshot stands (titles/sections not
+      // downgraded by a partial refresh), but a fresh MRU is
+      // authoritative and must still persist into it: a pre-v2
+      // snapshot had its stale recentIds discarded on load, so
+      // without this the next open would paint an empty Jump
+      // back in until the refresh lands, every time a refresh
+      // is partial. Only recentIds is updated; every other
+      // persisted section and title is kept exactly as saved.
+      saveSnapshot({ catalogData: { titles: saved.catalogData.titles,
+        sections: { ...(saved.catalogData.sections || {}),
+          recentIds: sections.recentIds } } });
     }
   } catch (e) {
     if (!titles.length) {

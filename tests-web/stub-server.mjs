@@ -16,8 +16,15 @@
  *        generated) so hydration spans multiple 200-chunks
  *      STUB_FAIL_CHUNK_CONTAINING=<id> every v3 POST whose
  *        Products list contains <id> -> 500 (chunk fails twice)
- *      GET /__requests returns the recorded keeper calls; POST /__reset
- *      clears the log and the session state machine.
+ *      STUB_FAIL_PLAN_TIMES=n first n plan calls -> 502
+ *      STUB_PLAN_DELAY_MS=<ms> delay every plan response (a slow
+ *        keeper/upstream; tap-to-retry must show Loading at once)
+ *      GET /__requests returns the recorded keeper calls (the
+ *        harness counts plan requests from this log); POST /__reset
+ *        clears the log and the session state machine and restores
+ *        the plan failure/delay knobs to their env values;
+ *        POST /__plan_control {failures, delayMs} sets those knobs
+ *        mid-test (e.g. stop failing so a tap-to-retry recovers).
  */
 import http from 'node:http';
 import { readFile } from 'node:fs/promises';
@@ -180,8 +187,13 @@ const FAIL_CHUNK_ONCE = process.env.STUB_FAIL_CHUNK_ONCE === '1';
 const FAIL_CHUNK_CONTAINING = process.env.STUB_FAIL_CHUNK_CONTAINING || '';
 const FAIL_SIGL = process.env.STUB_FAIL_SIGL || '';
 /* STUB_FAIL_PLAN_TIMES=n: first n plan calls -> 502 (the live
- * keeper's plan_check_failed shape; banner must recover). */
-let planFailuresLeft = Number(process.env.STUB_FAIL_PLAN_TIMES || 0);
+ * keeper's plan_check_failed shape; banner must recover).
+ * STUB_PLAN_DELAY_MS delays each plan response. Both knobs are
+ * adjustable mid-test via POST /__plan_control. */
+const PLAN_FAILURES_ENV = Number(process.env.STUB_FAIL_PLAN_TIMES || 0);
+const PLAN_DELAY_ENV = Number(process.env.STUB_PLAN_DELAY_MS || 0);
+let planFailuresLeft = PLAN_FAILURES_ENV;
+let planDelayMs = PLAN_DELAY_ENV;
 const REQUESTS = [];
 const sessionState = { polls: 0, connected: false };
 let chunkAttempts = 0;
@@ -215,12 +227,17 @@ function keeper(req, res, url) {
         if (!SIGNED_IN) return json(res, { error: 'not_signed_in' }, 401);
         return json(res, { url: 'http://localhost/api/passkeeper.php?action=adopt&t=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef' });
       case 'logout': return json(res, { signedIn: false });
-      case 'plan':
-        if (planFailuresLeft > 0) {
-          planFailuresLeft--;
-          return json(res, { error: 'plan_check_failed' }, 502);
-        }
-        return json(res, PLAN === 'active' ? EMERALD_ACTIVE : EMERALD_NONE);
+      case 'plan': {
+        const respond = () => {
+          if (planFailuresLeft > 0) {
+            planFailuresLeft--;
+            return json(res, { error: 'plan_check_failed' }, 502);
+          }
+          return json(res, PLAN === 'active' ? EMERALD_ACTIVE : EMERALD_NONE);
+        };
+        if (planDelayMs > 0) return setTimeout(respond, planDelayMs);
+        return respond();
+      }
       case 'streamregions': {
         // Mirror the real keeper's door check: only its own
         // offering vocabulary is admitted ('xcloud'/'xhome') —
@@ -359,7 +376,21 @@ const server = http.createServer(async (req, res) => {
     chunkAttempts = 0;
     sessionState.polls = 0;
     sessionState.connected = false;
+    planFailuresLeft = PLAN_FAILURES_ENV;
+    planDelayMs = PLAN_DELAY_ENV;
     return json(res, { reset: true });
+  }
+  if (url.pathname === '/__plan_control' && req.method === 'POST') {
+    let body = '';
+    req.on('data', c => { body += c; });
+    req.on('end', () => {
+      let input = {};
+      try { input = JSON.parse(body || '{}'); } catch (e) {}
+      if (Number.isFinite(input.failures)) planFailuresLeft = input.failures;
+      if (Number.isFinite(input.delayMs)) planDelayMs = input.delayMs;
+      return json(res, { failures: planFailuresLeft, delayMs: planDelayMs });
+    });
+    return;
   }
   if (url.pathname === '/__bundle.js') {
     res.writeHead(200, { 'Content-Type': 'text/javascript' });
