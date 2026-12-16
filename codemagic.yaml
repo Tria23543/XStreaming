@@ -1,0 +1,89 @@
+# XStreaming unsigned IPA — Codemagic mirror of
+# .github/workflows/build-ipa.yml (kept unchanged as backup).
+# Manual start only, to protect the free macOS minutes:
+# no push triggering, so docs/small pushes never burn minutes.
+# Same toolchain as the GitHub macos-15-intel runner proved:
+# Xcode 16.4, Node 20, yarn 4.2.2 via Corepack, CocoaPods.
+workflows:
+  xstreaming-unsigned-ipa:
+    name: XStreaming unsigned IPA
+    instance_type: mac_mini_m2
+    max_build_duration: 90
+    environment:
+      xcode: 16.4
+      node: v20.19.5
+      cocoapods: default
+    scripts:
+      - name: Verify Xcode 16.4 (fail closed)
+        script: |
+          xcodebuild -version
+          xcodebuild -version | head -n 1 | grep -q '^Xcode 16\.4' || {
+            echo "XStreaming builds with Xcode 16.4 (GitHub macos-15-intel) — refusing other toolchains." >&2
+            exit 1
+          }
+      - name: Install JavaScript dependencies
+        script: |
+          corepack enable || true
+          yarn install --immutable
+      - name: Run tests
+        script: yarn test
+      - name: Typecheck
+        script: yarn tsc --noEmit
+      - name: Lint
+        script: yarn eslint src index.js
+      - name: Install CocoaPods dependencies
+        script: |
+          set -o pipefail
+          cd ios
+          pod install 2>&1 | tee /tmp/pod-install.log
+          # Legacy Architecture proof 1 of 2: the Podfile pins
+          # RCT_NEW_ARCH_ENABLED=0; fail closed if pod install
+          # did not configure the target that way.
+          grep -q "Configuring the target with the Legacy Architecture" /tmp/pod-install.log || {
+            echo "Legacy Architecture line missing from pod install log — refusing to build." >&2
+            exit 1
+          }
+          echo "Legacy Architecture: confirmed in pod install log"
+      - name: Bundle the JavaScript
+        script: yarn bundle:ios
+      - name: Stamp version from package.json
+        script: |
+          VERSION=$(node -p "require('./package.json').version")
+          echo "Stamping MARKETING_VERSION=$VERSION"
+          sed -i '' "s/MARKETING_VERSION = [^;]*;/MARKETING_VERSION = $VERSION;/g" ios/XStreaming.xcodeproj/project.pbxproj
+          grep -q "MARKETING_VERSION = $VERSION;" ios/XStreaming.xcodeproj/project.pbxproj || { echo "Version stamp failed: MARKETING_VERSION $VERSION not found in project.pbxproj" >&2; exit 1; }
+      - name: Build the app (no signing)
+        script: |
+          cd ios
+          xcodebuild \
+            -workspace XStreaming.xcworkspace \
+            -scheme XStreaming \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath ../build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+      - name: Package the unsigned IPA and verify it
+        script: |
+          VERSION=$(node -p "require('./package.json').version")
+          IPA_FILE="XStreaming-unsigned-v${VERSION}.ipa"
+          rm -rf Payload
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/XStreaming.app Payload/
+          zip -r "$IPA_FILE" Payload
+          ls -lh "$IPA_FILE"
+          # Legacy Architecture proof 2 of 2, read back from the
+          # packaged IPA itself (fail closed on any mismatch).
+          unzip -p "$IPA_FILE" Payload/XStreaming.app/Info.plist > /tmp/ipa-info.plist
+          NEW_ARCH=$(/usr/libexec/PlistBuddy -c 'Print :RCTNewArchEnabled' /tmp/ipa-info.plist)
+          BUNDLE_ID=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' /tmp/ipa-info.plist)
+          IPA_VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' /tmp/ipa-info.plist)
+          echo "IPA Info.plist: RCTNewArchEnabled=$NEW_ARCH CFBundleIdentifier=$BUNDLE_ID CFBundleShortVersionString=$IPA_VERSION"
+          [ "$NEW_ARCH" = "false" ] || { echo "RCTNewArchEnabled is not false — refusing artifact." >&2; exit 1; }
+          [ "$BUNDLE_ID" = "com.geocld.XStreaming" ] || { echo "Unexpected bundle id $BUNDLE_ID" >&2; exit 1; }
+          [ "$IPA_VERSION" = "$VERSION" ] || { echo "IPA version $IPA_VERSION != package.json $VERSION" >&2; exit 1; }
+          shasum -a 256 "$IPA_FILE"
+    artifacts:
+      - XStreaming-unsigned-v*.ipa
