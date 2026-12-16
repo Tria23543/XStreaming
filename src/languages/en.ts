@@ -265,5 +265,35 @@ export default {
     ExitWithoutSaving: 'Exit without saving',
     'Press Back or tap the menu button to save your layout': 'Press Back or tap the menu button to save your layout',
     'Failed to load. Please check your connection and try again.': 'Failed to load. Please check your connection and try again.',
+      // v6.3.33 Home tab (owner-approved mock): kept in all three
+    // language files — key parity is a verified invariant.
+    Home: 'Home',
+    'Good morning': 'Good morning',
+    'Good afternoon': 'Good afternoon',
+    'Good evening': 'Good evening',
+    'Pick up right where you left off — cloud or your own console.':
+      'Pick up right where you left off — cloud or your own console.',
+    Region: 'Region',
+    Quality: 'Quality',
+    'Continue playing': 'Continue playing',
+    'Play now': 'Play now',
+    'Browse cloud games': 'Browse cloud games',
+    'Cloud gaming': 'Cloud gaming',
+    'My console': 'My console',
+    'Remote play from home': 'Remote play from home',
+    'Stream quality': 'Stream quality',
+    'Recently played': 'Recently played',
+    'Popular on cloud': 'Popular on cloud',
+    'Game Pass': 'Game Pass',
+    'games, no downloads': 'games, no downloads',
+    'No downloads, just play': 'No downloads, just play',
+    'Pick a game to play': 'Pick a game to play',
+    'Your stream is set to': 'Your stream is set to',
+    'Welcome to XStreaming': 'Welcome to XStreaming',
+    'Your Xbox games, streaming on any device. Sign in with your Microsoft account to play.':
+      'Your Xbox games, streaming on any device. Sign in with your Microsoft account to play.',
+    'Sign in with Microsoft': 'Sign in with Microsoft',
+    'Each account stays separate — your library, your Game Pass.':
+      'Each account stays separate — your library, your Game Pass.',
   },
 };

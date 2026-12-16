@@ -27,6 +27,7 @@ import customLightTheme from './theme/index';
 import customDarkTheme from './theme/index.dark';
 
 import HomeScreen from './pages/Home';
+import HomeTabScreen from './pages/HomeTab';
 import CloudScreen from './pages/Cloud';
 import FriendsScreen from './pages/Friends';
 import AchivementScreen from './pages/Achivements';
@@ -92,7 +93,9 @@ const CombinedDarkTheme = {
 const TabIcon = (route: any, params: any) => {
   const {focused, color, size} = params;
   let iconName;
-  if (route.name === 'Home') {
+  if (route.name === 'HomeTab') {
+    iconName = focused ? 'home' : 'home-outline';
+  } else if (route.name === 'Home') {
     iconName = focused ? 'game-controller' : 'game-controller-outline';
   } else if (route.name === 'Settings') {
     iconName = focused ? 'settings' : 'settings-outline';
@@ -110,6 +113,7 @@ function HomeTabs() {
 
   return (
     <Tab.Navigator
+      initialRouteName="HomeTab"
       screenOptions={({route}) => ({
         tabBarIcon: ({focused, color, size}) =>
           TabIcon(route, {focused, color, size}),
@@ -155,6 +159,20 @@ function HomeTabs() {
         },
         headerShadowVisible: false,
       })}>
+      {/* v6.3.33: the mock's Home tab, first and the default
+          landing. Its route is 'HomeTab' because 'Home' is the
+          Consoles screen's long-standing route name — Stream's
+          exit and Login's return nested-navigate to it by that
+          name (the v6.3.25 nav-7 forms), so it must not move. */}
+      <Tab.Screen
+        name="HomeTab"
+        component={HomeTabScreen}
+        options={{
+          headerShown: false,
+          tabBarLabel: t('Home'),
+          title: t('Home'),
+        }}
+      />
       <Tab.Screen
         name="Home"
         component={HomeScreen}
@@ -162,6 +180,13 @@ function HomeTabs() {
           headerShown: false,
           tabBarLabel: t('Consoles'),
           title: t('Consoles'),
+          // The Consoles screen owns the Authentication instance,
+          // the splash hide and the startup snapshot: it must
+          // mount at startup exactly as it did when it was the
+          // first tab, even though Home now lands first. Its
+          // sign-in check stays focus-gated; HomeTab asks the
+          // shared instance to run it (the Cloud tab's pattern).
+          lazy: false,
         }}
       />
       <Tab.Screen

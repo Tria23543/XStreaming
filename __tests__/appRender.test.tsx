@@ -446,15 +446,25 @@ describe('Navigation behaviour (@react-navigation 7)', () => {
 
     const tabState = () => tabNav.getState();
     expect(tabState().type).toBe('tab');
-    expect(tabState().routeNames).toEqual(['Home', 'Cloud', 'Settings']);
+    // v6.3.33: the mock's Home tab is first and the default
+    // landing; 'Home' remains the Consoles route name (Stream
+    // exit / Login return nested-navigate to it).
+    expect(tabState().routeNames).toEqual([
+      'HomeTab',
+      'Home',
+      'Cloud',
+      'Settings',
+    ]);
     expect(tabState().index).toBe(0);
-    expect(tabState().routes[tabState().index].name).toBe('Home');
+    expect(tabState().routes[tabState().index].name).toBe('HomeTab');
+    const HomeTabScreen = require('../src/pages/HomeTab').default;
+    expect(root.findAllByType(HomeTabScreen).length).toBeGreaterThan(0);
 
-    // Tab switch: Home -> Cloud -> Settings -> Home.
+    // Tab switch: HomeTab -> Cloud -> Settings -> Home (Consoles).
     await act(async () => {
       tabNav.navigate('Cloud');
     });
-    expect(tabState().index).toBe(1);
+    expect(tabState().index).toBe(2);
     expect(tabState().routes[tabState().index].name).toBe('Cloud');
     const CloudScreen = require('../src/pages/Cloud').default;
     expect(root.findAllByType(CloudScreen).length).toBeGreaterThan(0);
@@ -462,13 +472,14 @@ describe('Navigation behaviour (@react-navigation 7)', () => {
     await act(async () => {
       tabNav.navigate('Settings');
     });
-    expect(tabState().index).toBe(2);
+    expect(tabState().index).toBe(3);
     expect(tabState().routes[tabState().index].name).toBe('Settings');
 
     await act(async () => {
       tabNav.navigate('Home');
     });
-    expect(tabState().index).toBe(0);
+    expect(tabState().index).toBe(1);
+    expect(tabState().routes[tabState().index].name).toBe('Home');
 
     // Root stack via the parent navigation: initial route Main,
     // push Login, pop back.
@@ -612,11 +623,12 @@ describe('Exit-to-Home flows (navigation 7 regression)', () => {
     await wait(3200);
 
     // The exit must complete: Stream popped, Main focused, and the
-    // Home tab holding the needRefresh param handleExit sent.
+    // Consoles tab (route 'Home', index 1 since v6.3.33) holding
+    // the needRefresh param handleExit sent.
     expect(stackState().routes.map((r: any) => r.name)).toEqual(['Main']);
     expect(stackState().index).toBe(0);
-    expect(tabState().index).toBe(0);
-    expect(tabState().routes[0].params?.needRefresh).toBe(true);
+    expect(tabState().index).toBe(1);
+    expect(tabState().routes[1].params?.needRefresh).toBe(true);
 
     await act(async () => {
       renderer!.unmount();
@@ -659,10 +671,11 @@ describe('Exit-to-Home flows (navigation 7 regression)', () => {
     });
 
     // The redirect must complete: Login popped, Main focused, and
-    // the Home tab holding the xalUrl the redirect carried.
+    // the Consoles tab (route 'Home', index 1 since v6.3.33)
+    // holding the xalUrl the redirect carried.
     expect(stackState().routes.map((r: any) => r.name)).toEqual(['Main']);
     expect(stackState().index).toBe(0);
-    expect(tabState().routes[0].params?.xalUrl).toBe(redirectUrl);
+    expect(tabState().routes[1].params?.xalUrl).toBe(redirectUrl);
 
     await act(async () => {
       renderer!.unmount();
