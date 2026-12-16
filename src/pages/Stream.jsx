@@ -1523,7 +1523,7 @@ function StreamScreen({navigation, route}) {
             setShowDisplayModal(false);
           }}
           contentContainerStyle={styles.modal}>
-          <Card>
+          <Card style={styles.modalCard}>
             <Card.Content>
               <Display
                 options={settings.display_options}
@@ -1540,11 +1540,12 @@ function StreamScreen({navigation, route}) {
           visible={showTipsModal}
           onDismiss={() => setShowTipsModal(false)}
           contentContainerStyle={styles.modal}>
-          <Card>
+          <Card style={styles.modalCard}>
             <Card.Content>
               <Text style={{textAlign: 'center'}}>{t('stream_warn_text')}</Text>
               <Button
-                style={{marginTop: 10}}
+                mode="contained"
+                style={styles.modalButton}
                 onPress={() => setShowTipsModal(false)}>
                 {t('Confirm')}
               </Button>
@@ -1560,7 +1561,7 @@ function StreamScreen({navigation, route}) {
             setShowMessageModal(false);
           }}
           contentContainerStyle={styles.modal}>
-          <Card>
+          <Card style={styles.modalCard}>
             <Card.Content>
               <TextInput
                 label={t('Text')}
@@ -1570,7 +1571,7 @@ function StreamScreen({navigation, route}) {
               <Button
                 mode="contained"
                 loading={messageSending}
-                style={{marginTop: 10}}
+                style={styles.modalButton}
                 onPress={handleSendMessage}>
                 {t('Send')}
               </Button>
@@ -1584,7 +1585,7 @@ function StreamScreen({navigation, route}) {
           visible={showModal}
           onDismiss={() => handleCloseModal()}
           contentContainerStyle={styles.modal}>
-          <Card>
+          <Card style={styles.modalCard}>
             <Card.Content>
               <ScrollView style={{maxHeight: modalMaxHeight}}>
                 <List.Section>
@@ -1814,6 +1815,8 @@ function StreamScreen({navigation, route}) {
         <IconButton
           icon="menu"
           size={28}
+          iconColor="#ffffff"
+          containerColor="rgba(0,0,0,0.42)"
           onPress={() => {
             setShowModal(true);
           }}
@@ -1896,7 +1899,8 @@ function StreamScreen({navigation, route}) {
       <Snackbar
         visible={toastText !== ''}
         onDismiss={() => setToastText('')}
-        duration={1500}>
+        duration={1500}
+        style={styles.toast}>
         {toastText}
       </Snackbar>
     </>
@@ -1905,15 +1909,31 @@ function StreamScreen({navigation, route}) {
 
 const styles = StyleSheet.create({
   modal: {
-    // backgroundColor: 'rgba(0, 0, 0, 0.5)',
+    // Centred sheet geometry unchanged (32% side margins); the
+    // card inside carries the mock's sheet radius/border via the
+    // Paper theme roundness and modalCard style below.
     marginLeft: '32%',
     marginRight: '32%',
+  },
+  modalCard: {
+    borderRadius: 26,
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.08)',
+    overflow: 'hidden',
   },
   quickMenu: {
     position: 'absolute',
     right: 5,
     bottom: 5,
     zIndex: 10,
+  },
+  modalButton: {
+    marginTop: 14,
+    borderRadius: 15,
+  },
+  toast: {
+    borderRadius: 999,
+    backgroundColor: '#e9f7e4',
   },
   webviewError: {
     flex: 1,

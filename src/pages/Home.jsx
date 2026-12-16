@@ -797,7 +797,7 @@ function HomeScreen({navigation, route}) {
           onDismiss={() => {
             setShowProfile(false);
           }}
-          contentContainerStyle={{marginLeft: '10%', marginRight: '10%'}}>
+          contentContainerStyle={{marginLeft: '8%', marginRight: '8%'}}>
           <Card>
             <Card.Content>
               <Profile profile={profile} />
@@ -854,6 +854,7 @@ function HomeScreen({navigation, route}) {
         icon={fabOpen ? 'account-circle' : 'account-circle-outline'}
         actions={fabActions}
         onStateChange={({open}) => setFabOpen(open)}
+        style={styles.fabGroup}
       />
     );
   };
@@ -972,7 +973,7 @@ function HomeScreen({navigation, route}) {
           lives in renderContent alone. */}
       {loading && (
         <View style={styles.loadingOverlay} pointerEvents="none">
-          <ActivityIndicator size="large" color="#107C10" />
+          <ActivityIndicator size="large" color="#16c60c" />
           <Text style={styles.spinnerTextStyle}>{loadingText}</Text>
         </View>
       )}
@@ -982,11 +983,15 @@ function HomeScreen({navigation, route}) {
 }
 
 const styles = StyleSheet.create({
+  fabGroup: {
+    // Clearance above the floating pill nav.
+    paddingBottom: 88,
+  },
   container: {
     flex: 1,
   },
   spinnerTextStyle: {
-    color: '#107C10',
+    color: '#16c60c',
     textAlign: 'center',
   },
   loadingOverlay: {
@@ -1000,13 +1005,19 @@ const styles = StyleSheet.create({
     zIndex: 10,
   },
   noConsoles: {
-    padding: 20,
+    margin: 18,
+    padding: 24,
+    borderRadius: 20,
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.08)',
+    backgroundColor: '#121812',
   },
   consoleList: {
-    paddingTop: 20,
-    paddingLeft: 10,
-    paddingRight: 10,
-    paddingBottom: 10,
+    paddingTop: 14,
+    paddingLeft: 8,
+    paddingRight: 8,
+    // Clearance for the floating pill nav.
+    paddingBottom: 96,
   },
   consoleItem: {
     padding: 10,

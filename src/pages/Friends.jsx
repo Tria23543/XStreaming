@@ -209,7 +209,7 @@ function FriendsScreen({navigation}) {
     <View style={styles.container}>
       <Spinner
         visible={loading}
-        color={'#107C10'}
+        color={'#16c60c'}
         textContent={t('Loading...')}
         textStyle={styles.spinnerTextStyle}
       />
@@ -264,22 +264,25 @@ function FriendsScreen({navigation}) {
 
 const styles = StyleSheet.create({
   container: {
-    padding: 10,
+    padding: 16,
     flex: 1,
   },
   card: {
     marginBottom: 10,
   },
   spinnerTextStyle: {
-    color: '#107C10',
+    color: '#16c60c',
   },
   listItem: {
     flex: 1,
     flexDirection: 'row',
     alignItems: 'center',
-    padding: 15,
+    padding: 16,
     marginBottom: 10,
-    borderRadius: 5,
+    borderRadius: 20,
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.08)',
+    backgroundColor: '#121812',
   },
   avatar: {
     marginRight: 10,

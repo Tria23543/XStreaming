@@ -158,11 +158,11 @@ function SettingsScreen({navigation}) {
       <Spinner
         visible={loading}
         textContent={t('Loading...')}
-        color={'#107C10'}
+        color={'#16c60c'}
         textStyle={styles.spinnerTextStyle}
       />
 
-      <ScrollView>
+      <ScrollView contentContainerStyle={styles.scrollContent}>
         <PlanBanner webToken={webToken} />
         <View>
           <View style={styles.contentTitle}>
@@ -170,6 +170,7 @@ function SettingsScreen({navigation}) {
               {t('BasesSettings')}
             </Text>
           </View>
+          <View style={styles.groupCard}>
 
           {bases.map((meta, idx) => {
             return (
@@ -182,6 +183,7 @@ function SettingsScreen({navigation}) {
               />
             );
           })}
+          </View>
         </View>
 
         <View>
@@ -190,6 +192,7 @@ function SettingsScreen({navigation}) {
               {t('DisplaySettings')}
             </Text>
           </View>
+          <View style={styles.groupCard}>
 
           {display.map((meta, idx) => {
             return (
@@ -212,6 +215,7 @@ function SettingsScreen({navigation}) {
               navigation.navigate('Display');
             }}
           />
+          </View>
         </View>
 
         <View>
@@ -220,6 +224,7 @@ function SettingsScreen({navigation}) {
               {t('GamepadSettings')}
             </Text>
           </View>
+          <View style={styles.groupCard}>
 
           {gamepad.map((meta, idx) => {
             return (
@@ -240,6 +245,7 @@ function SettingsScreen({navigation}) {
               navigation.navigate('VirtualGamepadSettings');
             }}
           />
+          </View>
         </View>
 
         <View>
@@ -248,6 +254,7 @@ function SettingsScreen({navigation}) {
               {t('AudioSettings')}
             </Text>
           </View>
+          <View style={styles.groupCard}>
 
           {audio.map((meta, idx) => {
             return (
@@ -260,6 +267,7 @@ function SettingsScreen({navigation}) {
               />
             );
           })}
+          </View>
         </View>
 
         <View>
@@ -268,6 +276,7 @@ function SettingsScreen({navigation}) {
               {t('XcloudSettings')}
             </Text>
           </View>
+          <View style={styles.groupCard}>
 
           {xcloud.map((meta, idx) => {
             return (
@@ -280,6 +289,7 @@ function SettingsScreen({navigation}) {
               />
             );
           })}
+          </View>
         </View>
 
         <View>
@@ -288,6 +298,7 @@ function SettingsScreen({navigation}) {
               {t('XchomeSettings')}
             </Text>
           </View>
+          <View style={styles.groupCard}>
 
           {xhome.map((meta, idx) => {
             return (
@@ -300,6 +311,7 @@ function SettingsScreen({navigation}) {
               />
             );
           })}
+          </View>
         </View>
 
         <View>
@@ -308,6 +320,7 @@ function SettingsScreen({navigation}) {
               {t('Others')}
             </Text>
           </View>
+          <View style={styles.groupCard}>
 
           <SettingItem
             title={t('About')}
@@ -332,6 +345,7 @@ function SettingsScreen({navigation}) {
               onPress={() => handleItemPress('logout')}
             />
           ) : null}
+          </View>
         </View>
       </ScrollView>
     </View>
@@ -342,15 +356,32 @@ const styles = StyleSheet.create({
   container: {
     flex: 1,
   },
+  scrollContent: {
+    // Clearance for the floating pill nav.
+    paddingBottom: 96,
+  },
+  groupCard: {
+    marginHorizontal: 16,
+    borderRadius: 20,
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.08)',
+    backgroundColor: '#121812',
+    overflow: 'hidden',
+  },
   spinnerTextStyle: {
     color: '#FFF',
   },
   contentTitle: {
-    padding: 15,
-    paddingBottom: 0,
+    paddingHorizontal: 20,
+    paddingTop: 24,
+    paddingBottom: 9,
   },
   titleText: {
-    color: '#107C10',
+    color: '#6f8574',
+    fontSize: 12,
+    fontWeight: '800',
+    letterSpacing: 1.6,
+    textTransform: 'uppercase',
   },
 });
 

@@ -11,7 +11,7 @@ const Profile: React.FC<Props> = ({profile}) => {
     <View style={styles.container}>
       <Avatar.Image
         style={styles.avatar}
-        size={64}
+        size={54}
         source={{uri: profile.GameDisplayPicRaw}}
       />
       <View>
@@ -21,7 +21,7 @@ const Profile: React.FC<Props> = ({profile}) => {
           </Text>
         </View>
         <View style={styles.sorce}>
-          <Icon source="alpha-g-circle-outline" color={'#fff'} size={20} />
+          <Icon source="alpha-g-circle-outline" color={'#9bf00b'} size={20} />
           <Text style={styles.gamerscore}>{profile.Gamerscore}</Text>
         </View>
       </View>
@@ -31,23 +31,28 @@ const Profile: React.FC<Props> = ({profile}) => {
 
 const styles = StyleSheet.create({
   container: {
+    flexDirection: 'row',
     alignItems: 'center',
-    padding: 20,
-    backgroundColor: '#107C10',
+    padding: 17,
+    backgroundColor: '#182418',
     marginBottom: 20,
-    borderRadius: 5,
+    borderRadius: 22,
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.08)',
   },
   avatar: {
-    marginRight: 10,
+    marginRight: 14,
+    borderRadius: 17,
   },
   text: {
-    color: '#ffffff',
-    fontWeight: 'bold',
+    color: '#f2f7f2',
+    fontSize: 17,
+    fontWeight: '800',
     marginBottom: 5,
   },
   gamerscore: {
-    color: '#ffffff',
-    fontWeight: 'bold',
+    color: '#9bf00b',
+    fontWeight: '800',
     marginLeft: 5,
   },
   sorce: {

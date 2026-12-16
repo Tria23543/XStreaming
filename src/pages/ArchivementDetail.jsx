@@ -126,7 +126,7 @@ function ArchivementDetail({navigation, route}) {
     <View style={styles.container}>
       <Spinner
         visible={loading}
-        color={'#107C10'}
+        color={'#16c60c'}
         textContent={t('Loading...')}
         textStyle={styles.spinnerTextStyle}
       />
@@ -199,7 +199,7 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   spinnerTextStyle: {
-    color: '#107C10',
+    color: '#16c60c',
   },
   listItemH: {
     width: '50%',

@@ -54,7 +54,12 @@ const styles = StyleSheet.create({
     padding: 20,
   },
   block: {
-    marginBottom: 20,
+    marginBottom: 14,
+    padding: 18,
+    borderRadius: 20,
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.08)',
+    backgroundColor: '#121812',
   },
   title: {
     marginBottom: 10,

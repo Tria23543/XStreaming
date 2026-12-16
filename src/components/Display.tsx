@@ -137,7 +137,7 @@ const Display: React.FC<Props> = ({options, onChange, onPreview, onCommit}) => {
             handleCommit('sharpness', val);
           }}
           lowerLimit={0}
-          minimumTrackTintColor="#107C10"
+          minimumTrackTintColor="#16c60c"
           maximumTrackTintColor="grey"
         />
       </View>
@@ -174,7 +174,7 @@ const Display: React.FC<Props> = ({options, onChange, onPreview, onCommit}) => {
             handleCommit('saturation', val);
           }}
           lowerLimit={50}
-          minimumTrackTintColor="#107C10"
+          minimumTrackTintColor="#16c60c"
           maximumTrackTintColor="grey"
         />
       </View>
@@ -211,7 +211,7 @@ const Display: React.FC<Props> = ({options, onChange, onPreview, onCommit}) => {
             handleCommit('contrast', val);
           }}
           lowerLimit={50}
-          minimumTrackTintColor="#107C10"
+          minimumTrackTintColor="#16c60c"
           maximumTrackTintColor="grey"
         />
       </View>
@@ -248,7 +248,7 @@ const Display: React.FC<Props> = ({options, onChange, onPreview, onCommit}) => {
             handleCommit('brightness', val);
           }}
           lowerLimit={50}
-          minimumTrackTintColor="#107C10"
+          minimumTrackTintColor="#16c60c"
           maximumTrackTintColor="grey"
         />
       </View>
@@ -258,7 +258,12 @@ const Display: React.FC<Props> = ({options, onChange, onPreview, onCommit}) => {
 
 const styles = StyleSheet.create({
   block: {
-    marginBottom: 10,
+    marginBottom: 12,
+    padding: 16,
+    borderRadius: 20,
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.08)',
+    backgroundColor: '#121812',
   },
   title: {
     display: 'flex',

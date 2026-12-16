@@ -81,7 +81,7 @@ const TitleItem: React.FC<Props> = ({titleItem, onPress}) => {
           <ActivityIndicator
             style={styles.loadingIndicator}
             size="large"
-            color="#107C10"
+            color="#16c60c"
           />
         )}
         {imageUrl !== '' ? (
@@ -132,9 +132,11 @@ const TitleItem: React.FC<Props> = ({titleItem, onPress}) => {
 const styles = StyleSheet.create({
   card: {
     borderWidth: 1,
-    borderColor: '#666666',
-    borderRadius: 10,
+    borderColor: 'rgba(255,255,255,0.08)',
+    borderRadius: 20,
     margin: 10,
+    overflow: 'hidden',
+    backgroundColor: '#121812',
   },
   loadingIndicator: {
     // Stretched over the image area (150 tall, full card width) so
@@ -152,36 +154,42 @@ const styles = StyleSheet.create({
   image: {
     width: '100%',
     height: 150,
-    borderTopLeftRadius: 10,
-    borderTopRightRadius: 10,
+    borderTopLeftRadius: 20,
+    borderTopRightRadius: 20,
   },
   descriptionContainer: {
-    padding: 10,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
   },
   description: {
-    fontSize: 12,
-    fontWeight: 'bold',
+    fontSize: 15,
+    lineHeight: 19,
+    fontWeight: '700',
+    color: '#f2f7f2',
   },
   badge: {
     position: 'absolute',
-    top: 6,
-    left: 6,
+    top: 10,
+    left: 10,
     zIndex: 2,
-    backgroundColor: '#107C10',
-    borderRadius: 4,
-    paddingHorizontal: 6,
-    paddingVertical: 2,
+    backgroundColor: 'rgba(0,0,0,0.45)',
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.25)',
+    borderRadius: 999,
+    paddingHorizontal: 8,
+    paddingVertical: 4,
   },
   badgeOwned: {
-    backgroundColor: '#595959',
+    backgroundColor: 'rgba(40,40,40,0.55)',
   },
   badgeFree: {
-    backgroundColor: '#0F6CBD',
+    backgroundColor: 'rgba(15,108,189,0.55)',
   },
   badgeText: {
-    color: '#FFFFFF',
-    fontSize: 11,
-    fontWeight: 'bold',
+    color: '#eaffea',
+    fontSize: 10,
+    fontWeight: '800',
+    letterSpacing: 0.6,
   },
 });
 

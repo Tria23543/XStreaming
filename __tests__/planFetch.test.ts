@@ -107,6 +107,17 @@ const unauthorized = () => failHttp(401, {});
 
 const mpProvider = () => jest.fn(() => Promise.resolve(MP_TOKEN));
 
+// Fixed clock (same as plan.test.ts): the captured entitlement
+// ends 2026-12-13, so on the real clock these fixtures read as
+// expired once that date passes. Pin "now" before it.
+beforeAll(() => {
+  jest.useFakeTimers();
+  jest.setSystemTime(new Date(Date.UTC(2026, 11, 7, 12, 0, 0)));
+});
+afterAll(() => {
+  jest.useRealTimers();
+});
+
 describe('getSubscriptionPlanWithDiagnostics (v6.3.15 marketplace token)', () => {
   beforeEach(() => {
     (global as any).__httpQueue = [];

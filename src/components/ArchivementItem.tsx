@@ -48,7 +48,7 @@ const ArchivementItem: React.FC<Props> = ({item}) => {
           <ActivityIndicator
             style={styles.loadingIndicator}
             size="large"
-            color="#107C10"
+            color="#16c60c"
           />
         )}
         {item.progressState !== 'Achieved' && (
@@ -104,13 +104,15 @@ const ArchivementItem: React.FC<Props> = ({item}) => {
 const styles = StyleSheet.create({
   card: {
     borderWidth: 1,
-    borderColor: '#666666',
-    borderRadius: 10,
+    borderColor: 'rgba(255,255,255,0.08)',
+    borderRadius: 20,
+    overflow: 'hidden',
+    backgroundColor: '#121812',
     margin: 10,
     position: 'relative',
   },
   maskLock: {
-    borderRadius: 10,
+    borderRadius: 20,
     position: 'absolute',
     left: 0,
     right: 0,
@@ -138,8 +140,8 @@ const styles = StyleSheet.create({
   image: {
     width: '100%',
     height: 150,
-    borderTopLeftRadius: 10,
-    borderTopRightRadius: 10,
+    borderTopLeftRadius: 20,
+    borderTopRightRadius: 20,
   },
   descriptionContainer: {
     padding: 10,

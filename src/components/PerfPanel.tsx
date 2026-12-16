@@ -150,8 +150,13 @@ const styles = StyleSheet.create({
     zIndex: 5,
   },
   wrapperH: {
-    backgroundColor: 'rgba(0, 0, 0, 0.5)',
-    padding: 2,
+    backgroundColor: 'rgba(0, 0, 0, 0.42)',
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.22)',
+    borderRadius: 999,
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+    marginTop: 8,
     flexDirection: 'row',
   },
   containerV: {
@@ -164,11 +169,16 @@ const styles = StyleSheet.create({
     padding: 5,
   },
   wrapperV: {
-    backgroundColor: 'rgba(0, 0, 0, 0.5)',
-    padding: 2,
+    backgroundColor: 'rgba(0, 0, 0, 0.42)',
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.22)',
+    borderRadius: 16,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
   },
   text: {
     fontSize: 12,
+    fontWeight: '800',
     color: '#fff',
   },
 });

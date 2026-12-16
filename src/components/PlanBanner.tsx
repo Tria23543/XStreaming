@@ -294,10 +294,19 @@ const PlanBanner: React.FC<Props> = ({webToken}) => {
   // dark text, instead of the old hardcoded dark colours in both.
   const palette = theme.dark
     ? {
-        active: {backgroundColor: '#123d12', borderColor: '#2e7d2e'},
-        none: {backgroundColor: '#3a1d1d', borderColor: '#8a3a3a'},
-        unknown: {backgroundColor: '#2c2c30', borderColor: '#55555c'},
-        text: '#ffffff',
+        active: {
+          backgroundColor: 'rgba(22, 198, 12, 0.14)',
+          borderColor: 'rgba(22, 198, 12, 0.45)',
+        },
+        none: {
+          backgroundColor: 'rgba(255, 92, 92, 0.12)',
+          borderColor: 'rgba(255, 92, 92, 0.45)',
+        },
+        unknown: {
+          backgroundColor: '#121812',
+          borderColor: 'rgba(255,255,255,0.08)',
+        },
+        text: '#f2f7f2',
       }
     : {
         active: {backgroundColor: '#dff0dd', borderColor: '#2e7d2e'},
@@ -379,17 +388,17 @@ const PlanBanner: React.FC<Props> = ({webToken}) => {
 
 const styles = StyleSheet.create({
   banner: {
-    marginHorizontal: 12,
-    marginTop: 8,
-    marginBottom: 4,
-    borderRadius: 14,
-    paddingVertical: 12,
-    paddingHorizontal: 14,
+    marginHorizontal: 16,
+    marginTop: 10,
+    marginBottom: 6,
+    borderRadius: 20,
+    paddingVertical: 14,
+    paddingHorizontal: 16,
     borderWidth: 1,
   },
   title: {
     fontSize: 16,
-    fontWeight: '700',
+    fontWeight: '800',
   },
   sub: {
     fontSize: 13,

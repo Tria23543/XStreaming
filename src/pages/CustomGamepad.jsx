@@ -323,7 +323,7 @@ function CustomGamepadScreen({navigation, route}) {
                         handleChangeSize(val);
                       }}
                       lowerLimit={1}
-                      minimumTrackTintColor="#107C10"
+                      minimumTrackTintColor="#16c60c"
                       maximumTrackTintColor="grey"
                     />
                   </>

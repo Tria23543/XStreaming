@@ -305,7 +305,7 @@ function SettingDetailScreen({navigation, route}) {
                 onValueChange={val => {
                   setValue2(val);
                 }}
-                minimumTrackTintColor="#107C10"
+                minimumTrackTintColor="#16c60c"
                 maximumTrackTintColor="grey"
               />
             </>
@@ -372,7 +372,7 @@ function SettingDetailScreen({navigation, route}) {
               setValue(parseFloat(val.toFixed(2)));
             }}
             lowerLimit={currentMetas.min}
-            minimumTrackTintColor="#107C10"
+            minimumTrackTintColor="#16c60c"
             maximumTrackTintColor="grey"
           />
         </>
@@ -451,7 +451,10 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   tips: {
-    padding: 10,
+    paddingHorizontal: 20,
+    paddingVertical: 14,
+    color: '#9db3a1',
+    lineHeight: 21,
   },
   scrollView: {
     marginBottom: 120,
@@ -473,6 +476,7 @@ const styles = StyleSheet.create({
   },
   button: {
     marginTop: 10,
+    borderRadius: 15,
   },
 });
 

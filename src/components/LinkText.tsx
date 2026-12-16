@@ -21,7 +21,7 @@ const LinkText: React.FC<Props> = ({url, children}) => {
 
 const styles = StyleSheet.create({
   text: {
-    color: '#0081f1',
+    color: '#16c60c',
     textDecorationLine: 'underline',
   },
 });

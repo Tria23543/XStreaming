@@ -43,6 +43,7 @@ import VirtualGamepadSettingsScreen from './pages/VirtualGamepadSettings';
 import CustomGamepadScreen from './pages/CustomGamepad';
 
 import {useTranslation} from 'react-i18next';
+import {useTheme} from 'react-native-paper';
 
 import {SystemBars} from 'react-native-edge-to-edge';
 
@@ -59,11 +60,14 @@ const {LightTheme, DarkTheme} = adaptNavigationTheme({
 const paperLightTheme = {
   ...MD3LightTheme,
   colors: customLightTheme.colors,
+  // v6.3.32 restyle: rounder cards/buttons/sheets (mock radius).
+  roundness: 5,
 };
 
 const paperDarkTheme = {
   ...MD3DarkTheme,
   colors: customDarkTheme.colors,
+  roundness: 5,
 };
 
 // React Navigation 7: navigation themes now carry `fonts`
@@ -102,14 +106,54 @@ const TabIcon = (route: any, params: any) => {
 
 function HomeTabs() {
   const {t} = useTranslation();
+  const theme = useTheme();
 
   return (
     <Tab.Navigator
       screenOptions={({route}) => ({
         tabBarIcon: ({focused, color, size}) =>
           TabIcon(route, {focused, color, size}),
-        tabBarActiveTintColor: '#107C10',
-        tabBarInactiveTintColor: 'gray',
+        // v6.3.32 restyle: floating pill nav from the mock. The bar
+        // stays deep green-black in both themes, like the mock.
+        tabBarActiveTintColor: '#dff5d8',
+        tabBarInactiveTintColor: '#9db3a1',
+        tabBarActiveBackgroundColor: 'rgba(22, 198, 12, 0.28)',
+        tabBarStyle: {
+          position: 'absolute',
+          left: 12,
+          right: 12,
+          bottom: 12,
+          height: 64,
+          borderRadius: 20,
+          backgroundColor: 'rgba(18, 24, 18, 0.92)',
+          borderTopWidth: 0,
+          borderWidth: 1,
+          borderColor: 'rgba(255, 255, 255, 0.08)',
+          paddingHorizontal: 6,
+          paddingBottom: 6,
+          paddingTop: 6,
+          elevation: 8,
+          shadowColor: '#000',
+          shadowOpacity: 0.5,
+          shadowRadius: 24,
+          shadowOffset: {width: 0, height: 12},
+        },
+        tabBarItemStyle: {
+          borderRadius: 15,
+          marginHorizontal: 2,
+        },
+        tabBarLabelStyle: {
+          fontSize: 11,
+          fontWeight: '700',
+        },
+        headerStyle: {
+          backgroundColor: theme.colors.background,
+        },
+        headerTintColor: theme.colors.onBackground,
+        headerTitleStyle: {
+          fontWeight: '800',
+        },
+        headerShadowVisible: false,
       })}>
       <Tab.Screen
         name="Home"
@@ -169,7 +213,15 @@ function App() {
       <Provider store={store}>
         <PaperProvider theme={paperTheme}>
           <NavigationContainer theme={navigationTheme}>
-            <RootStack.Navigator>
+            <RootStack.Navigator
+              screenOptions={{
+                headerStyle: {
+                  backgroundColor: paperTheme.colors.background,
+                },
+                headerTintColor: paperTheme.colors.onBackground,
+                headerTitleStyle: {fontWeight: '800'},
+                headerShadowVisible: false,
+              }}>
               <RootStack.Group>
                 <RootStack.Screen
                   name="Main"

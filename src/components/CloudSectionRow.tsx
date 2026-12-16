@@ -81,27 +81,30 @@ const CloudSectionRow = React.memo(
 
 const styles = StyleSheet.create({
   section: {
-    marginTop: 8,
-    marginBottom: 8,
+    marginTop: 18,
+    marginBottom: 4,
   },
   sectionHeader: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
-    paddingLeft: 14,
-    paddingRight: 14,
-    paddingTop: 10,
-    paddingBottom: 4,
+    paddingLeft: 18,
+    paddingRight: 18,
+    paddingTop: 8,
+    paddingBottom: 8,
   },
   sectionTitle: {
-    fontWeight: 'bold',
+    fontSize: 19,
+    fontWeight: '800',
     // Take the available width and ellipsize, so a long title can no
     // longer push "Show all" off the right edge of the screen.
     flex: 1,
     marginRight: 8,
   },
   sectionCount: {
-    fontWeight: 'bold',
+    fontSize: 13,
+    fontWeight: '700',
+    color: '#6f8574',
     // The count is its own element that never shrinks: when it was
     // appended to the title string, a long title ("Included in your
     // subscription") ellipsized the count itself away.
@@ -109,8 +112,9 @@ const styles = StyleSheet.create({
     marginRight: 8,
   },
   showAll: {
-    color: '#52B043',
-    fontWeight: 'bold',
+    color: '#9bf00b',
+    fontSize: 13,
+    fontWeight: '800',
     flexShrink: 0,
   },
   rowItem: {

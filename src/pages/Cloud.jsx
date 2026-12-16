@@ -1273,8 +1273,8 @@ function CloudScreen({navigation}) {
     <RefreshControl
       refreshing={refreshing}
       onRefresh={onRefresh}
-      tintColor="#107C10"
-      colors={['#107C10']}
+      tintColor="#16c60c"
+      colors={['#16c60c']}
     />
   );
 
@@ -1346,7 +1346,7 @@ function CloudScreen({navigation}) {
     <>
       {loading && (
         <View style={styles.loadingOverlay} pointerEvents="none">
-          <ActivityIndicator size="large" color="#107C10" />
+          <ActivityIndicator size="large" color="#16c60c" />
           <Text style={styles.spinnerTextStyle}>{t('Loading...')}</Text>
         </View>
       )}
@@ -1360,7 +1360,7 @@ function CloudScreen({navigation}) {
       {(!!xCloudToken || preTokenContent) && (
         <>
           <View style={styles.gameContainer}>
-            <Appbar.Header>
+            <Appbar.Header style={styles.appbar}>
               {view === 'grid' && (
                 <Appbar.Action
                   icon="arrow-left"
@@ -1399,6 +1399,7 @@ function CloudScreen({navigation}) {
                     </Pressable>
                   ) : null
                 }
+                contentContainerStyle={styles.listContainer}
                 initialNumToRender={3}
                 maxToRenderPerBatch={3}
                 windowSize={5}
@@ -1496,6 +1497,7 @@ function CloudScreen({navigation}) {
             icon={fabOpen ? 'filter' : 'filter-outline'}
             actions={fabActions}
             onStateChange={({open}) => setFabOpen(open)}
+              style={styles.fabGroup}
             />
           )}
         </>
@@ -1570,7 +1572,7 @@ function CloudScreen({navigation}) {
         !preTokenContent &&
         !isSignedOut && (
           <View style={styles.container}>
-            <ActivityIndicator size="large" color="#107C10" />
+            <ActivityIndicator size="large" color="#16c60c" />
           </View>
         )}
     </>
@@ -1578,6 +1580,10 @@ function CloudScreen({navigation}) {
 }
 
 const styles = StyleSheet.create({
+  fabGroup: {
+    // Clearance above the floating pill nav.
+    paddingBottom: 88,
+  },
   container: {
     flex: 1,
     justifyContent: 'center',
@@ -1586,13 +1592,18 @@ const styles = StyleSheet.create({
   },
   tips: {
     textAlign: 'center',
-    lineHeight: 30,
+    lineHeight: 26,
+    fontSize: 16,
+    fontWeight: '700',
+    paddingHorizontal: 24,
   },
   signInButton: {
-    marginTop: 16,
+    marginTop: 20,
+    borderRadius: 15,
+    minWidth: 220,
   },
   spinnerTextStyle: {
-    color: '#107C10',
+    color: '#16c60c',
   },
   loadingOverlay: {
     position: 'absolute',
@@ -1607,7 +1618,10 @@ const styles = StyleSheet.create({
   gameContainer: {
     flex: 1,
   },
-  listContainer: {},
+  appbar: {
+    backgroundColor: 'transparent',
+  },
+  listContainer: {paddingBottom: 96},
   listItemH: {
     width: '50%',
     justifyContent: 'center',
@@ -1617,12 +1631,16 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   searchBar: {
-    margin: 12,
+    marginHorizontal: 16,
+    marginTop: 14,
     marginBottom: 4,
+    minHeight: 52,
     paddingVertical: 10,
     paddingHorizontal: 16,
-    borderRadius: 24,
-    backgroundColor: 'rgba(128,128,128,0.25)',
+    borderRadius: 16,
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.08)',
+    backgroundColor: '#121812',
     flexDirection: 'row',
     alignItems: 'center',
   },
@@ -1637,7 +1655,8 @@ const styles = StyleSheet.create({
     paddingRight: 2,
   },
   appbarCount: {
-    fontWeight: 'bold',
+    fontWeight: '800',
+    color: '#6f8574',
     flexShrink: 0,
     marginRight: 12,
   },

@@ -236,7 +236,7 @@ function LoginScreen({navigation, route}) {
         />
         {pageLoading && (
           <View style={styles.loadingOverlay}>
-            <ActivityIndicator size="large" color="#107C10" />
+            <ActivityIndicator size="large" color="#16c60c" />
             <Text style={styles.loadingText}>{t('Loading...')}</Text>
           </View>
         )}
@@ -247,7 +247,7 @@ function LoginScreen({navigation, route}) {
   if (!paramsChecked) {
     return (
       <View style={styles.container}>
-        <ActivityIndicator size="large" color="#107C10" />
+        <ActivityIndicator size="large" color="#16c60c" />
       </View>
     );
   }
@@ -276,22 +276,27 @@ const styles = StyleSheet.create({
     bottom: 0,
     justifyContent: 'center',
     alignItems: 'center',
+    backgroundColor: 'rgba(7,10,8,0.55)',
   },
   loadingText: {
     marginTop: 12,
-    color: '#107C10',
+    color: '#16c60c',
   },
   container: {
     flex: 1,
     justifyContent: 'center',
-    padding: 20,
+    padding: 22,
   },
   text: {
     textAlign: 'center',
-    marginBottom: 20,
+    marginBottom: 22,
+    fontSize: 17,
+    fontWeight: '700',
+    lineHeight: 25,
   },
   secondButton: {
     marginTop: 12,
+    borderRadius: 15,
   },
 });
 

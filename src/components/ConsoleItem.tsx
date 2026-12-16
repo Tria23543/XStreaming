@@ -16,8 +16,8 @@ const ConsoleItem = (props: any) => {
   const consoleItem = props.consoleItem;
 
   return (
-    <Card>
-      <Card.Content>
+    <Card style={styles.card}>
+      <Card.Content style={styles.cardContent}>
         <View>
           <Text variant="titleLarge" style={styles.textCenter}>
             {consoleItem.name}
@@ -37,7 +37,7 @@ const ConsoleItem = (props: any) => {
               <Text
                 style={[
                   styles.textCenter,
-                  {color: theme.dark ? '#D1BE02' : '#7A6A00'},
+                  {color: theme.dark ? '#ffb900' : '#8a6200'},
                 ]}>
                 {t('Standby')}
               </Text>
@@ -55,25 +55,19 @@ const ConsoleItem = (props: any) => {
           (consoleItem.powerState === 'ConnectedStandby' ||
             consoleItem.powerState === 'Off') ? (
             <Button
-              mode="outlined"
-              labelStyle={{marginHorizontal: 0}}
-              background={{
-                borderless: false,
-                color: 'rgba(255, 255, 255, 0.2)',
-                foreground: true,
-              }}
+              mode="contained"
+              style={styles.cta}
+              contentStyle={styles.ctaContent}
+              labelStyle={styles.ctaLabel}
               onPress={props.onPoweronStream}>
               {t('Power on and start stream')}
             </Button>
           ) : (
             <Button
-              mode="outlined"
-              labelStyle={{marginHorizontal: 0}}
-              background={{
-                borderless: false,
-                color: 'rgba(255, 255, 255, 0.2)',
-                foreground: true,
-              }}
+              mode="contained"
+              style={styles.cta}
+              contentStyle={styles.ctaContent}
+              labelStyle={styles.ctaLabel}
               onPress={props.onPress}>
               {t('Start stream')}
             </Button>
@@ -85,25 +79,50 @@ const ConsoleItem = (props: any) => {
 };
 
 const styles = StyleSheet.create({
+  card: {
+    borderRadius: 26,
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.08)',
+    overflow: 'hidden',
+  },
+  cardContent: {
+    padding: 20,
+  },
   green: {
-    color: '#36B728',
+    color: '#16c60c',
+    fontWeight: '800',
   },
   yellow: {
-    color: '#D1BE02',
+    color: '#ffb900',
   },
   red: {
-    color: '#dc2626',
+    color: '#ff5c5c',
+    fontWeight: '800',
   },
   image: {
-    paddingTop: 5,
-    paddingBottom: 5,
+    paddingVertical: 18,
+    marginVertical: 12,
+    borderRadius: 20,
+    backgroundColor: '#151d16',
   },
   textCenter: {
-    textAlign: 'center',
+    textAlign: 'left',
     marginBottom: 5,
+    fontWeight: '800',
   },
   footer: {
-    paddingTop: 10,
+    paddingTop: 14,
+  },
+  cta: {
+    borderRadius: 15,
+  },
+  ctaContent: {
+    minHeight: 48,
+  },
+  ctaLabel: {
+    marginHorizontal: 0,
+    fontWeight: '800',
+    fontSize: 15,
   },
 });
 

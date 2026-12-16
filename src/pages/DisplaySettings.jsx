@@ -112,6 +112,7 @@ const styles = StyleSheet.create({
   },
   button: {
     marginTop: 10,
+    borderRadius: 15,
   },
 });
 
