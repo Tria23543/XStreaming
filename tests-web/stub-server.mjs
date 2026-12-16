@@ -179,6 +179,9 @@ const SLOW_CATALOG_MS = Number(process.env.STUB_SLOW_CATALOG || 0);
 const FAIL_CHUNK_ONCE = process.env.STUB_FAIL_CHUNK_ONCE === '1';
 const FAIL_CHUNK_CONTAINING = process.env.STUB_FAIL_CHUNK_CONTAINING || '';
 const FAIL_SIGL = process.env.STUB_FAIL_SIGL || '';
+/* STUB_FAIL_PLAN_TIMES=n: first n plan calls -> 502 (the live
+ * keeper's plan_check_failed shape; banner must recover). */
+let planFailuresLeft = Number(process.env.STUB_FAIL_PLAN_TIMES || 0);
 const REQUESTS = [];
 const sessionState = { polls: 0, connected: false };
 let chunkAttempts = 0;
@@ -212,7 +215,12 @@ function keeper(req, res, url) {
         if (!SIGNED_IN) return json(res, { error: 'not_signed_in' }, 401);
         return json(res, { url: 'http://localhost/api/passkeeper.php?action=adopt&t=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef' });
       case 'logout': return json(res, { signedIn: false });
-      case 'plan': return json(res, PLAN === 'active' ? EMERALD_ACTIVE : EMERALD_NONE);
+      case 'plan':
+        if (planFailuresLeft > 0) {
+          planFailuresLeft--;
+          return json(res, { error: 'plan_check_failed' }, 502);
+        }
+        return json(res, PLAN === 'active' ? EMERALD_ACTIVE : EMERALD_NONE);
       case 'streamregions': {
         // Mirror the real keeper's door check: only its own
         // offering vocabulary is admitted ('xcloud'/'xhome') —

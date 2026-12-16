@@ -306,8 +306,9 @@ button.danger { color: #ffb3b3; }
   scrollbar-width: none; }
 .section-row::-webkit-scrollbar { width: 0; height: 0; }
 .section-row .game-tile { flex: 0 0 208px; }
-.game-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
-.game-tile { position: relative; background: var(--panel);
+.game-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+.game-grid .game-tile { content-visibility: auto; contain-intrinsic-size: auto 280px; }
+.game-tile { position: relative; min-width: 0; background: var(--panel);
   border: 1px solid var(--line); border-radius: 20px; overflow: hidden;
   text-align: left; padding: 0; color: var(--text);
   transition: transform .15s, border-color .15s; }
@@ -333,6 +334,7 @@ button.danger { color: #ffb3b3; }
 .game-tile .badge.owned { color: #fff; }
 .game-tile .badge.free { background: rgba(15,108,189,.55); }
 .game-tile .name { padding: 12px 14px 2px; font-size: 15px; font-weight: 700;
+  overflow-wrap: anywhere;
   line-height: 1.25; display: -webkit-box; -webkit-line-clamp: 2;
   -webkit-box-orient: vertical; overflow: hidden; }
 .game-tile .playline { display: flex; align-items: center; gap: 6px;
@@ -730,7 +732,13 @@ dialog .primary { width: 100%; }
   .tabs button.active { background: linear-gradient(145deg, rgba(22,198,12,.28), rgba(16,124,16,.18));
     color: #dff5d8; }
   .tabs .nav-ico svg { width: 21px; height: 21px; }
-  .game-grid { grid-template-columns: repeat(2, 1fr); }
+  .game-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  /* iOS Safari auto-zooms the page when a focused field's font
+     is under 16px — the search box (15px) visibly broke the
+     layout on tap. Every text-entry field gets 16px on phones. */
+  #searchBox, .setting-row select, .setting-row input[type="number"],
+  .handoff-panel input, dialog textarea, dialog input[type="text"],
+  .stream-modal .modal-card input[type="text"] { font-size: 16px; }
   .section-row .game-tile { flex-basis: 172px; }
   .console-list { grid-template-columns: 1fr; }
   .console-visual { height: 170px; }

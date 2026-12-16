@@ -336,6 +336,43 @@ if (mode === 'signedin') {
   ok(allText().includes('FREE'), 'FREE badge renders');
   ok(!allText().includes('You are not signed in'), 'no signed-out view while signed in');
 
+  // Banner placement (frozen): Xcloud slot under Search, Settings
+  // slot at top — both carry the banner, not just body text.
+  const bannerIn = (slot) => {
+    const n = doc.querySelector(slot + ' .plan-banner');
+    return !!n && n.textContent.length > 0;
+  };
+  ok(bannerIn('#bannerSlotXcloud'), 'plan banner in Xcloud slot');
+  ok(bannerIn('#bannerSlotSettings'), 'plan banner in Settings slot');
+
+  // Search (owner-reported breakage 2026-12-17): type a query ->
+  // filtered grid; no-results -> No data; clear (button and by
+  // emptying the box) -> back to the section rows, never stuck
+  // in the All grid.
+  const typeSearch = async (value) => {
+    const box = doc.querySelector('#searchBox');
+    box.value = value;
+    box.dispatchEvent(new window.Event('input', { bubbles: true }));
+    await sleep(450); // 200ms debounce + render
+  };
+  await typeSearch('Racing');
+  ok(text('#xcloudBody').includes('Stub Racing')
+    && !text('#xcloudBody').includes('Stub Space Saga'),
+    'search filters the library');
+  ok(bannerIn('#bannerSlotXcloud'), 'plan banner survives search');
+  await typeSearch('zzzznope');
+  ok(text('#xcloudBody').includes('No data'), 'search with no results shows No data');
+  doc.querySelector('#searchClear').click();
+  await sleep(450);
+  ok(text('#xcloudBody').includes('Jump back in')
+    && text('#xcloudBody').includes('Most popular'),
+    'clearing search returns to section rows');
+  await typeSearch('Saga');
+  ok(text('#xcloudBody').includes('Stub Space Saga'), 'search again after clear');
+  await typeSearch('');
+  ok(text('#xcloudBody').includes('Jump back in'),
+    'emptying the search box returns to section rows');
+
   // Category FAB: visible only now the catalogue is displayed, menu
   // starts closed, and the menu toggles from the FAB button alone.
   ok(!doc.querySelector('#xcloudFab').hidden, 'FAB visible once the catalogue is displayed');

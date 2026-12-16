@@ -315,6 +315,13 @@ function showView(name) {
   // Home re-renders on open so its pills/quick cards always carry
   // the current settings (quality, region, codec) and plan state.
   if (name === 'home') renderHome();
+  // The banner slots live on Xcloud/Settings: repaint them on
+  // entry, and if the plan is still unknown (boot check failed)
+  // re-check now instead of leaving the banner missing.
+  if (name === 'xcloud' || name === 'settings' || name === 'home') {
+    renderBanners();
+    if (signedIn && planResult.kind === 'unknown') refreshPlan();
+  }
   window.scrollTo(0, 0);
 }
 
@@ -417,14 +424,32 @@ async function refreshProfileAndConsoles() {
 /* Plan banner — the app's parser, the keeper's emerald response       */
 /* ------------------------------------------------------------------ */
 let planResult = { kind: 'unknown' };
+let planInFlight = null;
 async function refreshPlan() {
-  try {
-    const raw = await keeper('plan');
-    planResult = parseSubscriptionPlan(raw, new Date());
-  } catch (e) {
-    planResult = { kind: 'unknown' };
-  }
-  renderBanners();
+  if (planInFlight) return planInFlight;
+  planInFlight = (async () => {
+    // One failed plan check must not hide the banner for the whole
+    // session (owner-hit live 2026-12-17: banner gone after the
+    // Home deploy — the boot check races the catalogue/profile
+    // calls on shared hosting and a single 502 left planResult
+    // 'unknown', which renders nothing, with no retry anywhere).
+    // Retry with backoff; showView also re-checks while unknown.
+    for (let attempt = 0; attempt < 4; attempt++) {
+      try {
+        const raw = await keeper('plan');
+        planResult = parseSubscriptionPlan(raw, new Date());
+        renderBanners();
+        return;
+      } catch (e) {
+        planResult = { kind: 'unknown' };
+        renderBanners();
+        if (attempt < 3) {
+          await new Promise(r => setTimeout(r, 1500 * (attempt + 1)));
+        }
+      }
+    }
+  })();
+  try { await planInFlight; } finally { planInFlight = null; }
 }
 function bannerNode() {
   if (planResult.kind === 'unknown') return null; // renders nothing, like the app
@@ -1433,6 +1458,17 @@ let xcView = { view: 'home', title: 'Xcloud', source: 'all' };
 let searchKeyword = '';
 let appliedKeyword = '';
 let searchTimer = null;
+// True when the current grid was opened BY a search (not by
+// Show all / the FAB): clearing that search must return to the
+// section rows, not strand the user in the All grid
+// (owner-reported search breakage 2026-12-17).
+let searchOpenedGrid = false;
+function leaveSearchGrid() {
+  if (searchOpenedGrid && xcView.view === 'grid') {
+    xcView = { view: 'home', title: 'Xcloud', source: 'all' };
+  }
+  searchOpenedGrid = false;
+}
 
 function sectionDataFor(source) {
   if (source && source.indexOf('genre:') === 0) {
@@ -1450,6 +1486,7 @@ function visibleTitles() {
   return list;
 }
 function openGrid(source, title) {
+  searchOpenedGrid = false;
   xcView = { view: 'grid', title, source };
   renderCatalog();
 }
@@ -1519,7 +1556,7 @@ function renderCatalog() {
     back.setAttribute('aria-label', 'Back');
     back.addEventListener('click', () => {
       // Leaving the section also leaves the search behind (app).
-      searchKeyword = ''; appliedKeyword = '';
+      searchKeyword = ''; appliedKeyword = ''; searchOpenedGrid = false;
       $('#searchBox').value = '';
       $('#searchClear').hidden = true;
       xcView = { view: 'home', title: 'Xcloud', source: 'all' };
@@ -1584,7 +1621,10 @@ $('#searchBox').addEventListener('input', (e) => {
       // Searching always covers the whole library (app).
       if (xcView.view === 'home' || xcView.source !== 'all') {
         xcView = { view: 'grid', title: 'All', source: 'all' };
+        searchOpenedGrid = true;
       }
+    } else {
+      leaveSearchGrid();
     }
     renderCatalog();
   }, 200);
@@ -1593,6 +1633,7 @@ $('#searchClear').addEventListener('click', () => {
   searchKeyword = ''; appliedKeyword = '';
   $('#searchBox').value = '';
   $('#searchClear').hidden = true;
+  leaveSearchGrid();
   renderCatalog();
 });
 $('#xcloudFabBtn').addEventListener('click', () => {
