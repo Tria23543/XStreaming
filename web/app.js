@@ -456,7 +456,7 @@ function renderBanners() {
 /* ------------------------------------------------------------------ */
 const NO_CONSOLES_TEXT = 'No consoles found on your account. If you do have an Xbox console then make sure that remote playing is enabled and that the console is visible in the official Xbox App.';
 function signedOutBox(text, buttonLabel) {
-  const box = el('div', 'state-box');
+  const box = el('div', 'state-box signed-out-box');
   box.appendChild(el('p', '', text));
   const btn = el('button', 'primary', buttonLabel || 'Login');
   btn.addEventListener('click', openSignin);
@@ -512,10 +512,17 @@ function renderConsoles() {
   const list = el('div', 'console-list');
   for (const c of consoles) {
     const card = el('div', 'console-card');
-    card.appendChild(el('h3', '', c.name || 'Xbox'));
-    card.appendChild(el('div', 'ctype', c.consoleType || ''));
+    // Decorative console visual from the approved mock; the
+    // card's text, state and button below are unchanged.
+    const visual = el('div', 'console-visual');
+    visual.setAttribute('aria-hidden', 'true');
+    visual.appendChild(el('div', 'tower'));
+    card.appendChild(visual);
+    const cardBody = el('div', 'console-body');
+    cardBody.appendChild(el('h3', '', c.name || 'Xbox'));
+    cardBody.appendChild(el('div', 'ctype', c.consoleType || ''));
     const ps = powerStateInfo(c.powerState);
-    card.appendChild(el('div', 'pstate ' + ps.cls, ps.text));
+    cardBody.appendChild(el('div', 'pstate ' + ps.cls, ps.text));
     const row = el('div', 'row');
     // The app's single card button: "Power on and start stream"
     // only when the power_on setting is on AND the console is in
@@ -531,7 +538,8 @@ function renderConsoles() {
       startStream('xhome', c.id, c.name || 'Console');
     });
     row.appendChild(play);
-    card.appendChild(row);
+    cardBody.appendChild(row);
+    card.appendChild(cardBody);
     list.appendChild(card);
   }
   body.appendChild(list);
@@ -1242,14 +1250,17 @@ function makeTile(item) {
     img.src = url; img.alt = ''; img.loading = 'lazy';
     art.appendChild(img);
   } else {
-    art.appendChild(el('span', '', item.ProductTitle || ''));
+    art.appendChild(el('span', 'art-title', item.ProductTitle || ''));
   }
   tile.appendChild(art);
   const badge = getTitleBadge(item);
-  if (badge === 'GP') tile.appendChild(el('span', 'badge', 'GAME PASS'));
-  if (badge === 'OWNED') tile.appendChild(el('span', 'badge owned', 'OWNED'));
-  if (badge === 'FREE') tile.appendChild(el('span', 'badge free', 'FREE'));
+  if (badge === 'GP') art.appendChild(el('span', 'badge', 'GAME PASS'));
+  if (badge === 'OWNED') art.appendChild(el('span', 'badge owned', 'OWNED'));
+  if (badge === 'FREE') art.appendChild(el('span', 'badge free', 'FREE'));
   tile.appendChild(el('div', 'name', item.ProductTitle || ''));
+  const playline = el('span', 'playline', '▶ Play');
+  playline.setAttribute('aria-hidden', 'true');
+  tile.appendChild(playline);
   tile.addEventListener('click', () => openTitleDetail(item));
   return tile;
 }
@@ -1538,8 +1549,50 @@ function selectControl(row, options) {
   });
   return sel;
 }
+/* Decorative row icons from the approved mock's settings list
+ * (line glyphs keyed by the existing row label; no row, option
+ * or default changes). */
+const SETTING_ICONS = {
+  'Theme': '<circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 0 1 0 18Z" fill="currentColor" stroke="none"/>',
+  'Preferred language of game': '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.6 3.8 5.7 3.8 9s-1.3 6.4-3.8 9c-2.5-2.6-3.8-5.7-3.8-9S9.5 5.6 12 3Z"/>',
+  'Resolution': '<rect x="3" y="5" width="18" height="13" rx="2"/><path d="M9 21h6"/>',
+  'Video stream format': '<path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/>',
+  'Host stream bitrate': '<path d="M4 19a9 9 0 1 1 16 0"/><path d="M12 15l4.5-4.5"/><circle cx="12" cy="15" r="1.4" fill="currentColor"/>',
+  'Cloud stream bitrate': '<path d="M4 19a9 9 0 1 1 16 0"/><path d="M12 15l4.5-4.5"/><circle cx="12" cy="15" r="1.4" fill="currentColor"/>',
+  'Audio bitrate': '<path d="M4 10v4h3l5 4V6l-5 4H4Z"/><path d="M16 9a4 4 0 0 1 0 6M18.5 6.5a8 8 0 0 1 0 11"/>',
+  'Bitrate': '<path d="M4 19a9 9 0 1 1 16 0"/><path d="M12 15l4.5-4.5"/><circle cx="12" cy="15" r="1.4" fill="currentColor"/>',
+  'Codec': '<path d="m8 6-5 6 5 6M16 6l5 6-5 6"/>',
+  'Show performance': '<path d="M4 19V9M10 19V5M16 19v-8M22 19H2"/>',
+  'Performance show style': '<path d="M4 6h16M4 12h10M4 18h13"/>',
+  'Picture settings': '<rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="9" cy="10" r="1.6"/><path d="m5 19 5-5 3 3 3-3 3 3"/>',
+  'Vibration': '<path d="M8 5v14M16 5v14M4.5 8.5v7M19.5 8.5v7"/>',
+  'Vibration mode': '<rect x="7" y="3" width="10" height="18" rx="2.5"/><path d="M11 18h2"/>',
+  'Vibration intensity': '<path d="M4 8h10M18 8h2M4 16h4M12 16h8"/><circle cx="16" cy="8" r="2.2"/><circle cx="10" cy="16" r="2.2"/>',
+  'Joystick dead zone': '<circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3"/>',
+  'Joystick edge compensation': '<circle cx="12" cy="12" r="3"/><path d="M12 3v4M12 17v4M3 12h4M17 12h4"/>',
+  'Virtual gamepad': '<path d="M6.5 8h11a4.5 4.5 0 0 1 4.4 5.6l-.7 2.6a2.4 2.4 0 0 1-4.1 1.1L15.4 16H8.6l-1.7 1.3a2.4 2.4 0 0 1-4.1-1.1l-.7-2.6A4.5 4.5 0 0 1 6.5 8Z"/><path d="M7.5 11.5v3M6 13h3"/>',
+  'Virtual Opacity': '<path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12Z"/><circle cx="12" cy="12" r="3"/>',
+  'Customize virtual buttons': '<rect x="4" y="4" width="7" height="7" rx="2"/><rect x="13" y="4" width="7" height="7" rx="2"/><rect x="4" y="13" width="7" height="7" rx="2"/><rect x="13" y="13" width="7" height="7" rx="2"/>',
+  'Set region': '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.6 3.8 5.7 3.8 9s-1.3 6.4-3.8 9c-2.5-2.6-3.8-5.7-3.8-9S9.5 5.6 12 3Z"/>',
+  'Signal server (xCloud)': '<path d="M5 12a10 10 0 0 1 14 0M8.5 15.5a5 5 0 0 1 7 0"/><circle cx="12" cy="19" r="1.3" fill="currentColor"/>',
+  'Signal server (xHome)': '<path d="M5 12a10 10 0 0 1 14 0M8.5 15.5a5 5 0 0 1 7 0"/><circle cx="12" cy="19" r="1.3" fill="currentColor"/>',
+  'Power on when streaming': '<path d="M12 3v8"/><path d="M6.3 6.5a8 8 0 1 0 11.4 0"/>',
+  'IPv6': '<circle cx="12" cy="5" r="2.5"/><circle cx="5" cy="19" r="2.5"/><circle cx="19" cy="19" r="2.5"/><path d="M12 7.5v4M12 11.5 6 16.8M12 11.5l6 5.3"/>',
+  'About': '<circle cx="12" cy="12" r="9"/><path d="M12 11v5"/><circle cx="12" cy="8" r=".8" fill="currentColor"/>',
+  'Feedback': '<path d="M21 12a8 8 0 0 1-8 8H4l2-3a8 8 0 1 1 15-5Z"/>',
+  'Sign-in link for another device': '<path d="M10 14a5 5 0 0 0 7 0l3-3a5 5 0 0 0-7-7l-1.7 1.7"/><path d="M14 10a5 5 0 0 0-7 0l-3 3a5 5 0 0 0 7 7l1.7-1.7"/>',
+  'Logout': '<path d="M15 4h3a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-3M10 8l-4 4 4 4M6 12h11"/>',
+};
 function rowShell(label, hint) {
   const wrap = el('div', 'setting-row');
+  const iconPath = SETTING_ICONS[label];
+  if (iconPath) {
+    const icon = el('span', 'row-icon');
+    icon.setAttribute('aria-hidden', 'true');
+    icon.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke-width="2"'
+      + ' stroke-linecap="round" stroke-linejoin="round">' + iconPath + '</svg>';
+    wrap.appendChild(icon);
+  }
   const left = el('div');
   left.appendChild(el('div', 'label', label));
   if (hint) left.appendChild(el('div', 'hint', hint));
@@ -1665,7 +1718,7 @@ function renderSettings() {
   }
   if (signedIn || profile) {
     const out = rowShell('Logout', profile ? 'Current user: ' + (profile.displayName || profile.gamertag || '') : 'Logout');
-    out.classList.add('link');
+    out.classList.add('link', 'danger-row');
     out.appendChild(el('span', 'chev', '›'));
     out.addEventListener('click', doLogout);
     body.appendChild(out);
@@ -2762,7 +2815,8 @@ function buildQuickMenu() {
   add('Disconnect', () => exitStream());
   add('Cancel', () => {});
   for (const [label, fn] of items) {
-    const b = el('button', 'qm-item', label);
+    const b = el('button', 'qm-item'
+      + (label.indexOf('Disconnect') === 0 ? ' qm-danger' : ''), label);
     b.addEventListener('click', () => {
       $('#quickMenuPanel').hidden = true;
       fn();

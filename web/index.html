@@ -4,22 +4,28 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="dark light">
+<meta name="theme-color" content="#070a08">
 <title>XStreaming Web</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='6' fill='%2316c60c'/%3E%3Cpath d='M6 5c3 3.8 9 10.2 12 14M18 5C15 8.8 9 15.2 6 19' stroke='%2306130a' stroke-width='2.4' fill='none' stroke-linecap='round'/%3E%3C/svg%3E">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700;800&family=Sora:wght@600;700;800&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="./app.css?v=c313074">
 </head>
 <body>
 <div id="app">
   <aside id="sidebar">
-    <div class="brand"><span class="brand-mark">▶</span> XStreaming</div>
+    <div class="brand"><span class="logo-mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="#06130a" stroke-width="2.4" stroke-linecap="round"><path d="M5 4c3.5 4.5 10.5 11.5 14 16M19 4C15.5 8.5 8.5 15.5 5 20"/></svg></span><span class="brand-text">XStreaming<small>Xbox Cloud</small></span></div>
     <nav>
-      <button class="nav-item" data-view="consoles"><span class="nav-ico">🎮</span> Consoles</button>
-      <button class="nav-item" data-view="xcloud"><span class="nav-ico">☁</span> Xcloud</button>
-      <button class="nav-item" data-view="settings"><span class="nav-ico">⚙</span> Settings</button>
+      <button class="nav-item" data-view="consoles"><span class="nav-ico"><svg viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="7" y="3" width="10" height="18" rx="2.5"/><circle cx="12" cy="17.5" r="1.4"/></svg></span>Consoles</button>
+      <button class="nav-item" data-view="xcloud"><span class="nav-ico"><svg viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17.5 19a4.5 4.5 0 0 0 .4-8.97A7 7 0 0 0 4.3 12 3.8 3.8 0 0 0 5 19Z"/></svg></span>Xcloud</button>
+      <button class="nav-item" data-view="settings"><span class="nav-ico"><svg viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 7h9M17 7h3M4 12h3M11 12h9M4 17h11M19 17h1"/><circle cx="15" cy="7" r="2.2"/><circle cx="9" cy="12" r="2.2"/><circle cx="17" cy="17" r="2.2"/></svg></span>Settings</button>
     </nav>
     <div class="sidebar-profile" id="sidebarProfile"></div>
   </aside>
 
   <main id="main">
+    <header class="topbar"><span class="logo-mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="#06130a" stroke-width="2.4" stroke-linecap="round"><path d="M5 4c3.5 4.5 10.5 11.5 14 16M19 4C15.5 8.5 8.5 15.5 5 20"/></svg></span><span class="brand-text">XStreaming<small>Xbox Cloud</small></span></header>
     <!-- Consoles (the app's Home tab) -->
     <section class="view" id="view-consoles">
       <header class="view-head"><h1>Consoles</h1></header>
@@ -48,6 +54,7 @@
     <section class="view" id="view-xcloud">
       <header class="view-head"><h1 id="xcloudTitle">Xcloud</h1></header>
       <div class="search-row">
+        <span class="search-ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.8-3.8"/></svg></span>
         <input id="searchBox" type="search" placeholder="Search games" autocomplete="off">
         <button id="searchClear" class="ghost" hidden aria-label="Clear search">✕</button>
       </div>
@@ -181,15 +188,16 @@
   </main>
 
   <nav class="tabs">
-    <button data-view="consoles"><span class="nav-ico">🎮</span><span class="nav-label">Consoles</span></button>
-    <button data-view="xcloud"><span class="nav-ico">☁</span><span class="nav-label">Xcloud</span></button>
-    <button data-view="settings"><span class="nav-ico">⚙</span><span class="nav-label">Settings</span></button>
+    <button data-view="consoles"><span class="nav-ico"><svg viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="7" y="3" width="10" height="18" rx="2.5"/><circle cx="12" cy="17.5" r="1.4"/></svg></span><span class="nav-label">Consoles</span></button>
+    <button data-view="xcloud"><span class="nav-ico"><svg viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17.5 19a4.5 4.5 0 0 0 .4-8.97A7 7 0 0 0 4.3 12 3.8 3.8 0 0 0 5 19Z"/></svg></span><span class="nav-label">Xcloud</span></button>
+    <button data-view="settings"><span class="nav-ico"><svg viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 7h9M17 7h3M4 12h3M11 12h9M4 17h11M19 17h1"/><circle cx="15" cy="7" r="2.2"/><circle cx="9" cy="12" r="2.2"/><circle cx="17" cy="17" r="2.2"/></svg></span><span class="nav-label">Settings</span></button>
   </nav>
 </div>
 
 <!-- Sign-in dialog -->
 <dialog id="signinDialog">
   <div class="dialog-head">
+    <span class="logo-mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="#06130a" stroke-width="2.4" stroke-linecap="round"><path d="M5 4c3.5 4.5 10.5 11.5 14 16M19 4C15.5 8.5 8.5 15.5 5 20"/></svg></span>
     <h2>Sign in</h2>
     <button id="btnCloseSignin" class="dialog-close" aria-label="Close">✕</button>
   </div>

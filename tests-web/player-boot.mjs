@@ -1,7 +1,7 @@
 /* Real-browser proof for the tile geometry + player boot defects
  * (owner-hit live 2026-12-10, phone width):
- *  - tile artwork must fill its card (the app's TitleItem: fixed
- *    150px art box, cover) with real landscape Image_Tile URLs;
+ *  - tile artwork must fill its card (the approved mock's 4/3
+ *    cover box) with real landscape Image_Tile URLs;
  *  - tapping a game must boot the REAL player bundle to its
  *    player route — xcloudReady posted (signalling proceeds to
  *    session create/configuration against the stub), no hash-
@@ -77,8 +77,9 @@ try {
   await page.waitForSelector('.section-row .game-tile .art img', { timeout: 20000 });
   await sleep(500);
 
-  /* Defect 2: computed layout — img box == art box, art is the
-   * app's fixed 150px. */
+  /* Tile cover: img box == art box, and the art box is the
+   * approved mock's 4/3 cover (replacing the old fixed 150px
+   * height in the 2026-12-16 restyle). */
   const tile = await page.evaluate(() => {
     const art = document.querySelector('.section-row .game-tile .art');
     const img = art.querySelector('img');
@@ -92,13 +93,41 @@ try {
     };
   });
   ok(tile.natural.w > tile.natural.h, 'tile artwork is landscape (' + tile.natural.w + 'x' + tile.natural.h + ')');
-  ok(Math.abs(tile.art.h - 150) < 1, 'art box height is the app 150px (got ' + tile.art.h + ')');
+  ok(Math.abs(tile.art.h - tile.art.w * 3 / 4) < 2,
+    'art box is the mock 4/3 cover (got ' + tile.art.w + 'x' + tile.art.h + ')');
   ok(Math.abs(tile.img.w - tile.art.w) < 1 && Math.abs(tile.img.h - tile.art.h) < 1
     && Math.abs(tile.img.x - tile.art.x) < 1 && Math.abs(tile.img.y - tile.art.y) < 1,
     'img box fills art box exactly (img ' + tile.img.w + 'x' + tile.img.h
     + ' @' + tile.img.x + ',' + tile.img.y + ' vs art ' + tile.art.w + 'x' + tile.art.h
     + ' @' + tile.art.x + ',' + tile.art.y + ')');
   ok(tile.fit === 'cover', 'img object-fit is cover');
+
+  /* Approved-design chrome at both widths: frosted floating
+   * bottom nav on the phone, side rail on desktop. */
+  const phoneNav = await page.evaluate(() => {
+    const t = document.querySelector('.tabs').getBoundingClientRect();
+    return { left: t.left, right: window.innerWidth - t.right,
+      bottom: window.innerHeight - t.bottom, h: t.height,
+      radius: getComputedStyle(document.querySelector('.tabs')).borderRadius,
+      sidebar: getComputedStyle(document.querySelector('#sidebar')).display };
+  });
+  ok(Math.abs(phoneNav.left - 12) < 1 && Math.abs(phoneNav.right - 12) < 1
+    && Math.abs(phoneNav.bottom - 10) < 1 && Math.abs(phoneNav.h - 64) < 1
+    && phoneNav.radius === '20px' && phoneNav.sidebar === 'none',
+    'phone nav is the floating frosted bar (got ' + JSON.stringify(phoneNav) + ')');
+  await page.setViewport({ width: 1280, height: 800 });
+  await sleep(300);
+  const rail = await page.evaluate(() => {
+    const sb = document.querySelector('#sidebar').getBoundingClientRect();
+    return { w: sb.width, left: sb.left,
+      tabs: getComputedStyle(document.querySelector('.tabs')).display,
+      radius: getComputedStyle(document.querySelector('#sidebar')).borderRadius };
+  });
+  ok(Math.abs(rail.w - 112) < 1 && Math.abs(rail.left - 14) < 1
+    && rail.tabs === 'none' && rail.radius === '24px',
+    'desktop nav is the floating side rail (got ' + JSON.stringify(rail) + ')');
+  await page.setViewport({ width: 390, height: 844, isMobile: true, hasTouch: true });
+  await sleep(300);
 
   /* Defect 4: start a game — real bundle must boot. */
   await page.evaluate(() => {
