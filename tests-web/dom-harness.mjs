@@ -158,9 +158,9 @@ const doc = window.document;
 
 const text = (sel) => { const n = doc.querySelector(sel); return n ? n.textContent : ''; };
 const allText = () => doc.body.textContent;
-const visible = (id) => doc.querySelector('#view-' + id).classList.contains('visible');
+const visible = (id) => { const v = doc.querySelector('#view-' + id); return !!v && v.classList.contains('visible'); };
 const notDisplayed = (sel) => window.getComputedStyle(doc.querySelector(sel)).display === 'none';
-const nav = (view) => doc.querySelector(`.tabs [data-view="${view}"]`).click();
+const nav = (view) => { const b = doc.querySelector(`.tabs [data-view="${view}"]`); if (b) b.click(); };
 const frameWin = () => doc.querySelector('#playerFrame').contentWindow;
 /* Speak to the app exactly like the player bundle does: a JSON string
  * of {type, message} through the frame's ReactNativeWebView bridge. */
@@ -188,10 +188,113 @@ if (mode === 'signedin') {
   await waitFor(() => text('#sidebarProfile').includes('StubGamer'), 'sidebar shows gamertag');
   ok(true, 'sidebar shows gamertag');
 
-  // Navigation: both navs exist with 3 items each, and the sidebar
-  // nav drives the same view switching + active state as the tab bar.
-  ok(doc.querySelectorAll('#sidebar [data-view]').length === 3, 'sidebar nav has 3 items');
-  ok(doc.querySelectorAll('.tabs [data-view]').length === 3, 'tab bar has 3 items');
+  // Home (approved mock): first tab, default landing signed in,
+  // greeting/pills/hero/quick/grids from existing data only.
+  ok(visible('home'), 'Home is the default landing when signed in');
+  ok(!!doc.querySelector('.tabs [data-view="home"]')
+    && doc.querySelector('.tabs [data-view="home"]').classList.contains('active'),
+    'Home tab active on landing');
+  ok(!!doc.querySelector('#sidebar [data-view="home"]')
+    && doc.querySelector('#sidebar [data-view="home"]').classList.contains('active'),
+    'Home rail item active on landing');
+  const homeText = text('#homeBody');
+  ok(/Good (morning|afternoon|evening), Stub Gamer/.test(homeText),
+    'Home greeting carries the profile name');
+  ok(homeText.includes('Pick up right where you left off'),
+    'Home subtitle matches the mock');
+  ok(text('.home-plan-pill').includes('Game Pass'), 'Home plan pill renders');
+  if (process.env.EXPECT_PLAN === 'active') {
+    await waitFor(() => text('.home-plan-pill').includes('Ultimate'),
+      'Home plan pill shows the active plan');
+    ok(!!doc.querySelector('.home-plan-pill')
+      && doc.querySelector('.home-plan-pill').classList.contains('plan-active'),
+      'Home plan pill active state');
+  } else {
+    await waitFor(() => text('.home-plan-pill').includes('No active plan'),
+      'Home plan pill shows no active plan');
+    ok(!!doc.querySelector('.home-plan-pill')
+      && doc.querySelector('.home-plan-pill').classList.contains('plan-none'),
+      'Home plan pill none state');
+  }
+  ok(homeText.includes('Region') && homeText.includes('Korea'),
+    'Home region pill shows the settled Korea region');
+  ok(homeText.includes('Quality') && homeText.includes('1080p HQ'),
+    'Home quality pill shows 1080p HQ');
+  // The catalogue paints progressively (popular before the MRU
+  // aux lands), so wait for the MRU itself, not just the hero.
+  await waitFor(() => text('.home-eyebrow').includes('Continue playing')
+    && text('.home-hero-title').includes('Stub Racing'),
+    'Home hero is the MRU game (Continue Playing)');
+  ok(text('.home-eyebrow').includes('Continue playing'),
+    'Home hero eyebrow is Continue playing');
+  ok(text('.home-hero-desc').includes('1080p HQ')
+    && text('.home-hero-desc').includes('20 Mbps'),
+    'Home hero desc carries quality + bitrate settings');
+  ok(!![...doc.querySelectorAll('#homeBody button')]
+    .find(b => b.textContent.includes('Play now')), 'Home hero has Play now');
+  const browseBtn = [...doc.querySelectorAll('#homeBody button')]
+    .find(b => b.textContent === 'Browse cloud games');
+  ok(!!browseBtn, 'Home hero has Browse cloud games');
+  const quickCards = [...doc.querySelectorAll('.home-quick-card')];
+  ok(quickCards.length === 3, 'Home has three quick cards');
+  ok(quickCards.map(c => c.dataset.homeGoto).join(',') === 'xcloud,consoles,settings',
+    'Home quick cards target Xcloud/Consoles/Settings');
+  ok(text('#homeBody').includes('Cloud gaming')
+    && text('#homeBody').includes('3 games, no downloads'),
+    'Home cloud quick card shows the real catalogue count');
+  ok(text('#homeBody').includes('My console')
+    && text('#homeBody').includes('Living Room Xbox'),
+    'Home console quick card shows the real console');
+  ok(text('#homeBody').includes('Stream quality')
+    && text('#homeBody').includes('1080p HQ · Auto codec'),
+    'Home quality quick card shows quality + Auto codec');
+  const homeSections = [...doc.querySelectorAll('.home-section')];
+  const jumpSection = homeSections.find(sec =>
+    sec.querySelector('.home-section-head h2').textContent === 'Jump back in');
+  ok(!!jumpSection && jumpSection.textContent.includes('Recently played')
+    && jumpSection.querySelectorAll('.game-tile').length === 1
+    && jumpSection.textContent.includes('Stub Racing'),
+    'Home Jump back in grid is the MRU list');
+  const popularHome = homeSections.find(sec =>
+    sec.querySelector('.home-section-head h2').textContent === 'Popular on cloud');
+  ok(!!popularHome && popularHome.querySelectorAll('.game-tile').length > 0,
+    'Home Popular on cloud grid populated');
+  // Quick card + hero browse navigation, and a Home tile's title
+  // detail returns to Home.
+  if (quickCards[0]) quickCards[0].click();
+  await sleep(200);
+  ok(visible('xcloud'), 'Home cloud quick card opens Xcloud');
+  nav('home');
+  await sleep(200);
+  ok(visible('home'), 'Home tab returns to Home');
+  if (browseBtn) browseBtn.click();
+  await sleep(200);
+  ok(visible('xcloud'), 'Home Browse cloud games opens Xcloud');
+  nav('home');
+  await sleep(200);
+  // Re-query: Home re-renders on open, replacing the tile nodes.
+  const jumpTile = [...doc.querySelectorAll('.home-section')]
+    .find(sec => sec.querySelector('.home-section-head h2').textContent === 'Jump back in');
+  if (jumpTile) jumpTile.querySelector('.game-tile').click();
+  await sleep(200);
+  ok(visible('title'), 'Home Jump back in tile opens title detail');
+  const homeBack = [...doc.querySelectorAll('#titleBody button')]
+    .find(b => b.textContent === '← Back');
+  if (homeBack) homeBack.click();
+  await sleep(200);
+  ok(visible('home'), 'title detail opened from Home returns to Home');
+
+  // Navigation: both navs exist with 4 items each in mock order
+  // (Home first), and the sidebar nav drives the same view
+  // switching + active state as the tab bar.
+  ok(doc.querySelectorAll('#sidebar [data-view]').length === 4, 'sidebar nav has 4 items');
+  ok(doc.querySelectorAll('.tabs [data-view]').length === 4, 'tab bar has 4 items');
+  ok([...doc.querySelectorAll('.tabs [data-view]')].map(b => b.dataset.view).join(',')
+      === 'home,consoles,xcloud,settings',
+    'tab order is Home/Consoles/Xcloud/Settings');
+  ok([...doc.querySelectorAll('#sidebar [data-view]')].map(b => b.dataset.view).join(',')
+      === 'home,consoles,xcloud,settings',
+    'rail order is Home/Consoles/Xcloud/Settings');
   doc.querySelector('#sidebar [data-view="xcloud"]').click();
   await sleep(200);
   ok(visible('xcloud'), 'sidebar nav switches to Xcloud');
@@ -244,7 +347,7 @@ if (mode === 'signedin') {
   ok(doc.querySelector('#xcloudFabMenu').hidden, 'FAB menu closes from the FAB button');
 
   // Title detail -> Start game.
-  const tile = [...doc.querySelectorAll('.game-tile')]
+  const tile = [...doc.querySelectorAll('#xcloudBody .game-tile')]
     .find(t => t.textContent.includes('Stub Racing'));
   ok(!!tile, 'Stub Racing tile exists');
   tile.click();
@@ -474,6 +577,16 @@ if (mode === 'signedin') {
 
 if (mode === 'signedout') {
   await sleep(1500);
+  ok(visible('home'), 'Home is the signed-out landing (sign-in box, no breakage)');
+  ok(text('#homeBody').includes('You are not signed in.'),
+    'Home signed-out box renders');
+  ok(!![...doc.querySelectorAll('#homeBody button')]
+    .find(b => b.textContent === 'Login'), 'Home signed-out Login button present');
+  ok(!doc.querySelector('.home-plan-pill'),
+    'no Home plan pill while signed out');
+  ok([...doc.querySelectorAll('.tabs [data-view]')].map(b => b.dataset.view).join(',')
+      === 'home,consoles,xcloud,settings',
+    'signed-out tab order is Home/Consoles/Xcloud/Settings');
   ok(allText().includes('You are not signed in. Sign in to browse the cloud game library and start playing.'),
     'Xcloud signed-out view (v6.3.28 text)');
   ok(allText().includes('No consoles found on your account.'),
@@ -552,6 +665,8 @@ if (mode === 'signedout') {
   ok(reqs.some(r => r.action === 'complete'),
     'finish paste still submits to keeper complete');
   ok(dlg.open === false, 'dialog closes after finish paste completes');
+  await sleep(300);
+  ok(visible('home'), 'completing sign-in lands on Home');
 }
 
 if (mode === 'snapshot') {
@@ -560,6 +675,9 @@ if (mode === 'snapshot') {
     'snapshot or fresh catalogue visible after boot');
   ok(allText().includes('Snapshot Console') || allText().includes('Living Room Xbox'),
     'snapshot or fresh consoles visible after boot');
+  ok(visible('home'), 'snapshot boot lands on Home');
+  ok(text('#homeBody').includes('Stub Gamer'),
+    'Home greeting paints from the snapshot profile');
 }
 
 if (mode === 'snapshotnocatalog') {
@@ -574,6 +692,10 @@ if (mode === 'snapshotnocatalog') {
     'no signed-out box while the session/catalog is still loading');
   ok(text('#consolesBody').includes('Stub Gamer'),
     'snapshot profile painted on Consoles during load');
+  ok(visible('home') && text('#homeBody').includes('Stub Gamer'),
+    'Home greeting painted from snapshot during slow catalog load');
+  ok(text('.home-hero-title').includes('Loading your games'),
+    'Home hero shows its loading state during slow catalog load');
   await waitFor(() => allText().includes('Stub Racing'), 'catalogue sections render after slow load');
   ok(allText().includes('Most popular'), 'sections render after slow load');
   ok(!doc.querySelector('#xcloudBody .spinner'), 'spinner replaced by sections');
@@ -683,7 +805,7 @@ if (mode === 'snapshotquality' || mode === 'snapshotgrow') {
 if (mode === 'streamready' || mode === 'streamfailed') {
   doc.querySelector('#sidebar [data-view="xcloud"]').click();
   await waitFor(() => allText().includes('Stub Racing'), 'catalogue renders');
-  const tile = [...doc.querySelectorAll('.game-tile')]
+  const tile = [...doc.querySelectorAll('#xcloudBody .game-tile')]
     .find(t => t.textContent.includes('Stub Racing'));
   ok(!!tile, 'Stub Racing tile exists');
   tile.click();

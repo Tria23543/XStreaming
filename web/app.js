@@ -289,12 +289,14 @@ function el(tag, cls, text) {
   return n;
 }
 const TAB_OF_VIEW = {
+  home: 'home',
   consoles: 'consoles', friends: 'consoles', achievements: 'consoles', achievement: 'consoles',
   xcloud: 'xcloud', title: 'xcloud',
   settings: 'settings', picture: 'settings', gplayouts: 'settings', gpeditor: 'settings',
   about: 'settings', feedback: 'settings', stream: null,
 };
-let currentView = 'consoles';
+let currentView = 'home';
+let titleReturnView = 'xcloud'; // tab a title detail returns to (Home or Xcloud)
 function showView(name) {
   // Leaving the stream view any other way (a tab tap, say) must still stop
   // the session, like the app's beforeRemove handler on the Stream screen.
@@ -302,7 +304,7 @@ function showView(name) {
   document.querySelectorAll('.view').forEach(v => v.classList.remove('visible'));
   const view = $('#view-' + name);
   if (view) view.classList.add('visible');
-  const tab = TAB_OF_VIEW[name];
+  const tab = name === 'title' ? titleReturnView : TAB_OF_VIEW[name];
   document.querySelectorAll('#sidebar [data-view], .tabs [data-view]').forEach(b =>
     b.classList.toggle('active', tab !== null && tab !== undefined && b.dataset.view === tab));
   currentView = name;
@@ -310,6 +312,9 @@ function showView(name) {
   // Settings re-renders on open so sign-in state (Logout row),
   // region names and the current profile are always fresh.
   if (name === 'settings') renderSettings();
+  // Home re-renders on open so its pills/quick cards always carry
+  // the current settings (quality, region, codec) and plan state.
+  if (name === 'home') renderHome();
   window.scrollTo(0, 0);
 }
 
@@ -345,8 +350,8 @@ async function boot() {
   // black for the whole mobile-data load. renderConsoles /
   // renderCatalog show snapshot content where it exists and their
   // spinner where it does not.
-  renderConsoles(); renderCatalog(); renderSidebarProfile();
-  showView('consoles');
+  renderHome(); renderConsoles(); renderCatalog(); renderSidebarProfile();
+  showView('home');
 
   let session;
   try {
@@ -373,7 +378,7 @@ async function boot() {
   // pick up signed-in state (FAB, sidebar) even if the refresh
   // below then fails, and the Xcloud spinner replaces any
   // pre-check state before the load starts.
-  renderSidebarProfile(); renderConsoles(); renderCatalog();
+  renderHome(); renderSidebarProfile(); renderConsoles(); renderCatalog();
   refreshAll();
 }
 
@@ -402,9 +407,9 @@ async function refreshProfileAndConsoles() {
     };
     consoles = (cons && cons.result) || [];
     saveSnapshot({ profile, consoles, owner: profile.gamertag });
-    renderConsoles(); renderSidebarProfile();
+    renderHome(); renderConsoles(); renderSidebarProfile();
   } catch (e) {
-    if (!profile) renderConsoles();
+    if (!profile) { renderHome(); renderConsoles(); }
   }
 }
 
@@ -449,10 +454,215 @@ function renderBanners() {
     const node = bannerNode();
     if (node) slot.appendChild(node);
   }
+  // The Home plan pill reads the same planResult (banner states
+  // and placement on Xcloud/Settings are unchanged).
+  renderHome();
 }
 
 /* ------------------------------------------------------------------ */
-/* Consoles view (the app's Home tab)                                  */
+/* Home view — the approved mock's first tab (2026-12-16): greeting,  */
+/* status pills (plan / region / quality), Continue playing hero     */
+/* from the catalogue MRU, three quick cards, Jump back in           */
+/* (recently played) and Popular on cloud. Existing data only:       */
+/* profile, planResult, settings, consoles and sectionLists — no     */
+/* new keeper actions.                                               */
+/* ------------------------------------------------------------------ */
+function homeQualityLabel() {
+  return { '1080P(HQ)': '1080p HQ', '1080P': '1080p', '720P': '720p' }[settings.resolution]
+    || settings.resolution || '';
+}
+function homeCodecLabel() {
+  if (!settings.codec) return 'Auto';
+  if (settings.codec === 'video/H265') return 'H265';
+  if (settings.codec.indexOf('video/H264') === 0) return 'H264';
+  return settings.codec;
+}
+function homeRegionLabel() {
+  const byIp = { '203.41.44.20': 'Australia', '200.221.11.101': 'Brazil',
+    '194.25.0.68': 'Europe', '210.131.113.123': 'Japan',
+    '168.126.63.1': 'Korea', '4.2.2.2': 'United States' };
+  return byIp[settings.force_region_ip] || 'Default';
+}
+function homeArtUrl(item) {
+  const raw = (item.Image_Poster && item.Image_Poster.URL)
+    || (item.Image_Tile && item.Image_Tile.URL) || '';
+  if (!raw) return '';
+  return raw.indexOf('//') === 0 ? 'https:' + raw : raw;
+}
+function renderHome() {
+  const body = $('#homeBody');
+  if (!body) return;
+  body.innerHTML = '';
+  if (sessionChecked && !signedIn && !profile) {
+    // Signed out: the same sign-in box the other tabs show; the
+    // sign-in dialog flow itself is unchanged.
+    body.appendChild(signedOutBox(
+      'You are not signed in. Sign in to browse the cloud game library and start playing.'));
+    return;
+  }
+  const hour = new Date().getHours();
+  const greeting = hour < 12 ? 'Good morning' : hour < 18 ? 'Good afternoon' : 'Good evening';
+  const name = profile ? (profile.displayName || profile.gamertag || '') : '';
+  body.appendChild(el('h1', 'home-greeting', name ? greeting + ', ' + name : greeting));
+  body.appendChild(el('p', 'home-sub',
+    'Pick up right where you left off — cloud or your own console.'));
+
+  // Status pills: plan (the plan-banner state), region, quality.
+  const pills = el('div', 'home-pills');
+  const planPill = el('span', 'home-pill home-plan-pill');
+  planPill.appendChild(el('i', 'home-pill-dot'));
+  if (planResult.kind === 'active') {
+    planPill.classList.add('plan-active');
+    const short = (planResult.planName || '').replace(/^Game Pass\s*/, '');
+    planPill.appendChild(document.createTextNode('Game Pass '));
+    planPill.appendChild(el('b', '', short || 'Active'));
+  } else if (planResult.kind === 'none') {
+    planPill.classList.add('plan-none');
+    planPill.appendChild(document.createTextNode('Game Pass '));
+    planPill.appendChild(el('b', '', 'No active plan'));
+  } else {
+    planPill.classList.add('plan-unknown');
+    planPill.appendChild(document.createTextNode('Game Pass '));
+    planPill.appendChild(el('b', '', 'Checking…'));
+  }
+  pills.appendChild(planPill);
+  const regionPill = el('span', 'home-pill');
+  regionPill.appendChild(document.createTextNode('Region '));
+  regionPill.appendChild(el('b', '', homeRegionLabel()));
+  pills.appendChild(regionPill);
+  const qualityPill = el('span', 'home-pill');
+  qualityPill.appendChild(document.createTextNode('Quality '));
+  qualityPill.appendChild(el('b', '', homeQualityLabel()));
+  pills.appendChild(qualityPill);
+  body.appendChild(pills);
+
+  // Continue playing hero: MRU first, then Popular, then any
+  // catalogue title, so the hero is never a dead placeholder once
+  // the catalogue has loaded.
+  const recent = sectionLists.recent || [];
+  const popular = sectionLists.popular || [];
+  const heroItem = recent[0] || popular[0]
+    || (sectionLists.included || [])[0] || (sectionLists.all || [])[0] || null;
+  const hero = el('div', 'home-hero');
+  const art = heroItem ? homeArtUrl(heroItem) : '';
+  if (art) {
+    const img = el('img', 'home-hero-art');
+    img.src = art; img.alt = '';
+    hero.appendChild(img);
+  } else {
+    const deco = el('div', 'home-hero-deco');
+    deco.setAttribute('aria-hidden', 'true');
+    deco.appendChild(el('div', 'home-hero-sun'));
+    deco.appendChild(el('div', 'home-hero-mountains'));
+    deco.appendChild(el('div', 'home-hero-road'));
+    hero.appendChild(deco);
+  }
+  const heroContent = el('div', 'home-hero-content');
+  heroContent.appendChild(el('div', 'home-eyebrow',
+    recent[0] ? 'Continue playing' : heroItem ? 'Popular on cloud' : 'Continue playing'));
+  if (heroItem) {
+    heroContent.appendChild(el('h2', 'home-hero-title', heroItem.ProductTitle || ''));
+    const bits = [];
+    if ((heroItem.Categories || []).length) bits.push(heroItem.Categories.join(', '));
+    if (heroItem.PublisherName) bits.push(heroItem.PublisherName);
+    const bitrate = settings.xcloud_bitrate_mode === 'custom'
+      ? ' at ' + settings.xcloud_bitrate + ' Mbps' : ' with auto bitrate';
+    const desc = (bits.length ? bits.join(' · ') + '. ' : '')
+      + 'Your stream is set to ' + homeQualityLabel() + bitrate + '.';
+    heroContent.appendChild(el('p', 'home-hero-desc', desc));
+  } else if (!catalogLoaded && catalogFailed
+      && Date.now() - catalogAttemptAt >= CATALOG_GRACE_MS) {
+    heroContent.appendChild(el('h2', 'home-hero-title', 'Cloud games unavailable'));
+    heroContent.appendChild(el('p', 'home-hero-desc',
+      'Open Xcloud to check your account permissions or region and try again.'));
+  } else if (!catalogLoaded) {
+    heroContent.appendChild(el('h2', 'home-hero-title', 'Loading your games…'));
+    heroContent.appendChild(el('p', 'home-hero-desc',
+      'Your recently played games will appear here.'));
+  } else {
+    heroContent.appendChild(el('h2', 'home-hero-title', 'No games yet'));
+    heroContent.appendChild(el('p', 'home-hero-desc',
+      'Games you play will appear here. Browse the cloud library to start.'));
+  }
+  const heroActions = el('div', 'home-hero-actions');
+  if (heroItem) {
+    const entitled = isEntitled(heroItem);
+    const play = el('button', 'primary home-hero-play', entitled ? '▶ Play now' : 'View game');
+    play.addEventListener('click', () => {
+      if (entitled) {
+        startStream('xcloud', heroItem.titleId || heroItem.XCloudTitleId,
+          heroItem.ProductTitle || 'Game');
+      } else {
+        openTitleDetail(heroItem);
+      }
+    });
+    heroActions.appendChild(play);
+  }
+  const browse = el('button', 'ghost home-hero-browse', 'Browse cloud games');
+  browse.addEventListener('click', () => showView('xcloud'));
+  heroActions.appendChild(browse);
+  heroContent.appendChild(heroActions);
+  hero.appendChild(heroContent);
+  body.appendChild(hero);
+
+  // Quick cards (the mock's three shortcuts, real subtexts).
+  const quick = el('div', 'home-quick');
+  const quickCard = (view, iconPath, title, sub) => {
+    const card = el('button', 'home-quick-card');
+    card.dataset.homeGoto = view;
+    const icon = el('span', 'home-quick-icon');
+    icon.setAttribute('aria-hidden', 'true');
+    icon.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke-width="2"'
+      + ' stroke-linecap="round" stroke-linejoin="round">' + iconPath + '</svg>';
+    card.appendChild(icon);
+    card.appendChild(el('b', '', title));
+    card.appendChild(el('span', 'home-quick-sub', sub));
+    card.addEventListener('click', () => showView(view));
+    return card;
+  };
+  quick.appendChild(quickCard('xcloud',
+    '<path d="M17.5 19a4.5 4.5 0 0 0 .4-8.97A7 7 0 0 0 4.3 12 3.8 3.8 0 0 0 5 19Z"/>',
+    'Cloud gaming',
+    catalogLoaded ? titles.length + ' games, no downloads' : 'No downloads'));
+  const firstConsole = consoles && consoles.length ? consoles[0] : null;
+  quick.appendChild(quickCard('consoles',
+    '<rect x="7" y="3" width="10" height="18" rx="2.5"/><circle cx="12" cy="17.5" r="1.4"/>',
+    'My console',
+    firstConsole
+      ? (firstConsole.name || 'Xbox') + ' · ' + powerStateInfo(firstConsole.powerState).text
+      : consoles ? 'No console found' : 'Remote play from home'));
+  quick.appendChild(quickCard('settings',
+    '<path d="M4 8h10M18 8h2M4 16h4M12 16h8"/><circle cx="16" cy="8" r="2.2"/><circle cx="10" cy="16" r="2.2"/>',
+    'Stream quality',
+    homeQualityLabel() + ' · ' + homeCodecLabel() + ' codec'));
+  body.appendChild(quick);
+
+  // Jump back in / Popular on cloud (the mock's two grids of four).
+  const homeSection = (title, side, items) => {
+    const wrap = el('div', 'home-section');
+    const head = el('div', 'home-section-head');
+    head.appendChild(el('h2', '', title));
+    head.appendChild(el('span', 'home-section-side', side));
+    wrap.appendChild(head);
+    if (!catalogLoaded) {
+      wrap.appendChild(el('div', 'spinner', 'Loading…'));
+    } else {
+      const grid = el('div', 'home-grid');
+      for (const item of items.slice(0, 4)) grid.appendChild(makeTile(item));
+      wrap.appendChild(grid);
+    }
+    return wrap;
+  };
+  if (!catalogLoaded || recent.length) {
+    body.appendChild(homeSection('Jump back in', 'Recently played', recent));
+  }
+  if (catalogLoaded && popular.length) {
+    body.appendChild(homeSection('Popular on cloud', 'Game Pass', popular));
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Consoles view                                  */
 /* ------------------------------------------------------------------ */
 const NO_CONSOLES_TEXT = 'No consoles found on your account. If you do have an Xbox console then make sure that remote playing is enabled and that the console is visible in the official Xbox App.';
 function signedOutBox(text, buttonLabel) {
@@ -915,12 +1125,14 @@ function applyCatalogData(allTitles, sectionsIds) {
   catalogFailed = false;
   if (catalogGraceTimer) { clearTimeout(catalogGraceTimer); catalogGraceTimer = null; }
   renderCatalog();
+  renderHome();
 }
 function clearCatalog() {
   titles = []; titleMap = {}; sectionLists = emptySectionLists();
   catalogSectionsIds = emptyCatalogSectionsIds();
   genreSections = []; catalogLoaded = false;
   if (catalogGraceTimer) { clearTimeout(catalogGraceTimer); catalogGraceTimer = null; }
+  renderHome();
 }
 
 async function fetchRegions(offering) {
@@ -1398,11 +1610,12 @@ document.querySelectorAll('[data-fab]').forEach(b => b.addEventListener('click',
 /* Title detail (the app's TitleDetail page)                           */
 /* ------------------------------------------------------------------ */
 function openTitleDetail(item) {
+  titleReturnView = currentView === 'home' ? 'home' : 'xcloud';
   showView('title');
   const body = $('#titleBody');
   body.innerHTML = '';
   const back = el('button', 'ghost back-btn', '← Back');
-  back.addEventListener('click', () => showView('xcloud'));
+  back.addEventListener('click', () => showView(titleReturnView));
   body.appendChild(back);
   const poster = item.Image_Poster && item.Image_Poster.URL ? 'https:' + item.Image_Poster.URL : '';
   if (poster) {
@@ -1444,7 +1657,7 @@ function openTitleDetail(item) {
     actions.appendChild(disabled);
   }
   const backBtn = el('button', 'ghost', 'Back');
-  backBtn.addEventListener('click', () => showView('xcloud'));
+  backBtn.addEventListener('click', () => showView(titleReturnView));
   actions.appendChild(backBtn);
   body.appendChild(actions);
 }
@@ -1749,7 +1962,7 @@ async function doLogout() {
   clearCatalog();
   planResult = { kind: 'unknown' };
   renderAll();
-  showView('consoles');
+  showView('home');
 }
 
 /* ------------------------------------------------------------------ */
@@ -2131,6 +2344,8 @@ $('#btnCompleteSignin').addEventListener('click', async () => {
     const session = await keeper('session').catch(() => null);
     if (session && session.xuid) xuid = session.xuid;
     dropSnapshotIfOtherAccount(xuid);
+    renderAll();
+    showView('home');
     refreshAll();
   } catch (e) {
     err.textContent = $('#pasteBox').value.includes('removed=true')
@@ -2201,8 +2416,13 @@ function applyPerfVisibility() {
   strip.classList.toggle('vertical', settings.performance_style === false);
 }
 
+let streamReturnView = null;
 function startStream(mode, targetId, targetName) {
   if (!targetId) return;
+  streamReturnView = (currentView === 'home' || currentView === 'consoles'
+      || currentView === 'xcloud')
+    ? currentView
+    : currentView === 'title' ? titleReturnView : null;
   streamCtx = { mode, targetId, targetName, status: 'connecting', powerOffOnExit: false };
   perfCarry = { br: null, decode: null };
   showView('stream');
@@ -2254,7 +2474,8 @@ function exitStream() {
   if (streamCtx && streamCtx.powerOffOnExit && streamCtx.mode === 'xhome') {
     powerConsole(streamCtx.targetId, 'TurnOff').catch(() => {});
   }
-  const backTo = streamCtx && streamCtx.mode === 'xcloud' ? 'xcloud' : 'consoles';
+  const backTo = streamReturnView
+    || (streamCtx && streamCtx.mode === 'xcloud' ? 'xcloud' : 'consoles');
   // Mirror Stream.jsx: requestExit posts 'disconnect' to the player, and
   // handleExit stops the session (DELETE) so the server frees it. A session
   // still starting is stopped too — its pending start then settles silently.
@@ -3099,6 +3320,7 @@ function stopGpLoop() {
 /* ------------------------------------------------------------------ */
 function renderAll() {
   renderSidebarProfile();
+  renderHome();
   renderConsoles();
   renderCatalog();
   renderSettings();
@@ -3109,7 +3331,7 @@ document.querySelectorAll('#sidebar [data-view], .tabs [data-view]').forEach(b =
 document.querySelectorAll('[data-back]').forEach(b =>
   b.addEventListener('click', () => {
     const view = b.closest('.view') ? b.closest('.view').id.replace('view-', '') : '';
-    showView(TAB_OF_VIEW[view] || 'consoles');
+    showView(TAB_OF_VIEW[view] || 'home');
   }));
 
 applyTheme();
