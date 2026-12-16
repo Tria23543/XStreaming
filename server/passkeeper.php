@@ -653,7 +653,16 @@ function http_request(string $method, string $url, array $headers, ?string $body
         curl_setopt($ch, CURLOPT_POSTFIELDS, $body);
     }
     $ok = curl_exec($ch);
-    if ($ok === false && $received <= 10 * 1024 * 1024) {
+    if ($received > 10 * 1024 * 1024) {
+        // Oversized upstream body: never echo a truncated body with
+        // the upstream 200 (the app's HTTP layer rejects it) — a
+        // truncated catalogue chunk read as empty and silently
+        // shrank sections (owner live 2026-12-17).
+        curl_close($ch);
+        klog('http', 'oversized_body');
+        fail('upstream_unreachable', 502, 'http');
+    }
+    if ($ok === false) {
         $errno = curl_errno($ch);
         curl_close($ch);
         klog('http', 'transport_error errno=' . $errno);
@@ -863,6 +872,27 @@ function ms_xsts(array $sisuToken, string $relyingParty): array
     return $data;
 }
 
+/** XSTS mint with per-account cache (app caches web/mp tokens in
+ * memory; keeper previously minted fresh on EVERY xbox proxy call
+ * — ~24 mints per catalogue load through shared PHP workers,
+ * starving plan/catalogue calls, owner live 2026-12-17). */
+function ms_xsts_cached(string $uid, array $vault, string $relyingParty): array
+{
+    $slot = 'xsts_' . substr(hash('sha256', $relyingParty), 0, 12) . '.enc';
+    $cached = load_json_file(user_cache_path($uid, $slot), user_wrap_key($uid));
+    if ($cached !== null && ($cached['expiresAt'] ?? 0) > time() + 60
+        && is_jwt_part($cached['xsts'] ?? null)) {
+        return $cached['xsts'];
+    }
+    $xsts = ms_xsts($vault['sisuToken'], $relyingParty);
+    $exp = strtotime((string) ($xsts['NotAfter'] ?? ''));
+    save_json_file(user_cache_path($uid, $slot), [
+        'xsts' => $xsts,
+        'expiresAt' => $exp !== false ? $exp : time() + 300,
+    ], user_wrap_key($uid));
+    return $xsts;
+}
+
 function xbl_auth_header(array $xsts): string
 {
     $uhs = $xsts['DisplayClaims']['xui'][0]['uhs'] ?? '';
@@ -936,8 +966,11 @@ function shred_file(string $p): void
 function user_destroy(string $uid): void
 {
     foreach (['vault.enc', 'vault.key', 'gs_xcloud.enc',
-              'gs_xhome.enc', 'lpt.enc'] as $name) {
+              'gs_xhome.enc', 'lpt.enc', 'plan.enc'] as $name) {
         shred_file(user_cache_path($uid, $name));
+    }
+    foreach (glob(user_dir($uid) . '/xsts_*.enc') ?: [] as $f) {
+        shred_file($f);
     }
     // Lock file and directory go last; a concurrent request for
     // this account re-creates an empty directory and then finds
@@ -1635,36 +1668,57 @@ function make_correlation_vector(): string
 function action_plan(): void
 {
     $uid = require_session();
-    $vault = require_vault($uid);
-    $mp = ms_xsts($vault['sisuToken'], 'http://mp.microsoft.com/');
-    $body = json_encode(['ProductIds' => PLAN_PRODUCT_IDS]);
-    // The app's emerald attempt sends psbox's four-header set —
-    // Authorization, Content-Type, x-ms-api-version, ms-cv —
-    // "nothing else" (src/web/index.ts runAttempt). The keeper
-    // previously sent NO ms-cv and an extra Cache-Control the app
-    // never sends on this door, and emerald answered HTTP 400
-    // (live keeper log: 'plan emerald_status_400' +
-    // 'error plan plan_check_failed', 2026-12-10, from both the
-    // real frontend and a server diagnostic). The request now
-    // matches the app's shape field for field: same URL + query,
-    // same mp-RP XSTS token, same Authorization format, same
-    // body bytes, and exactly those four headers.
-    [$status, , $data, $raw] = http_json('POST',
-        'https://emerald.xboxservices.com/xboxcomfd/entitlements/bulk?locale=en-US', [
-            'Authorization'    => xbl_auth_header($mp),
-            'Content-Type'     => 'application/json',
-            'x-ms-api-version' => '1.0',
-            'ms-cv'            => make_correlation_vector(),
-        ], $body);
-    if ($status !== 200 || $data === null) {
-        klog('plan', 'emerald_status_' . $status);
-        fail('plan_check_failed', 502, 'plan');
+    // App parity (planCache.ts): a successful check is cached 1h
+    // per account; failures never cached. Keeper previously hit
+    // mint+emerald on every page load, racing the catalogue burst
+    // on shared hosting and leaving the banner unknown all session
+    // (owner live 2026-12-17).
+    $cached = load_json_file(user_cache_path($uid, 'plan.enc'), user_wrap_key($uid));
+    if ($cached !== null && ($cached['expiresAt'] ?? 0) > time()
+        && isset($cached['raw']) && is_array($cached['raw'])) {
+        json_out($cached['raw']);
     }
-    // Raw entitlements JSON; the page parses it with the app's own
-    // plan.ts so banner semantics can never drift from the app.
-    json_out($data);
+    $vault = require_vault($uid);
+    $mp = ms_xsts_cached($uid, $vault, 'http://mp.microsoft.com/');
+    // App attempts (src/web/index.ts): A {ProductIds}, then B
+    // {productSkuIds} when A is refused 4xx (not 429) or returns
+    // unparseable; 5xx/429 stops. Same frozen emerald recipe:
+    // URL+locale, mp-RP token, exactly four headers.
+    $skuIds = [
+        ['productId' => 'CFQ7TTC0KHS0', 'skuId' => '0004'],
+        ['productId' => 'CFQ7TTC0P85B'],
+        ['productId' => 'CFQ7TTC0KGQ8'],
+        ['productId' => 'CFQ7TTC0K6L8'],
+        ['productId' => 'CFQ7TTC0K5DJ'],
+        ['productId' => 'CFQ7TTC10QFD'],
+    ];
+    $attempts = [
+        ['A', json_encode(['ProductIds' => PLAN_PRODUCT_IDS])],
+        ['B', json_encode(['productSkuIds' => $skuIds])],
+    ];
+    $cv = make_correlation_vector();
+    foreach ($attempts as [$variant, $body]) {
+        [$status, , $data] = http_json('POST',
+            'https://emerald.xboxservices.com/xboxcomfd/entitlements/bulk?locale=en-US', [
+                'Authorization'    => xbl_auth_header($mp),
+                'Content-Type'     => 'application/json',
+                'x-ms-api-version' => '1.0',
+                'ms-cv'            => $cv,
+            ], $body);
+        klog('plan', 'attempt_' . $variant . '_status_' . $status);
+        if ($status === 200 && $data !== null
+            && (isset($data['entitlements']) || isset($data['recurrences']))) {
+            save_json_file(user_cache_path($uid, 'plan.enc'), [
+                'raw' => $data, 'expiresAt' => time() + 3600,
+            ], user_wrap_key($uid));
+            json_out($data);
+        }
+        if ($status === 429 || $status >= 500 || $status === 0) {
+            break;
+        }
+    }
+    fail('plan_check_failed', 502, 'plan');
 }
-
 function action_xbox(): void
 {
     $uid = require_session();
@@ -1678,11 +1732,17 @@ function action_xbox(): void
         fail('bad_request', 400, 'xbox_proxy');
     }
     $vault = require_vault($uid);
-    $web = ms_xsts($vault['sisuToken'], 'http://xboxlive.com');
     $url = 'https://' . $host . $path;
     $body = isset($input['body']) ? json_encode($input['body']) : null;
-    $headers = [
-        'Authorization' => xbl_auth_header($web),
+    // App sends NO auth to catalog.gamepass.com (sigl/v3 are
+    // unauthenticated there); keeper attached XBL auth, which can
+    // market/entitlement-filter the catalogue smaller than app.
+    $headers = [];
+    if ($host !== 'catalog.gamepass.com') {
+        $web = ms_xsts_cached($uid, $vault, 'http://xboxlive.com');
+        $headers['Authorization'] = xbl_auth_header($web);
+    }
+    $headers += [
         'x-xbl-contract-version' => '2',
         'Cache-Control' => 'no-store, must-revalidate, no-cache',
     ];
@@ -1779,8 +1839,11 @@ function gssv_token(string $uid, array $vault, string $offering, array $input): 
     // encrypted under that account's wrap key.
     $cacheFile = user_cache_path($uid, 'gs_' . $offering . '.enc');
     $cached = load_json_file($cacheFile, user_wrap_key($uid));
+    $wantIp = (!empty($input['forceRegionIp']) && is_string($input['forceRegionIp']))
+        ? $input['forceRegionIp'] : '';
     if ($cached !== null && ($cached['expiresAt'] ?? 0) > time() + 60
-        && !empty($cached['gsToken'])) {
+        && !empty($cached['gsToken'])
+        && ($cached['forceRegionIp'] ?? '') === $wantIp) {
         return $cached['gsToken'];
     }
     $xsts = ms_xsts($vault['sisuToken'], 'http://gssv.xboxlive.com/');
@@ -1818,6 +1881,7 @@ function gssv_token(string $uid, array $vault, string $offering, array $input): 
         // page must call through this proxy); the token is.
         'offeringSettings' => $data['offeringSettings'] ?? null,
         'market'           => $data['market'] ?? null,
+        'forceRegionIp'    => $wantIp,
     ], user_wrap_key($uid));
     return $data['gsToken'];
 }

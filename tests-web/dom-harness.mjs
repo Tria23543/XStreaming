@@ -203,14 +203,17 @@ if (mode === 'signedin') {
   ok(homeText.includes('Pick up right where you left off'),
     'Home subtitle matches the mock');
   ok(text('.home-plan-pill').includes('Game Pass'), 'Home plan pill renders');
-  if (process.env.EXPECT_PLAN === 'active') {
+  if (process.env.EXPECT_PLAN === 'unknown') {
+    await waitFor(() => allText().includes("Couldn't check"), 'grey unknown banner with tap-to-retry');
+    ok(!!doc.querySelector('#bannerSlotXcloud .plan-banner.unknown'), 'unknown banner in Xcloud slot');
+  } else if (process.env.EXPECT_PLAN === 'active') {
     await waitFor(() => text('.home-plan-pill').includes('Ultimate'),
       'Home plan pill shows the active plan');
     ok(!!doc.querySelector('.home-plan-pill')
       && doc.querySelector('.home-plan-pill').classList.contains('plan-active'),
       'Home plan pill active state');
   } else {
-    await waitFor(() => text('.home-plan-pill').includes('No active plan'),
+    await waitFor(() => text('.home-plan-pill').includes(process.env.EXPECT_PLAN === 'unknown' ? 'Checking' : 'No active plan'),
       'Home plan pill shows no active plan');
     ok(!!doc.querySelector('.home-plan-pill')
       && doc.querySelector('.home-plan-pill').classList.contains('plan-none'),
@@ -309,7 +312,9 @@ if (mode === 'signedin') {
 
   // Xcloud: banner + sections + badges.
   nav('xcloud');
-  if (process.env.EXPECT_PLAN === 'active') {
+  if (process.env.EXPECT_PLAN === 'unknown') {
+    await waitFor(() => allText().includes("Couldn't check"), 'grey unknown banner on Xcloud');
+  } else if (process.env.EXPECT_PLAN === 'active') {
     await waitFor(() => allText().includes('Active'), 'green banner for active plan');
     ok(allText().includes('Ends'), 'green banner shows end date');
     ok(!allText().includes('No active Game Pass plan'), 'no red banner for active plan');
@@ -615,10 +620,10 @@ if (mode === 'signedin') {
 if (mode === 'signedout') {
   await sleep(1500);
   ok(visible('home'), 'Home is the signed-out landing (sign-in box, no breakage)');
-  ok(text('#homeBody').includes('You are not signed in.'),
-    'Home signed-out box renders');
+  ok(text('#homeBody').includes('Welcome to XStreaming'),
+    'Home signed-out Welcome card renders (app parity)');
   ok(!![...doc.querySelectorAll('#homeBody button')]
-    .find(b => b.textContent === 'Login'), 'Home signed-out Login button present');
+    .find(b => b.textContent === 'Sign in with Microsoft'), 'Home signed-out sign-in button present');
   ok(!doc.querySelector('.home-plan-pill'),
     'no Home plan pill while signed out');
   ok([...doc.querySelectorAll('.tabs [data-view]')].map(b => b.dataset.view).join(',')

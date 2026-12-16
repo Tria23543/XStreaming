@@ -85,6 +85,28 @@ function loadSettings() {
     if (byName[s.region]) s.force_region_ip = byName[s.region];
   }
   delete s.region;
+  // Sanitise (app settingStore discipline): corrupt/legacy stored
+  // values must never crash render (codec:123 killed Home).
+  const strKeys = ['theme','preferred_game_language','video_format','codec',
+    'force_region_ip','signaling_cloud','signaling_home','custom_virtual_gamepad',
+    'xhome_bitrate_mode','xcloud_bitrate_mode','audio_bitrate_mode','vibration_mode'];
+  for (const k of strKeys) if (typeof s[k] !== 'string') s[k] = DEFAULT_SETTINGS[k];
+  if (s.resolution === 720) s.resolution = '720P';
+  if (s.resolution === 1080) s.resolution = '1080P';
+  if (s.resolution === 1081) s.resolution = '1080P(HQ)';
+  if (!['720P','1080P','1080P(HQ)'].includes(s.resolution)) s.resolution = DEFAULT_SETTINGS.resolution;
+  const num = (k, lo, hi) => { const v = Number(s[k]); s[k] = Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : DEFAULT_SETTINGS[k]; };
+  num('xhome_bitrate',1,50); num('xcloud_bitrate',1,50); num('audio_bitrate',1,50);
+  num('dead_zone',0,0.5); num('edge_compensation',0,0.5);
+  num('virtual_gamepad_opacity',0,1); num('rumble_intensity',0,5);
+  for (const k of ['show_performance','performance_style','vibration','show_virtual_gamepad','power_on','ipv6'])
+    if (typeof s[k] !== 'boolean') s[k] = DEFAULT_SETTINGS[k];
+  s.display_options = { ...DEFAULT_SETTINGS.display_options,
+    ...(s.display_options && typeof s.display_options === 'object' ? s.display_options : {}) };
+  for (const k of Object.keys(DEFAULT_SETTINGS.display_options)) {
+    const v = Number(s.display_options[k]);
+    s.display_options[k] = Number.isFinite(v) ? Math.min(150, Math.max(0, v)) : DEFAULT_SETTINGS.display_options[k];
+  }
   return s;
 }
 function saveSettings(s) {
@@ -239,10 +261,15 @@ async function keeper(action, body) {
     credentials: 'same-origin',
     cache: 'no-store',
   });
-  const data = await res.json().catch(() => ({}));
+  const data = await res.json().catch(() => null);
+  if (res.ok && data === null) {
+    // Truncated/non-JSON 2xx must not read as empty success
+    // (catalogue chunk {} silently shrank sections).
+    const err = new Error('unparseable_response'); err.code = 'unparseable_response'; throw err;
+  }
   if (!res.ok) {
-    const err = new Error(data.error || ('HTTP ' + res.status));
-    err.code = data.error || res.status;
+    const err = new Error((data && data.error) || ('HTTP ' + res.status));
+    err.code = (data && data.error) || res.status;
     throw err;
   }
   return data;
@@ -296,6 +323,7 @@ const TAB_OF_VIEW = {
   about: 'settings', feedback: 'settings', stream: null,
 };
 let currentView = 'home';
+let lastConsolesRefresh = 0;
 let titleReturnView = 'xcloud'; // tab a title detail returns to (Home or Xcloud)
 function showView(name) {
   // Leaving the stream view any other way (a tab tap, say) must still stop
@@ -322,6 +350,10 @@ function showView(name) {
     renderBanners();
     if (signedIn && planResult.kind === 'unknown') refreshPlan();
   }
+  if (name === 'consoles' && signedIn && Date.now() - lastConsolesRefresh > 60000) {
+    lastConsolesRefresh = Date.now();
+    refreshProfileAndConsoles();
+  }
   window.scrollTo(0, 0);
 }
 
@@ -335,6 +367,7 @@ let signedIn = false;
 // app's pre-token state. A keeper-unreachable boot leaves this
 // false and the snapshot standing.
 let sessionChecked = false;
+let bootFailed = false;
 let xuid = null;
 let profile = null;   // {gamertag, displayName, gamerscore, pic}
 let consoles = null;  // xccs result array
@@ -348,6 +381,9 @@ async function boot() {
     if (snap.consoles) consoles = snap.consoles;
     if (snap.catalogData && Array.isArray(snap.catalogData.titles)) {
       applyCatalogData(snap.catalogData.titles, snap.catalogData.sections || {});
+    }
+    if (snap.plan && (snap.plan.kind === 'active' || snap.plan.kind === 'none')) {
+      planResult = snap.plan;
     }
   }
   // Every boot path paints every surface: a partial snapshot (the
@@ -367,6 +403,8 @@ async function boot() {
     // Keeper unreachable: keep the snapshot on screen (the app's
     // "not checked yet" state) and say so in the sidebar.
     $('#sidebarProfile').textContent = 'Could not check sign-in status.';
+    bootFailed = true;
+    renderHome(); renderConsoles(); renderCatalog();
     return;
   }
   signedIn = !!session.signedIn;
@@ -437,22 +475,39 @@ async function refreshPlan() {
     for (let attempt = 0; attempt < 4; attempt++) {
       try {
         const raw = await keeper('plan');
-        planResult = parseSubscriptionPlan(raw, new Date());
+        const parsed = parseSubscriptionPlan(raw, new Date());
+        if (parsed.kind !== 'unknown') {
+          planResult = parsed;
+          saveSnapshot({ plan: { kind: parsed.kind, planName: parsed.planName || null,
+            endLabel: parsed.endLabel || null, daysLeft: parsed.daysLeft ?? null,
+            lastPlanName: parsed.lastPlanName || null } });
+        } else if (planResult.kind === 'unknown') {
+          planResult = parsed;
+        }
         renderBanners();
         return;
       } catch (e) {
-        planResult = { kind: 'unknown' };
-        renderBanners();
+        if (planResult.kind === 'unknown') renderBanners();
+        else renderBanners();
         if (attempt < 3) {
           await new Promise(r => setTimeout(r, 1500 * (attempt + 1)));
         }
       }
     }
   })();
-  try { await planInFlight; } finally { planInFlight = null; }
+  try { await planInFlight; } finally { planInFlight = null; renderBanners(); }
 }
 function bannerNode() {
-  if (planResult.kind === 'unknown') return null; // renders nothing, like the app
+  if (planResult.kind === 'unknown') {
+    // App parity: grey banner, tap to retry (never invisible).
+    if (!signedIn) return null;
+    const box = el('button', 'plan-banner unknown');
+    box.type = 'button';
+    box.appendChild(el('div', 'plan-title', 'Game Pass plan'));
+    box.appendChild(el('div', 'plan-sub', planInFlight ? 'Loading...' : "Couldn't check • Tap to retry"));
+    box.addEventListener('click', () => refreshPlan());
+    return box;
+  }
   const box = el('div', 'plan-banner ' + (planResult.kind === 'active' ? 'active' : 'none'));
   if (planResult.kind === 'active') {
     box.appendChild(el('div', 'plan-title', planResult.planName + ' • Active'));
@@ -518,11 +573,31 @@ function renderHome() {
   const body = $('#homeBody');
   if (!body) return;
   body.innerHTML = '';
+  if (bootFailed && !profile) {
+    const card = el('div', 'welcome-card');
+    card.appendChild(el('h1', 'home-greeting', 'Could not check sign-in status.'));
+    const retry = el('button', 'primary', 'Retry');
+    retry.addEventListener('click', () => { bootFailed = false; boot(); });
+    card.appendChild(retry);
+    body.appendChild(card);
+    return;
+  }
+  if (!sessionChecked && !profile) {
+    const card = el('div', 'welcome-card');
+    card.appendChild(el('p', 'home-sub', 'Checking login status…'));
+    body.appendChild(card);
+    return;
+  }
   if (sessionChecked && !signedIn && !profile) {
-    // Signed out: the same sign-in box the other tabs show; the
-    // sign-in dialog flow itself is unchanged.
-    body.appendChild(signedOutBox(
-      'You are not signed in. Sign in to browse the cloud game library and start playing.'));
+    const card = el('div', 'welcome-card');
+    card.appendChild(el('h1', 'home-greeting', 'Welcome to XStreaming'));
+    card.appendChild(el('p', 'home-sub',
+      'Your Xbox games, streamed to this device. Sign in with your Microsoft account to play.'));
+    const btn = el('button', 'primary', 'Sign in with Microsoft');
+    btn.addEventListener('click', openSignin);
+    card.appendChild(btn);
+    card.appendChild(el('p', 'home-fine', 'Each account stays separate — friends can sign in with their own account.'));
+    body.appendChild(card);
     return;
   }
   const hour = new Date().getHours();
@@ -1079,6 +1154,7 @@ let catalogSectionsIds = { popular: [], leaving: [], mkb: [], touch: [], newIds:
 let sectionLists = { recent: [], included: [], popular: [], new: [], leaving: [], own: [], mkb: [], touch: [], all: [] };
 let genreSections = []; // [{name, data}]
 let catalogLoaded = false;
+let catalogComplete = false;
 let catalogFailed = false;
 // The app's Xcloud grace (src/pages/Cloud.jsx): a failed load is
 // not declared the moment it fails — the tab keeps its spinner
@@ -1096,7 +1172,7 @@ function emptySectionLists() {
 function emptyCatalogSectionsIds() {
   return { popular: [], leaving: [], mkb: [], touch: [], newIds: [], recentIds: [] };
 }
-function applyCatalogData(allTitles, sectionsIds) {
+function applyCatalogData(allTitles, sectionsIds, complete) {
   const safe = (allTitles || [])
     .filter(item => item && typeof item.productId === 'string')
     .map(projectTitle);
@@ -1147,6 +1223,7 @@ function applyCatalogData(allTitles, sectionsIds) {
   };
   titles = safe;
   catalogLoaded = true;
+  if (complete !== undefined) catalogComplete = !!complete;
   catalogFailed = false;
   if (catalogGraceTimer) { clearTimeout(catalogGraceTimer); catalogGraceTimer = null; }
   renderCatalog();
@@ -1183,8 +1260,9 @@ function pickRegion(regions, wantedName) {
 async function siglIds(siglId) {
   const res = await xbox('catalog.gamepass.com',
     `/sigls/v2?id=${siglId}&market=US&language=en-US`, 'GET');
-  return (Array.isArray(res) ? res : ((res && res.results) || []))
-    .map(item => item && item.id).filter(Boolean);
+  const list = Array.isArray(res) ? res : (res && res.results);
+  if (!Array.isArray(list) || !list.length) throw new Error('sigl empty');
+  return list.map(item => item && item.id).filter(Boolean);
 }
 async function fetchOfficialTitleIds() {
   const validate = (data) => {
@@ -1212,7 +1290,17 @@ async function fetchOfficialTitleIds() {
   return [];
 }
 
+let catalogGen = 0;
+let catalogInFlight = null;
 async function refreshCatalog() {
+  if (catalogInFlight) return catalogInFlight;
+  const gen = ++catalogGen;
+  catalogInFlight = refreshCatalogInner(gen).finally(() => {
+    if (catalogGen === gen) catalogInFlight = null;
+  });
+  return catalogInFlight;
+}
+async function refreshCatalogInner(gen) {
   if (!signedIn) { renderCatalog(); return; }
   catalogAttemptAt = Date.now();
   if (catalogGraceTimer) { clearTimeout(catalogGraceTimer); catalogGraceTimer = null; }
@@ -1281,6 +1369,13 @@ async function refreshCatalog() {
     for (const key of Object.keys(auxIndex)) {
       const knownPartial = hydrationPartial || aux[auxIndex[key]] === null;
       if (!knownPartial) continue;
+      // MRU order is recency: never splice stale ids behind fresh
+      // (Forza-first/Retro-demoted owner symptom). Keep painted
+      // MRU whole when fresh renders fewer.
+      if (key === 'recentIds' && rendered(out[key]) < paintedSectionCounts[key]) {
+        out[key] = paintedSections[key].slice();
+        continue;
+      }
       if (rendered(out[key]) >= paintedSectionCounts[key]) continue;
       const seen = new Set((out[key] || []).map(id => String(id).toLowerCase()));
       out[key] = [...(out[key] || []),
@@ -1307,8 +1402,10 @@ async function refreshCatalog() {
       auxOrNull(siglIds(SIGL_MKB)),
       auxOrNull(siglIds(SIGL_TOUCH)),
       auxOrNull(siglIds(SIGL_NEW)),
-      auxOrNull(gssv('cloud', host, '/v2/titles/mru?mr=25', 'GET').then(res =>
-        ((res && res.results) || []).map(item => item && item.details && item.details.productId).filter(Boolean))),
+      auxOrNull(gssv('cloud', host, '/v2/titles/mru?mr=25', 'GET').then(res => {
+        if (!res || !Array.isArray(res.results)) throw new Error('mru shape');
+        return res.results.map(item => item && item.details && item.details.productId).filter(Boolean);
+      })),
     ]);
 
     // Hydration (the app's getGamePassProducts): v2 entries merged
@@ -1360,7 +1457,11 @@ async function refreshCatalog() {
             hydrationPartial = true;
             continue;
           }
-          const products = res.Products || {};
+          if (!res.Products || typeof res.Products !== 'object') {
+            hydrationPartial = true;
+            continue;
+          }
+          const products = res.Products;
           for (const key of Object.keys(products)) {
             const p = products[key] || {};
             const lp = (p.LocalizedProperties || [])[0] || {};
@@ -1387,7 +1488,7 @@ async function refreshCatalog() {
         // already on screen stays untouched until the fresh one
         // is complete.
         if (reportProgress && coldLoad && Object.keys(merged).length) {
-          applyCatalogData(Object.values(merged), catalogSectionsIds);
+          applyCatalogData(Object.values(merged), catalogSectionsIds, false);
         }
       }
     };
@@ -1406,7 +1507,7 @@ async function refreshCatalog() {
     // hydration lands merged over the painted catalog instead, so
     // counts never shrink while the curated lists are in flight.
     applyCatalogData(hydrationPartial ? unionWithPainted(all) : all,
-      paintedSections);
+      paintedSections, false);
     const aux = await auxPromise;
     const auxPartial = aux.some(list => list === null);
     const partial = hydrationPartial || auxPartial;
@@ -1424,7 +1525,8 @@ async function refreshCatalog() {
     // hydration is authoritative even if a gallery fell back.
     const candidate = hydrationPartial ? unionWithPainted(all) : all;
     if (partial) sections = keepFullerSections(sections, candidate, aux);
-    applyCatalogData(candidate, sections);
+    if (gen !== catalogGen) return;
+    applyCatalogData(candidate, sections, true);
     // Persist: a complete catalog always replaces the snapshot.
     // A known-partial one replaces it only when the saved
     // snapshot is not fuller — fuller by title count, or holding
@@ -1599,7 +1701,7 @@ function renderCatalog() {
     const wrap = el('div', 'cloud-section');
     const head = el('div', 'cloud-section-head');
     head.appendChild(el('span', 'section-title', s.title));
-    head.appendChild(el('span', 'section-count', '(' + s.data.length + ')'));
+    head.appendChild(el('span', 'section-count', catalogComplete ? '(' + s.data.length + ')' : ''));
     const all = el('button', 'show-all', 'Show all');
     all.addEventListener('click', s.showAll);
     head.appendChild(all);
@@ -1800,6 +1902,10 @@ function selectControl(row, options) {
     saveSettings(settings);
     if (row.onChange) row.onChange();
     if (row.pair) renderSettings();
+    if (['force_region_ip','signaling_cloud','signaling_home'].includes(row.key) && signedIn) {
+      regionNames = { cloud: null, home: null };
+      refreshCatalog();
+    }
   });
   return sel;
 }
@@ -1837,7 +1943,22 @@ const SETTING_ICONS = {
   'Sign-in link for another device': '<path d="M10 14a5 5 0 0 0 7 0l3-3a5 5 0 0 0-7-7l-1.7 1.7"/><path d="M14 10a5 5 0 0 0-7 0l-3 3a5 5 0 0 0 7 7l1.7-1.7"/>',
   'Logout': '<path d="M15 4h3a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-3M10 8l-4 4 4 4M6 12h11"/>',
 };
+const SETTING_DESCS = {
+  'Theme': 'Set the app theme, takes effect immediately',
+  'Preferred language of game': 'Set language of cloud game',
+  'Resolution': 'Set resolution, support 720P/1080P/1080P(HQ)',
+  'Codec': 'Auto is recommended',
+  'Show performance': 'Always display the performance panel',
+  'Performance show style': 'Setting performance show style',
+  'Vibration intensity': 'Config vibration intensity of controller',
+  'Joystick dead zone': 'Config joystick dead zone',
+  'Virtual gamepad': 'Always display the virtual gamepad',
+  'Virtual Opacity': 'Config opacity of virtual gamepad',
+  'Audio bitrate': 'Set the streaming audio bitrate',
+  'IPv6': 'Prioritize using IPv6 connection',
+};
 function rowShell(label, hint) {
+  if (!hint) hint = SETTING_DESCS[label];
   const wrap = el('div', 'setting-row');
   const iconPath = SETTING_ICONS[label];
   if (iconPath) {
@@ -1923,7 +2044,7 @@ function renderSettings() {
   }
   // Others (the app's final group): About, Feedback, Logout.
   body.appendChild(el('div', 'settings-group', 'Others'));
-  const about = rowShell('About', 'About XStreaming\nv6.3.29');
+  const about = rowShell('About', 'About XStreaming\nv6.3.33');
   about.classList.add('link');
   about.appendChild(el('span', 'chev', '›'));
   about.addEventListener('click', () => showView('about'));
@@ -1974,7 +2095,9 @@ function renderSettings() {
     const out = rowShell('Logout', profile ? 'Current user: ' + (profile.displayName || profile.gamertag || '') : 'Logout');
     out.classList.add('link', 'danger-row');
     out.appendChild(el('span', 'chev', '›'));
-    out.addEventListener('click', doLogout);
+    out.addEventListener('click', () => {
+      if (window.confirm('Do you want to logout?')) doLogout();
+    });
     body.appendChild(out);
   }
 }
@@ -2331,6 +2454,8 @@ function openGpEditor(name) {
 /* Sign-in dialog (paste-back flow — see WEB-BUILD record)             */
 /* ------------------------------------------------------------------ */
 function openSignin() {
+  $('#pasteBox').value = '';
+  const e1 = $('#signinError1'); if (e1) e1.hidden = true;
   $('#signinStep1').hidden = false;
   $('#signinStep2').hidden = true;
   $('#signinError').hidden = true;
@@ -2349,16 +2474,34 @@ function signinStep1Error(text) {
 $('#btnOpenMicrosoft').addEventListener('click', async () => {
   const btn = $('#btnOpenMicrosoft');
   btn.disabled = true;
+  // Open synchronously in the tap handler (iOS Safari blocks
+  // popups opened after an await), then navigate it.
+  const win = window.open('about:blank', '_blank');
   try {
     const res = await keeper('start', {});
     if (!res || !res.authUrl) {
+      if (win) win.close();
       signinStep1Error('No login link available. Please go back and try again.');
       return;
     }
-    window.open(res.authUrl, '_blank', 'noopener');
+    if (!win) {
+      // Popup blocked: give a real tappable link (a user tap on
+      // an anchor is never blocked) and continue to step 2.
+      let link = $('#signinOpenLink');
+      if (!link) {
+        link = el('a', 'primary signin-open-link', 'Open Microsoft sign-in');
+        link.id = 'signinOpenLink';
+        link.target = '_blank'; link.rel = 'noopener';
+        $('#signinStep2').prepend(link);
+      }
+      link.href = res.authUrl;
+    } else {
+      win.location = res.authUrl;
+    }
     $('#signinStep1').hidden = true;
     $('#signinStep2').hidden = false;
   } catch (e) {
+    if (win) win.close();
     signinStep1Error('No login link available. Please go back and try again.');
   } finally {
     btn.disabled = false;
@@ -2369,12 +2512,21 @@ $('#btnCloseSignin').addEventListener('click', () => $('#signinDialog').close())
 $('#btnCompleteSignin').addEventListener('click', async () => {
   const err = $('#signinError');
   const pasted = $('#pasteBox').value.trim();
+  if (!pasted) {
+    err.textContent = 'Paste the final page address first.';
+    err.hidden = false;
+    return;
+  }
+  const completeBtn = $('#btnCompleteSignin');
+  if (completeBtn.disabled) return;
+  completeBtn.disabled = true;
   // The Microsoft sign-in (authorize) page address is not the
   // finish address — catch that paste here instead of sending it
   // to the keeper and reporting a misleading expiry error.
   if (pasted.includes('oauth20_authorize') || pasted.includes('code_challenge')) {
     err.textContent = "That's the sign-in page address. Sign in on that page first, then copy the final page's address (it contains oauth20_desktop and code=) — copy it quickly, Microsoft hides it after a few seconds.";
     err.hidden = false;
+    completeBtn.disabled = false;
     return;
   }
   try {
@@ -2393,6 +2545,8 @@ $('#btnCompleteSignin').addEventListener('click', async () => {
       ? 'That address no longer contains the sign-in code — Microsoft hides it a few seconds after the page opens. Try again and copy the address straight away.'
       : 'That address did not complete sign-in (it may have expired — sign-in links live about 10 minutes). Try again from the start.';
     err.hidden = false;
+  } finally {
+    $('#btnCompleteSignin').disabled = false;
   }
 });
 
@@ -2410,6 +2564,7 @@ if (navigator.getBattery) {
   }).catch(() => {});
 }
 let tipsShown = false;
+let perfVisibleSession = null;
 let alertCallback = null;
 let toastTimer = null;
 
@@ -2453,7 +2608,9 @@ function applyVideoFormat() {
 }
 function applyPerfVisibility() {
   const strip = $('#perfStrip');
-  strip.hidden = !settings.show_performance;
+  const want = perfVisibleSession !== null ? perfVisibleSession : settings.show_performance;
+  const connected = streamCtx && streamCtx.status === 'connected';
+  strip.hidden = !(want && connected && strip.textContent);
   strip.classList.toggle('vertical', settings.performance_style === false);
 }
 
@@ -2465,6 +2622,8 @@ function startStream(mode, targetId, targetName) {
     ? currentView
     : currentView === 'title' ? titleReturnView : null;
   streamCtx = { mode, targetId, targetName, status: 'connecting', powerOffOnExit: false };
+  tipsShown = false;
+  perfVisibleSession = null;
   perfCarry = { br: null, decode: null };
   showView('stream');
   $('#streamConnecting').hidden = false;
@@ -3036,10 +3195,9 @@ function buildQuickMenu() {
   const add = (label, fn) => items.push([label, fn]);
   if (connected) {
     add('Toggle Stats', () => {
-      settings.show_performance = !settings.show_performance;
-      saveSettings(settings);
+      const cur = perfVisibleSession !== null ? perfVisibleSession : settings.show_performance;
+      perfVisibleSession = !cur;
       applyPerfVisibility();
-      renderSettings();
     });
     for (const [label, value] of [['Fit', ''], ['Stretch', 'Stretch'], ['Zoom', 'Zoom'],
       ['16:10', '16:10'], ['18:9', '18:9'], ['21:9', '21:9'], ['4:3', '4:3']]) {
@@ -3372,9 +3530,16 @@ document.querySelectorAll('#sidebar [data-view], .tabs [data-view]').forEach(b =
 document.querySelectorAll('[data-back]').forEach(b =>
   b.addEventListener('click', () => {
     const view = b.closest('.view') ? b.closest('.view').id.replace('view-', '') : '';
-    showView(TAB_OF_VIEW[view] || 'home');
+    showView(view === 'achievement' ? 'achievements' : (TAB_OF_VIEW[view] || 'home'));
   }));
 
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState !== 'visible' || !signedIn) return;
+  const snap = loadSnapshot();
+  const age = snap && snap.savedAt ? Date.now() - snap.savedAt : Infinity;
+  if (age > 15 * 60 * 1000) refreshCatalog();
+  if (planResult.kind === 'unknown') refreshPlan();
+});
 applyTheme();
 renderSettings();
 boot();
