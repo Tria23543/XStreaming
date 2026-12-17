@@ -1196,7 +1196,7 @@ if (mode === 'snapshotquality' || mode === 'snapshotgrow') {
 /* State-machine branches of the session flow, each against a stub run
  * with the matching STUB_STATE_MODE. Reduced boot: catalogue -> title
  * -> Start game -> drive the real player protocol. */
-if (mode === 'streamready' || mode === 'streamfailed' || mode === 'streamconnectfail') {
+if (mode === 'streamready' || mode === 'streamfailed' || mode === 'streamconnectfail' || mode === 'streamoverwrite') {
   doc.querySelector('#sidebar [data-view="xcloud"]').click();
   await waitFor(() => allText().includes('Stub Racing'), 'catalogue renders');
   const tile = [...doc.querySelectorAll('#xcloudBody .game-tile')]
@@ -1214,7 +1214,43 @@ if (mode === 'streamready' || mode === 'streamfailed' || mode === 'streamconnect
   ok(true, 'player bridge installed in frame');
   watchFramePosts();
   playerSend('xcloudReady');
-  if (mode === 'streamready') {
+  if (mode === 'streamoverwrite') {
+    // First create Fails (tracking-session overwrite); the page
+    // must list active, DELETE the stale session, retry create
+    // and reach startSessionEnd with NO alert shown.
+    await waitFor(() => framePosts().some(p => p.type === 'startSessionEnd'),
+      'startSessionEnd after overwrite retry');
+    ok(true, 'startSessionEnd after overwrite retry');
+    ok(doc.querySelector('#alertModal').hidden,
+      'no overwrite alert shown to user');
+    const reqs = await getRequests();
+    const plays = reqs.filter(r => r.action === 'gssv' && r.path && r.path.endsWith('/play'));
+    ok(plays.length === 2, 'create retried exactly once, got ' + plays.length);
+    ok(reqs.some(r => r.action === 'gssv' && r.path === '/v5/sessions/cloud/active'),
+      'active sessions listed');
+    ok(reqs.some(r => r.action === 'gssv' && r.method === 'DELETE'
+      && r.path === '/v5/sessions/cloud/SESSION_OLD'),
+      'stale SESSION_OLD deleted');
+    ok(reqs.some(r => r.action === 'gssv' && r.method === 'DELETE'
+      && r.path === '/v5/sessions/cloud/SESSION1'),
+      'failed SESSION1 deleted');
+    // Delete-on-exit: Disconnect must DELETE SESSION2 and only
+    // then return to Xcloud.
+    doc.querySelector('#btnQuickMenu').click();
+    await sleep(200);
+    [...doc.querySelectorAll('#quickMenuPanel .qm-item')]
+      .find(b => b.textContent === 'Disconnect').click();
+    await waitForAsync(async () => {
+      const r2 = await getRequests();
+      return r2.some(r => r.action === 'gssv' && r.method === 'DELETE'
+        && r.path === '/v5/sessions/cloud/SESSION2');
+    }, 'SESSION2 DELETE on disconnect');
+    ok(true, 'SESSION2 DELETE on disconnect');
+    await sleep(300);
+    ok(visible('xcloud'), 'disconnect returns to Xcloud after delete');
+    ok(!doc.documentElement.classList.contains('stream-chrome-collapse'),
+      'chrome-collapse class removed on exit');
+  } else if (mode === 'streamready') {
     await waitFor(() => framePosts().some(p => p.type === 'startSessionEnd'),
       'startSessionEnd arrives after the connect handshake');
     ok(true, 'startSessionEnd arrives after the connect handshake');

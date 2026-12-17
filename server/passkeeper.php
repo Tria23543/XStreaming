@@ -3221,6 +3221,39 @@ function action_streamdiagread(): void
     json_out(['events' => streamdiag_load($uid)]);
 }
 
+/** Beacon session delete on pagehide: the page is going away, so
+ * fetch cannot be trusted to finish; sendBeacon (text/plain JSON,
+ * same-origin, session cookie) lands here and the keeper performs
+ * the upstream DELETE with the account's streaming token. Strict
+ * shape: offering vocabulary, validated Xbox host, session id
+ * charset. Always 204 — a beacon cannot read a response anyway,
+ * and a failed delete is recovered by the overwrite-retry path. */
+function action_streamstop(): void
+{
+    $uid = require_session();
+    require_same_origin();
+    $input = read_json_body();
+    $offering = (string) ($input['offering'] ?? '');
+    $host = validated_host((string) ($input['host'] ?? ''), false);
+    $sessionId = (string) ($input['sessionId'] ?? '');
+    if (!in_array($offering, ['xcloud', 'xhome'], true)
+        || $host === null
+        || preg_match('/^[A-Za-z0-9._-]{1,128}$/', $sessionId) !== 1) {
+        fail('bad_request', 400, 'streamstop');
+    }
+    $vault = require_vault($uid);
+    $gsToken = gssv_token($uid, $vault, $offering, $input);
+    $type = $offering === 'xcloud' ? 'cloud' : 'home';
+    http_json('DELETE',
+        'https://' . $host . '/v5/sessions/' . $type . '/' . $sessionId,
+        ['Authorization' => 'Bearer ' . $gsToken,
+         'Cache-Control' => 'no-store, must-revalidate, no-cache'],
+        null, true);
+    http_response_code(204);
+    header('Cache-Control: no-store');
+    exit;
+}
+
 function read_json_body(): array
 {
     $raw = file_get_contents('php://input');
@@ -3242,7 +3275,7 @@ try {
     // session. Delta re-review: streamregions is POST-only too —
     // it can trigger a GSSV login, which mints and caches a
     // streaming token, so it is treated as state-changing.)
-    $stateChanging = ['start', 'complete', 'xbox', 'gssv', 'streamconnect', 'logout', 'streamregions', 'handoff', 'streamdiag'];
+    $stateChanging = ['start', 'complete', 'xbox', 'gssv', 'streamconnect', 'logout', 'streamregions', 'handoff', 'streamdiag', 'streamstop'];
     if (in_array($action, $stateChanging, true)) {
         require_post();
     }
@@ -3264,6 +3297,7 @@ try {
         case 'logout':   action_logout();   break;
         case 'streamdiag':     action_streamdiag();     break;
         case 'streamdiagread': action_streamdiagread(); break;
+        case 'streamstop': action_streamstop(); break;
         default:
             fail('unknown_action', 404, 'router');
     }

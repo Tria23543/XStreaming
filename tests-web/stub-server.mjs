@@ -207,7 +207,7 @@ const MRU_EMPTY_ENV = Number(process.env.STUB_EMPTY_MRU_TIMES || 0);
 let mruFailuresLeft = MRU_FAILURES_ENV;
 let mruEmptyLeft = MRU_EMPTY_ENV;
 const REQUESTS = [];
-const sessionState = { polls: 0, connected: false };
+const sessionState = { polls: 0, connected: false, plays: 0, oldDeleted: false };
 let chunkAttempts = 0;
 
 function json(res, obj, status = 200) {
@@ -369,14 +369,32 @@ function keeper(req, res, url) {
           const type = path.includes('/home/') ? 'home' : 'cloud';
           sessionState.polls = 0;
           sessionState.connected = false;
+          sessionState.plays++;
+          // STUB_STATE_MODE=overwrite: first create gets SESSION1
+          // whose state Fails with the tracking-session overwrite;
+          // the retry (after active-list + DELETE of SESSION_OLD)
+          // gets SESSION2 and provisions normally.
+          const id = STATE_MODE === 'overwrite' && sessionState.plays > 1
+            ? 'SESSION2' : 'SESSION1';
+          sessionState.currentId = id;
           // The real service's sessionPath has no leading slash —
           // the app takes split('/')[3] as the session id.
-          return json(res, { sessionPath: `v5/sessions/${type}/SESSION1` }, 202);
+          return json(res, { sessionPath: `v5/sessions/${type}/${id}` }, 202);
+        }
+        if (path.endsWith('/active')) {
+          return json(res, { sessions: sessionState.oldDeleted
+            ? [] : [{ sessionPath: 'v5/sessions/cloud/SESSION_OLD' }] });
         }
         if (path.endsWith('/state')) {
           sessionState.polls++;
           if (STATE_MODE === 'failed') {
             return json(res, { state: 'Failed', errorDetails: { message: 'Stub session failure' } });
+          }
+          if (STATE_MODE === 'overwrite' && sessionState.currentId === 'SESSION1') {
+            return json(res, { state: 'Failed', errorDetails: { message:
+              'Type: ServerError : InternalCode :-2089418751 : Details '
+              + '-2089418751 at xbox\\streaming\\managementservice\\xbox '
+              + 'Attempted to overwrite current tracking session.' } });
           }
           if (STATE_MODE === 'ready') {
             return json(res, { state: sessionState.connected ? 'Provisioned' : 'ReadyToConnect' });
@@ -402,7 +420,10 @@ function keeper(req, res, url) {
           return json(res, { exchangeResponse: ICE_EXCHANGE });
         }
         if (path.endsWith('/keepalive')) { res.writeHead(200); return res.end(); }
-        if (method === 'DELETE') return json(res, {});
+        if (method === 'DELETE') {
+          if (path.endsWith('/SESSION_OLD')) sessionState.oldDeleted = true;
+          return json(res, {});
+        }
         return json(res, { error: 'stub_unhandled' }, 404);
       }
       default: return json(res, { error: 'unknown_action' }, 404);

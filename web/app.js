@@ -2983,6 +2983,32 @@ function enterStreamFullscreen() {
     lockLandscape();
   }
 }
+/* Safari tab/address-bar auto-hide: iPhone Safari has no element
+ * fullscreen, but its chrome collapses when the page scrolls
+ * (owner saw it hidden once). Make the document 2px taller than
+ * the large viewport during a stream and scroll that sliver on
+ * Play and on rotate; Safari treats it as a user scroll and
+ * minimises its bars. Pad touches preventDefault, so gameplay
+ * cannot scroll the page back. Best-effort: if Safari refuses
+ * (it may, without a real swipe), layout still fits the visible
+ * viewport via --stream-h and Add-to-Home-Screen remains the
+ * guaranteed no-chrome route. */
+function collapseSafariChrome() {
+  try {
+    document.documentElement.classList.add('stream-chrome-collapse');
+    setTimeout(() => { try { window.scrollTo(0, 2); } catch (e) {} }, 60);
+    setTimeout(() => { try { window.scrollTo(0, 2); } catch (e) {} }, 350);
+  } catch (e) { /* best-effort */ }
+}
+function restoreSafariChrome() {
+  try {
+    document.documentElement.classList.remove('stream-chrome-collapse');
+    window.scrollTo(0, 0);
+  } catch (e) { /* best-effort */ }
+}
+window.addEventListener('orientationchange', () => {
+  if (streamCtx) collapseSafariChrome();
+});
 function exitStreamFullscreen() {
   try {
     const o = window.screen && window.screen.orientation;
@@ -3050,6 +3076,7 @@ function startStream(mode, targetId, targetName) {
   // (where supported) before any async stream work starts.
   syncStreamViewport();
   enterStreamFullscreen();
+  collapseSafariChrome();
   $('#streamConnecting').hidden = false;
   $('#streamConnecting').textContent = 'Connecting…';
   $('#streamFailed').hidden = true;
@@ -3094,7 +3121,7 @@ function startStream(mode, targetId, targetName) {
   setTimeout(() => { f.src = playerUrl; }, 30);
   applyVideoFormat();
 }
-function exitStream() {
+async function exitStream() {
   if (streamCtx && streamCtx.powerOffOnExit && streamCtx.mode === 'xhome') {
     powerConsole(streamCtx.targetId, 'TurnOff').catch(() => {});
   }
@@ -3108,8 +3135,17 @@ function exitStream() {
     postToPlayer('disconnect', {});
     const session = streamSession;
     streamSession = null;
-    session.stopStream().catch(() => {});
+    // Await the server-side DELETE (bounded) before returning:
+    // fire-and-forget left the tracking session alive when the
+    // next Play came quickly, and create then failed with
+    // 'Attempted to overwrite current tracking session'
+    // (owner-hit 2026-12-17). 4s cap so exit never hangs.
+    await Promise.race([
+      session.stopStream().catch(() => {}),
+      sleepMs(4000),
+    ]);
   }
+  restoreSafariChrome();
   streamCtx = null;
   exitStreamFullscreen();
   stopGpLoop();
@@ -3266,6 +3302,46 @@ function computeIceCandidates(exchangeResponse) {
   return newCandidates;
 }
 
+/* Last session this browser created, persisted so a page close
+ * that lost the DELETE can still be cleaned up next visit, and
+ * so pagehide can beacon the delete. Ids/host only, no tokens. */
+const REMEMBERED_SESSION_KEY = 'xs.lastSession';
+function rememberSession(offering, host, sessionId) {
+  try {
+    localStorage.setItem(REMEMBERED_SESSION_KEY,
+      JSON.stringify({ offering, host, sessionId }));
+  } catch (e) { /* storage unavailable */ }
+}
+function rememberedSession() {
+  try {
+    const v = JSON.parse(localStorage.getItem(REMEMBERED_SESSION_KEY) || 'null');
+    return (v && v.sessionId && v.host && v.offering) ? v : null;
+  } catch (e) { return null; }
+}
+function forgetRememberedSession(sessionId) {
+  const v = rememberedSession();
+  if (v && v.sessionId === sessionId) {
+    try { localStorage.removeItem(REMEMBERED_SESSION_KEY); } catch (e) {}
+  }
+}
+/* Page close / tab discard mid-stream: beacon the DELETE to the
+ * keeper (sendBeacon survives unload; fetch does not). The
+ * keeper performs the upstream DELETE with the account token. */
+window.addEventListener('pagehide', () => {
+  const session = streamSession;
+  const target = (session && session.sessionId)
+    ? { offering: session.offering, host: session.host,
+        sessionId: session.sessionId }
+    : rememberedSession();
+  if (!target || !navigator.sendBeacon) return;
+  try {
+    const payload = JSON.stringify({ ...target,
+      forceRegionIp: settings.force_region_ip || undefined });
+    navigator.sendBeacon(`${KEEPER}?action=streamstop`,
+      new Blob([payload], { type: 'text/plain' }));
+  } catch (e) { /* best-effort */ }
+});
+
 class StreamSession {
   // offering is the keeper vocabulary ('xcloud' | 'xhome'); type is the
   // session path segment the service itself uses ('cloud' | 'home').
@@ -3284,6 +3360,31 @@ class StreamSession {
   // Mirrors XcloudApi.startSession: create, wait out the state machine,
   // then fetch and return the configuration the player starts from.
   async startSession(targetId) {
+    try {
+      return await this.startSessionOnce(targetId);
+    } catch (e) {
+      const msg = typeof e === 'string' ? e : ((e && e.message) || '');
+      if (this.stopped || !/overwrite current tracking session|-2089418751/.test(msg)) throw e;
+      // Stale own tracking session (previous exit/delete lost, or
+      // the app/another tab played last): delete the failed
+      // session, every active session for this offering, and the
+      // remembered one, then retry create ONCE. The user never
+      // sees the overwrite error for their own stale session.
+      const failedId = this.sessionId;
+      this.sessionId = '';
+      const active = await this.activeSessionIds();
+      const remembered = rememberedSession();
+      const ids = [...new Set([failedId, ...active,
+        remembered && remembered.sessionId].filter(Boolean))];
+      streamDiag({ stage: 'session_overwrite_retry',
+        activeCount: active.length, deleteCount: ids.length });
+      for (const id of ids) await this.deleteSessionId(id);
+      await sleepMs(1000);
+      if (this.stopped) throw '';
+      return this.startSessionOnce(targetId);
+    }
+  }
+  async startSessionOnce(targetId) {
     const osName = sessionOsName();
     const deviceInfo = {
       appInfo: {
@@ -3330,6 +3431,7 @@ class StreamSession {
     const sessionId = typeof sessionPath === 'string' ? sessionPath.split('/')[3] : '';
     if (!sessionId) throw new Error('Streaming failed');
     this.sessionId = sessionId;
+    rememberSession(this.offering, this.host, sessionId);
     await this.waitState();
     if (this.stopped) throw '';
     return this.call('GET', `${this.sessionPath()}/configuration`);
@@ -3426,7 +3528,37 @@ class StreamSession {
   async stopStream() {
     this.stopped = true;
     if (!this.sessionId) return;
+    const id = this.sessionId;
     await this.call('DELETE', this.sessionPath());
+    forgetRememberedSession(id);
+  }
+  // Session ids from GET /v5/sessions/{type}/active (the app's
+  // getActiveSessions). Shape-tolerant: array or {sessions:[...]},
+  // entries carrying sessionPath or sessionId/id.
+  async activeSessionIds() {
+    try {
+      const res = await this.call('GET', `${this.basePath()}/active`);
+      const list = Array.isArray(res) ? res
+        : (res && Array.isArray(res.sessions) ? res.sessions : []);
+      const ids = [];
+      for (const entry of list) {
+        if (!entry) continue;
+        if (typeof entry === 'string') { ids.push(entry); continue; }
+        if (typeof entry.sessionPath === 'string') {
+          const id = entry.sessionPath.split('/')[3];
+          if (id) ids.push(id);
+        } else if (entry.sessionId || entry.id) {
+          ids.push(String(entry.sessionId || entry.id));
+        }
+      }
+      return ids;
+    } catch (e) { return []; }
+  }
+  async deleteSessionId(id) {
+    if (!id) return;
+    try { await this.call('DELETE', `${this.basePath()}/${id}`); }
+    catch (e) { /* already gone is fine */ }
+    forgetRememberedSession(id);
   }
 }
 

@@ -550,6 +550,10 @@ button.danger { color: #ffb3b3; }
    bottom 5, zIndex 10); Disconnect lives inside that menu. The
    restyle gives that button and the HUD surfaces the mock's
    frosted-glass treatment without moving or resizing anything. */
+/* Safari chrome-collapse: document a sliver taller than the
+ * large viewport during a stream so the programmatic scroll in
+ * collapseSafariChrome() can trigger Safari's bar auto-hide. */
+html.stream-chrome-collapse body { min-height: calc(100vh + 2px); }
 #view-stream.visible { display: block; max-width: none; margin: 0;
   position: fixed; inset: 0; z-index: 30; background: #000; animation: none;
   /* Exactly the visible viewport: dvh shrinks with browser
