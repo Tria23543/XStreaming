@@ -227,6 +227,7 @@ function keeper(req, res, url) {
       method: input.method, body: input.body, headers: input.headers,
       sessionId: input.sessionId,
       forceRegionIp: input.forceRegionIp,
+      event: input.event,
     });
     switch (action) {
       case 'session': return json(res, SIGNED_IN
@@ -240,6 +241,21 @@ function keeper(req, res, url) {
         if (!SIGNED_IN) return json(res, { error: 'not_signed_in' }, 401);
         return json(res, { url: 'http://localhost/api/passkeeper.php?action=adopt&t=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef' });
       case 'logout': return json(res, { signedIn: false });
+      case 'streamdiag': {
+        // Mirror the real keeper's codes-only door: flat scalars,
+        // code-like strings; anything SDP/address-shaped refuses.
+        const ev = input.event;
+        const clean = ev && typeof ev === 'object' && !Array.isArray(ev)
+          && Object.keys(ev).length <= 40
+          && typeof ev.stage === 'string'
+          && Object.entries(ev).every(([k, v]) =>
+            /^[a-zA-Z][a-zA-Z0-9_]{0,31}$/.test(k)
+            && (typeof v === 'boolean' || typeof v === 'number'
+              || (typeof v === 'string'
+                && /^[A-Za-z0-9_.\-+]{1,48}(,[A-Za-z0-9_.\-+]{1,24})*$/.test(v))));
+        if (!clean) return json(res, { error: 'bad_request' }, 400);
+        return json(res, { stored: true });
+      }
       case 'plan': {
         const respond = () => {
           if (planFailuresLeft > 0) {

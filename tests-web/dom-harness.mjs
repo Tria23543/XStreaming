@@ -576,6 +576,39 @@ if (mode === 'signedin') {
   }, 'keepalive posted to the session');
   ok(true, 'keepalive posted to the session');
 
+  // Stream diag: parent stage events + player-frame events forward
+  // to the keeper store, codes/counts only (no candidate addresses).
+  playerSend('streamDiag', { stage: 'pc_state', iceState: 'checking',
+    peerState: 'connecting', signalingState: 'stable' });
+  playerSend('streamDiag', { stage: 'stats', pairInProgress: 2,
+    nominated: 'none', dtls: 'new', videoFrames: 0 });
+  await waitForAsync(async () => {
+    reqs = await getRequests();
+    const stages = reqs.filter(r => r.action === 'streamdiag')
+      .map(r => r.event && r.event.stage);
+    return stages.includes('pc_state') && stages.includes('stats')
+      && stages.includes('ice_remote_received');
+  }, 'stream diag events forwarded to keeper');
+  const diagEvents = reqs.filter(r => r.action === 'streamdiag').map(r => r.event);
+  const diagStages = diagEvents.map(e => e && e.stage);
+  ok(diagStages.includes('stream_start'), 'diag stream_start stored');
+  ok(diagStages.includes('session_configuration'), 'diag session_configuration stored');
+  ok(diagStages.includes('sdp_answer'), 'diag sdp_answer stored');
+  ok(diagStages.includes('ice_local_sent'), 'diag ice_local_sent stored');
+  ok(diagStages.includes('ice_remote_received'), 'diag ice_remote_received stored');
+  ok(diagStages.includes('pc_state') && diagStages.includes('stats'),
+    'player-frame diag events forwarded');
+  const localSent = diagEvents.find(e => e.stage === 'ice_local_sent');
+  ok(localSent && localSent.localTotal === 1 && localSent.localHost === 1
+    && localSent.localSrflx === 0, 'diag local candidate type counts');
+  const remoteRecv = diagEvents.find(e => e.stage === 'ice_remote_received');
+  ok(remoteRecv && remoteRecv.remoteTotal === 4 && remoteRecv.remoteHost === 4,
+    'diag remote candidate type counts');
+  ok(!JSON.stringify(diagEvents).includes('10.0.0.5')
+    && !JSON.stringify(diagEvents).includes('192.168.1.10')
+    && !JSON.stringify(diagEvents).includes('194.177.160.159'),
+    'diag carries no candidate addresses');
+
   playerSend('connectionstate', 'connected');
   await sleep(300);
   ok(doc.querySelector('#streamConnecting').hidden, 'connecting hides on connected');

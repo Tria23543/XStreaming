@@ -135,6 +135,15 @@ out=$(curl -s -X POST "$K?action=complete" -H 'Content-Type: application/json' \
   -d '{"redirectUrl":"https://login.live.com/oauth20_desktop.srf?removed=true"}')
 echo "$out" | grep -q 'bad_redirect'; check "scrubbed finish address (removed=true) rejected" $?
 
+# 11. Stream diag store is account-private: write and read both
+#     refuse signed-out; write is POST-only.
+code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$K?action=streamdiag" -H 'Content-Type: application/json' -H "Origin: $ORIGIN" -d '{"event":{"stage":"stats"}}')
+[ "$code" = "401" ]; check "streamdiag write refuses signed-out (401)" $?
+code=$(curl -s -o /dev/null -w '%{http_code}' "$K?action=streamdiagread")
+[ "$code" = "401" ]; check "streamdiag read refuses signed-out (401)" $?
+code=$(curl -s -o /dev/null -w '%{http_code}' "$K?action=streamdiag")
+[ "$code" = "405" ]; check "streamdiag write is POST-only (405)" $?
+
 echo "---"
 echo "passed=$pass failed=$fail"
 [ "$fail" = "0" ]

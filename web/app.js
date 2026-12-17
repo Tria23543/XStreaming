@@ -2860,6 +2860,29 @@ function postToPlayer(type, value) {
   const f = $frame();
   if (f && f.contentWindow) f.contentWindow.postMessage(JSON.stringify({ type, value }), '*');
 }
+// Codes-only stream diagnostics: the player frame posts streamDiag
+// events (stage/state/candidate-type counts — see stream/index.html)
+// and the parent adds its own stage events; both forward to the
+// keeper's per-account store so a stuck-Connecting stream can be
+// read back signed-in instead of guessed at. Fire-and-forget: a
+// diag failure must never disturb the stream.
+function streamDiag(event) {
+  try {
+    keeper('streamdiag', { event }).catch(() => {});
+  } catch (e) { /* never disturb the stream */ }
+}
+function candidateTypeCounts(list) {
+  const counts = { total: 0, host: 0, srflx: 0, relay: 0, prflx: 0, other: 0, end: 0 };
+  for (const item of Array.isArray(list) ? list : []) {
+    const c = item && typeof item.candidate === 'string' ? item.candidate : '';
+    if (c === 'a=end-of-candidates' || c === '') { counts.end++; continue; }
+    counts.total++;
+    const m = / typ (\w+)/.exec(c);
+    const typ = m ? m[1] : 'other';
+    if (counts[typ] !== undefined) counts[typ]++; else counts.other++;
+  }
+  return counts;
+}
 function showToast(text, ms) {
   const t = $('#streamToast');
   t.textContent = text;
@@ -2907,6 +2930,15 @@ function startStream(mode, targetId, targetName) {
     ? currentView
     : currentView === 'title' ? titleReturnView : null;
   streamCtx = { mode, targetId, targetName, status: 'connecting', powerOffOnExit: false };
+  streamDiag({ stage: 'stream_start', mode,
+    resolution: String(settings.resolution).replace(/[^A-Za-z0-9]/g, ''),
+    codec: settings.codec ? 'set' : 'auto',
+    bitrateMode: settings.xcloud_bitrate_mode,
+    bitrate: settings.xcloud_bitrate,
+    signaling: String(mode === 'xcloud' ? settings.signaling_cloud
+      : settings.signaling_home).replace(/[^A-Za-z0-9]/g, '_'),
+    forceRegion: settings.force_region_ip ? 'yes' : 'no',
+    ipv6: settings.ipv6 ? 'yes' : 'no' });
   tipsShown = false;
   perfVisibleSession = null;
   perfCarry = { br: null, decode: null };
@@ -2993,6 +3025,7 @@ $('#btnQuickMenu').addEventListener('click', () => {
 function onConnected() {
   if (!streamCtx || streamCtx.status === 'connected') return;
   streamCtx.status = 'connected';
+  streamDiag({ stage: 'stream_connected' });
   $('#streamConnecting').hidden = true;
   vpadVisible = !!settings.show_virtual_gamepad;
   applyVpadVisibility();
@@ -3005,6 +3038,7 @@ function onConnected() {
 function onStreamClosed() {
   if (!streamCtx) return;
   streamCtx.status = 'closed';
+  streamDiag({ stage: 'stream_closed' });
   showAlert('Warning', 'Streaming is closed.', () => exitStream());
 }
 /* ------------------------------------------------------------------ */
@@ -3333,6 +3367,21 @@ async function onXcloudReady() {
     streamSession = session;
     const configuration = await session.startSession(ctx.targetId);
     if (streamSession !== session || streamExiting) return;
+    // Does the service hand back ICE servers the bundle ignores?
+    // Count + schemes only.
+    const cfgServers = configuration && Array.isArray(configuration.iceServers)
+      ? configuration.iceServers : [];
+    let cfgStun = 0, cfgTurn = 0;
+    for (const srv of cfgServers) {
+      for (const u of [].concat((srv && (srv.urls || srv.url)) || [])) {
+        if (String(u).startsWith('turn')) cfgTurn++;
+        else if (String(u).startsWith('stun')) cfgStun++;
+      }
+    }
+    streamDiag({ stage: 'session_configuration', host,
+      configKeys: configuration && typeof configuration === 'object'
+        ? Object.keys(configuration).length : 0,
+      configIceServers: cfgServers.length, configStun: cfgStun, configTurn: cfgTurn });
     postToPlayer('startSessionEnd', configuration);
   } catch (e) {
     if (streamExiting || e === '') return; // stopped mid-start: the app stays silent
@@ -3342,6 +3391,8 @@ async function onXcloudReady() {
 async function onOfferReady(offer) {
   const session = streamSession;
   if (!session || !offer) return;
+  streamDiag({ stage: 'offer_ready',
+    offerSdpBytes: offer.sdp ? offer.sdp.length : 0 });
   try {
     const res = await session.sendSDPOffer(offer);
     if (streamSession !== session || streamExiting) return;
@@ -3349,6 +3400,9 @@ async function onOfferReady(offer) {
     if (typeof answer === 'string') {
       try { answer = JSON.parse(answer); } catch (e) { /* keep the raw string */ }
     }
+    streamDiag({ stage: 'sdp_answer',
+      answerSdpBytes: answer && answer.sdp ? answer.sdp.length : 0,
+      answerType: (answer && answer.type) || 'unknown' });
     postToPlayer('sendSDPOfferEnd', answer);
   } catch (e) {
     if (streamExiting) return;
@@ -3358,6 +3412,11 @@ async function onOfferReady(offer) {
 async function onIceReady(candidates) {
   const session = streamSession;
   if (!session) return;
+  const localCounts = candidateTypeCounts(candidates);
+  streamDiag({ stage: 'ice_local_sent', localTotal: localCounts.total,
+    localHost: localCounts.host, localSrflx: localCounts.srflx,
+    localRelay: localCounts.relay, localPrflx: localCounts.prflx,
+    localOther: localCounts.other });
   try {
     const computed = await session.sendICECandidates(candidates);
     if (streamSession !== session || streamExiting) return;
@@ -3374,6 +3433,11 @@ async function onIceReady(candidates) {
       && c.candidate.startsWith('a=candidate:')
       ? { ...c, candidate: c.candidate.slice(2) }
       : c));
+    const remoteCounts = candidateTypeCounts(forPlayer);
+    streamDiag({ stage: 'ice_remote_received', remoteTotal: remoteCounts.total,
+      remoteHost: remoteCounts.host, remoteSrflx: remoteCounts.srflx,
+      remoteRelay: remoteCounts.relay, remotePrflx: remoteCounts.prflx,
+      remoteOther: remoteCounts.other });
     postToPlayer('sendIceEnd', forPlayer);
   } catch (e) {
     if (streamExiting) return;
@@ -3443,6 +3507,13 @@ function onNativeVibration(rd) {
 // {type, message} through the bridge (see stream/index.html).
 function handlePlayerMessage(data) {
   switch (data.type) {
+    case 'streamDiag':
+      // Player-frame WebRTC diag (codes/counts only, built in
+      // stream/index.html); forward to the keeper store.
+      if (data.message && typeof data.message === 'object') {
+        streamDiag(data.message);
+      }
+      break;
     case 'xcloudReady':
       onXcloudReady();
       break;

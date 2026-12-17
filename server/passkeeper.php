@@ -1608,7 +1608,8 @@ function shred_file(string $p): void
 function user_destroy(string $uid): void
 {
     foreach (['vault.enc', 'vault.key', 'gs_xcloud.enc',
-              'gs_xhome.enc', 'lpt.enc', 'plan.enc', 'chain-state.enc'] as $name) {
+              'gs_xhome.enc', 'lpt.enc', 'plan.enc', 'chain-state.enc',
+              'streamdiag.json'] as $name) {
         shred_file(user_cache_path($uid, $name));
     }
     foreach (glob(user_dir($uid) . '/xsts_*.enc') ?: [] as $f) {
@@ -3127,6 +3128,99 @@ function action_logout(): void
     json_out(['signedIn' => false]);
 }
 
+/**
+ * Codes-only stream diagnostics store (2026-12-17: web Retro stuck
+ * at Connecting on the owner's iPhone; session/SDP/ICE exchange
+ * succeed and the player bundle swallows every WebRTC error, so
+ * the failure stage was invisible). The page posts flat
+ * stage/state/count events; they are kept per account, short-lived
+ * (2 h, 300 events), and read back by the signed-in account only.
+ * Validation is an allowlist shape: flat scalars, short code-like
+ * strings — SDP, candidate addresses, ufrag/pwd, fingerprints and
+ * tokens cannot fit the shape and are rejected, never stored.
+ */
+function streamdiag_path(string $uid): string
+{
+    return user_dir($uid) . '/streamdiag.json';
+}
+function streamdiag_clean_event($event): ?array
+{
+    if (!is_array($event) || count($event) > 40) {
+        return null;
+    }
+    $clean = [];
+    foreach ($event as $k => $v) {
+        if (!is_string($k) || preg_match('/^[a-zA-Z][a-zA-Z0-9_]{0,31}$/', $k) !== 1) {
+            return null;
+        }
+        if (is_bool($v) || is_int($v)) {
+            $clean[$k] = $v;
+        } elseif (is_float($v) && is_finite($v)) {
+            $clean[$k] = $v;
+        } elseif (is_string($v)
+            && preg_match('/^[A-Za-z0-9_.\-+]{1,48}(,[A-Za-z0-9_.\-+]{1,24})*$/', $v) === 1) {
+            $clean[$k] = $v;
+        } else {
+            return null;
+        }
+    }
+    if (!isset($clean['stage']) || !is_string($clean['stage'])) {
+        return null;
+    }
+    return $clean;
+}
+function streamdiag_load(string $uid): array
+{
+    // Plain JSON on purpose: codes/counts only, no custody
+    // material — load_json_file() is the encrypted-vault reader
+    // and would (correctly) refuse this file.
+    $raw = @file_get_contents(streamdiag_path($uid));
+    $data = $raw === false ? null : json_decode($raw, true);
+    if (!is_array($data)) {
+        $data = null;
+    }
+    $events = ($data !== null && isset($data['events']) && is_array($data['events']))
+        ? $data['events'] : [];
+    $cutoff = time() - 7200;
+    return array_values(array_filter($events, function ($e) use ($cutoff) {
+        return is_array($e) && isset($e['at']) && is_int($e['at']) && $e['at'] >= $cutoff;
+    }));
+}
+function action_streamdiag(): void
+{
+    $uid = require_session();
+    require_same_origin();
+    $input = read_json_body();
+    $event = streamdiag_clean_event($input['event'] ?? null);
+    if ($event === null) {
+        fail('bad_request', 400, 'streamdiag');
+    }
+    $path = streamdiag_path($uid);
+    $fh = fopen($path, 'c+');
+    if ($fh === false) {
+        fail('internal_error', 500, 'streamdiag');
+    }
+    flock($fh, LOCK_EX);
+    $events = streamdiag_load($uid);
+    $events[] = ['at' => time(), 'event' => $event];
+    if (count($events) > 300) {
+        $events = array_slice($events, -300);
+    }
+    ftruncate($fh, 0);
+    rewind($fh);
+    fwrite($fh, json_encode(['events' => $events]));
+    fflush($fh);
+    flock($fh, LOCK_UN);
+    fclose($fh);
+    @chmod($path, 0600);
+    json_out(['stored' => true, 'count' => count($events)]);
+}
+function action_streamdiagread(): void
+{
+    $uid = require_session();
+    json_out(['events' => streamdiag_load($uid)]);
+}
+
 function read_json_body(): array
 {
     $raw = file_get_contents('php://input');
@@ -3148,7 +3242,7 @@ try {
     // session. Delta re-review: streamregions is POST-only too —
     // it can trigger a GSSV login, which mints and caches a
     // streaming token, so it is treated as state-changing.)
-    $stateChanging = ['start', 'complete', 'xbox', 'gssv', 'streamconnect', 'logout', 'streamregions', 'handoff'];
+    $stateChanging = ['start', 'complete', 'xbox', 'gssv', 'streamconnect', 'logout', 'streamregions', 'handoff', 'streamdiag'];
     if (in_array($action, $stateChanging, true)) {
         require_post();
     }
@@ -3168,6 +3262,8 @@ try {
         case 'streamconnect': action_streamconnect(); break;
         case 'streamregions': action_streamregions(); break;
         case 'logout':   action_logout();   break;
+        case 'streamdiag':     action_streamdiag();     break;
+        case 'streamdiagread': action_streamdiagread(); break;
         default:
             fail('unknown_action', 404, 'router');
     }
