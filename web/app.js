@@ -3361,7 +3361,20 @@ async function onIceReady(candidates) {
   try {
     const computed = await session.sendICECandidates(candidates);
     if (streamSession !== session || streamExiting) return;
-    postToPlayer('sendIceEnd', computed);
+    // The app's computation prefixes candidates with the SDP line
+    // marker ('a=candidate:...'). WKWebView tolerates that in
+    // addIceCandidate; Chrome rejects every such candidate (the
+    // bundle swallows the rejected promise), so ICE never receives
+    // a remote candidate and sits in 'checking' until the peer
+    // disconnects (live 2026-12-17: media channels negotiating,
+    // video-track 0, ice checking, signaling closed). Strip the
+    // marker at this bridge; the end-of-candidates sentinel keeps
+    // its exact form because the bundle matches it literally.
+    const forPlayer = computed.map((c) => (c && typeof c.candidate === 'string'
+      && c.candidate.startsWith('a=candidate:')
+      ? { ...c, candidate: c.candidate.slice(2) }
+      : c));
+    postToPlayer('sendIceEnd', forPlayer);
   } catch (e) {
     if (streamExiting) return;
     showAlert('Warning', '[sendICECandidates] fail:' + errText(e), () => exitStream());

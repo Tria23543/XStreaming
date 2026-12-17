@@ -565,6 +565,8 @@ if (mode === 'signedin') {
     'foundations renumbered from 1');
   ok(iceCands.length > 0 && iceCands[0].candidate.includes(' 2130706431 '),
     'first candidate gets the app priority');
+  ok(iceCands.slice(0, -1).every(c => c.candidate.startsWith('candidate:')),
+    'no a= SDP marker on candidates handed to the player (Chrome addIceCandidate rejects it)');
 
   // Keepalive: the player's 30 s heartbeat becomes the session call.
   playerSend('sendKeepalive', '');
