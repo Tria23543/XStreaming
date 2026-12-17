@@ -523,6 +523,13 @@ if (mode === 'signedin') {
   const sdpEnd = framePosts().find(p => p.type === 'sendSDPOfferEnd');
   ok(sdpEnd && sdpEnd.value && sdpEnd.value.sdp === 'v=0 stub-answer',
     'sendSDPOfferEnd carries the parsed answer');
+  // Regression (live 2026-12-17): SDP POST + first GET poll answer
+  // EMPTY 2xx in the real service; that must poll on, not throw
+  // unparseable_response.
+  reqs = await getRequests();
+  ok(reqs.filter(r => r.action === 'gssv' && r.path.endsWith('/sdp') && r.method === 'GET').length >= 2,
+    'empty first SDP poll is polled past, not an error');
+  ok(doc.querySelector('#alertModal').hidden, 'no failure alert during SDP exchange');
 
   // ICE relay: our candidates go to /ice; the service's candidates come
   // back through the app's computation (Teredo expansion, foundation
@@ -550,6 +557,9 @@ if (mode === 'signedin') {
   ok(iceCands.some(c => c.candidate.includes('192.168.1.10 50000')), 'original IPv4 candidate kept');
   ok(iceCands.length > 0 && iceCands[iceCands.length - 1].candidate === 'a=end-of-candidates',
     'last candidate is end-of-candidates');
+  reqs = await getRequests();
+  ok(reqs.filter(r => r.action === 'gssv' && r.path.endsWith('/ice') && r.method === 'GET').length >= 2,
+    'empty first ICE poll is polled past, not an error');
   const foundations = iceCands.slice(0, -1).map(c => c.candidate.split(' ')[0].split(':')[1]);
   ok(JSON.stringify(foundations) === JSON.stringify(['1', '2', '3', '4']),
     'foundations renumbered from 1');

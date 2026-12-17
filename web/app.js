@@ -299,11 +299,27 @@ async function keeper(action, body) {
     credentials: 'same-origin',
     cache: 'no-store',
   });
-  const data = await res.json().catch(() => null);
+  const text = await res.text().catch(() => '');
+  let data = null;
+  if (text) { try { data = JSON.parse(text); } catch (e) { data = null; } }
+  if (res.ok && !text) {
+    // Empty 2xx is the signalling service's normal answer shape:
+    // POST /sdp, POST /ice and keepalive return no body, and GET
+    // /sdp /ice polls answer empty until exchangeResponse exists
+    // (the app's axios reads that as '' and keeps polling). The
+    // old res.json() guard turned every one into
+    // unparseable_response — live 2026-12-17, Retro stream died
+    // at [sendSDPOffer] right after connect succeeded.
+    return {};
+  }
   if (res.ok && data === null) {
     // Truncated/non-JSON 2xx must not read as empty success
     // (catalogue chunk {} silently shrank sections).
-    const err = new Error('unparseable_response'); err.code = 'unparseable_response'; throw err;
+    const err = new Error('unparseable_response'); err.code = 'unparseable_response';
+    err.status = res.status;
+    err.diag = { stage: 'keeper_response', upstreamStatus: res.status,
+      bodyBytes: text.length, bodyShape: text.trimStart().startsWith('<') ? 'html' : 'text' };
+    throw err;
   }
   if (!res.ok) {
     const err = new Error((data && data.error) || ('HTTP ' + res.status));
@@ -3274,7 +3290,14 @@ class StreamSession {
 
 function errText(e) {
   if (typeof e === 'string') return e;
-  return (e && e.message) || String(e);
+  let diag = '';
+  if (e && e.diag && typeof e.diag === 'object') {
+    const parts = Object.entries(e.diag)
+      .filter(([, v]) => v !== undefined && v !== null && v !== '')
+      .map(([k, v]) => k + '=' + v);
+    if (parts.length) diag = ' (' + parts.join(' ') + ')';
+  }
+  return ((e && e.message) || String(e)) + diag;
 }
 // Stream.jsx's start-failure composition: strings pass through, a 400
 // becomes the plan/permission message, anything else shows its message.

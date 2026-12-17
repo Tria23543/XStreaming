@@ -368,11 +368,24 @@ function keeper(req, res, url) {
           return json(res, { state: sessionState.polls < 2 ? 'Provisioning' : 'Provisioned' });
         }
         if (path.endsWith('/configuration')) return json(res, CONFIGURATION);
-        if (path.endsWith('/sdp') && method === 'POST') return json(res, {});
-        if (path.endsWith('/sdp')) return json(res, { exchangeResponse: SDP_ANSWER });
-        if (path.endsWith('/ice') && method === 'POST') return json(res, {});
-        if (path.endsWith('/ice')) return json(res, { exchangeResponse: ICE_EXCHANGE });
-        if (path.endsWith('/keepalive')) return json(res, {});
+        // Real service shapes (live 2026-12-17): signalling POSTs
+        // and keepalive answer 200 with an EMPTY body, and the
+        // first /sdp + /ice polls answer empty until the exchange
+        // exists. Returning {} JSON here masked the frontend's
+        // unparseable_response failure on empty 2xx.
+        if (path.endsWith('/sdp') && method === 'POST') { res.writeHead(200); return res.end(); }
+        if (path.endsWith('/sdp')) {
+          sessionState.sdpPolls = (sessionState.sdpPolls || 0) + 1;
+          if (sessionState.sdpPolls < 2) { res.writeHead(200); return res.end(); }
+          return json(res, { exchangeResponse: SDP_ANSWER });
+        }
+        if (path.endsWith('/ice') && method === 'POST') { res.writeHead(200); return res.end(); }
+        if (path.endsWith('/ice')) {
+          sessionState.icePolls = (sessionState.icePolls || 0) + 1;
+          if (sessionState.icePolls < 2) { res.writeHead(200); return res.end(); }
+          return json(res, { exchangeResponse: ICE_EXCHANGE });
+        }
+        if (path.endsWith('/keepalive')) { res.writeHead(200); return res.end(); }
         if (method === 'DELETE') return json(res, {});
         return json(res, { error: 'stub_unhandled' }, 404);
       }

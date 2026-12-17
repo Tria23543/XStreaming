@@ -2824,7 +2824,7 @@ function action_gssv(): void
     if ($body !== null) {
         $headers['Content-Type'] = 'application/json';
     }
-    [$status, , $data, $raw] = http_json($method, $url, $headers, $body);
+    [$status, $respHeaders, $data, $raw] = http_json($method, $url, $headers, $body);
     // Session-create failures carried no stage/status the page
     // could show (a bare upstream body, or non-JSON): attach
     // codes-only diag (stage + upstream status + sanitised error
@@ -2851,7 +2851,39 @@ function action_gssv(): void
     http_response_code($status);
     header('Content-Type: application/json');
     header('Cache-Control: no-store');
-    echo $data !== null ? json_encode($data) : $raw;
+    // Signalling answers are often EMPTY 2xx (POST /sdp, /ice,
+    // keepalive; GET polls until exchangeResponse exists) — the
+    // app reads '' and keeps polling. Echoing the empty body with
+    // a JSON content-type made the page's JSON guard throw
+    // unparseable_response at [sendSDPOffer] (live 2026-12-17).
+    // Normalise empty success to {}; a non-JSON body (HTML error
+    // page, truncated text) becomes a codes-only diag error —
+    // stage/status/content-type/body-shape, never body content
+    // (SDP/token material must not ride along).
+    if ($data === null && $status >= 200 && $status < 300 && trim($raw) === '') {
+        http_response_code(200);
+        header('Content-Type: application/json');
+        header('Cache-Control: no-store');
+        echo '{}';
+        exit;
+    }
+    if ($data === null && trim($raw) !== '') {
+        $diag = keeper_diag();
+        $diag['stage'] = 'gssv_proxy';
+        $diag['upstreamStatus'] = $status;
+        $ct = $respHeaders['content-type'] ?? '';
+        if (is_string($ct) && preg_match('#^[a-z0-9.+-]+/[a-z0-9.+-]+#i', $ct, $m) === 1) {
+            $diag['upstreamContentType'] = strtolower($m[0]);
+        }
+        $diag['bodyBytes'] = strlen($raw);
+        $diag['bodyShape'] = str_starts_with(ltrim($raw), '<') ? 'html' : 'text';
+        http_response_code($status >= 400 ? $status : 502);
+        header('Content-Type: application/json');
+        header('Cache-Control: no-store');
+        echo json_encode(['error' => 'upstream_non_json', 'diag' => $diag]);
+        exit;
+    }
+    echo $data !== null ? json_encode($data) : '{}';
     exit;
 }
 
