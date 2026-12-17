@@ -480,3 +480,51 @@ describe('A-06 getOfficialTitles', () => {
     await expect(api.getOfficialTitles()).resolves.toEqual(BUNDLED_IDS);
   });
 });
+
+// Tracking-session overwrite recovery: first session Fails with
+// the overwrite error; startSession must list active, DELETE the
+// stale + failed sessions, retry create once and resolve.
+describe('tracking-session overwrite retry', () => {
+  it('deletes stale sessions and retries create once', async () => {
+    jest.useFakeTimers();
+    let plays = 0;
+    mockPost.mockImplementation((url: string) => {
+      if (url.endsWith('/play')) {
+        plays++;
+        return Promise.resolve({status: 202, data: {
+          sessionPath: `v5/sessions/cloud/SESS${plays}`}});
+      }
+      return Promise.resolve({status: 200, data: {}});
+    });
+    mockGet.mockImplementation((url: string) => {
+      if (url.endsWith('/active')) {
+        return Promise.resolve({status: 200, data: {sessions: [
+          {sessionPath: 'v5/sessions/cloud/STALE1'}]}});
+      }
+      if (url.includes('/SESS1/state')) {
+        return Promise.resolve({status: 200, data: {state: 'Failed',
+          errorDetails: {message: 'Type: ServerError : InternalCode '
+            + ':-2089418751 Attempted to overwrite current tracking session.'}}});
+      }
+      if (url.includes('/state')) {
+        return Promise.resolve({status: 200, data: {state: 'Provisioned'}});
+      }
+      if (url.endsWith('/configuration')) {
+        return Promise.resolve({status: 200, data: {clientAppInstallId: 'x'}});
+      }
+      return Promise.resolve({status: 200, data: {}});
+    });
+    const api = makeApi();
+    const tracked = track(api.startSession('TITLE1', 1081));
+    for (let i = 0; i < 30 && !tracked.settled; i++) {
+      await flushMicrotasks();
+      jest.advanceTimersByTime(1100);
+    }
+    expect(tracked.settled).toBe(true);
+    expect(tracked.resolved).toBe(true);
+    expect(plays).toBe(2);
+    const deleted = mockDelete.mock.calls.map((c: any[]) => c[0]);
+    expect(deleted.some((u: string) => u.endsWith('/STALE1'))).toBe(true);
+    expect(deleted.some((u: string) => u.endsWith('/SESS1'))).toBe(true);
+  });
+});

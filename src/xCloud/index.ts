@@ -156,7 +156,54 @@ export default class XcloudApi {
     );
   }
 
-  startSession(consoleId: string, resolution?: number): Promise<any> {
+  // Tracking-session overwrite recovery (owner-hit on web
+  // 2026-12-17, same hole here): a stale session from a lost
+  // DELETE (app killed, another device/tab played last) makes
+  // the new session Fail with 'Attempted to overwrite current
+  // tracking session'. Delete active sessions for this offering
+  // and retry create ONCE; the user never sees that error for
+  // their own stale session.
+  async startSession(consoleId: string, resolution?: number): Promise<any> {
+    try {
+      return await this._startSessionOnce(consoleId, resolution);
+    } catch (e) {
+      const msg = typeof e === 'string' ? e : ((e && (e as any).message) || '');
+      if (this.isStoped
+          || !/overwrite current tracking session|-2089418751/.test(msg)) {
+        throw e;
+      }
+      const failedId = this.sessionId;
+      this.sessionId = '';
+      const active = await this.getActiveSessions();
+      const list = Array.isArray(active) ? active
+        : (active && Array.isArray(active.sessions) ? active.sessions : []);
+      const ids = new Set<string>();
+      if (failedId) ids.add(failedId);
+      for (const entry of list) {
+        if (!entry) continue;
+        if (typeof entry === 'string') ids.add(entry);
+        else if (typeof entry.sessionPath === 'string') {
+          const id = entry.sessionPath.split('/')[3];
+          if (id) ids.add(id);
+        } else if (entry.sessionId || entry.id) {
+          ids.add(String(entry.sessionId || entry.id));
+        }
+      }
+      for (const id of ids) {
+        try {
+          await http.delete(
+            `${this.host}/v5/sessions/${this.type}/${id}`,
+            {headers: {'Content-Type': 'application/json',
+              Authorization: 'Bearer ' + this.gsToken}});
+        } catch (err) { /* already gone is fine */ }
+      }
+      await new Promise(r => setTimeout(r, 1000));
+      if (this.isStoped) throw '';
+      return this._startSessionOnce(consoleId, resolution);
+    }
+  }
+
+  _startSessionOnce(consoleId: string, resolution?: number): Promise<any> {
     log.info('[startSession] consoleId:', consoleId);
     if (this.hostRefused) {
       // A-07: reject before the gsToken can be attached to a
