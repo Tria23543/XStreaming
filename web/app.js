@@ -511,6 +511,10 @@ async function refreshProfileAndConsoles() {
 /* ------------------------------------------------------------------ */
 let planResult = { kind: 'unknown' };
 let planInFlight = null;
+// Keeper said the refresh token itself is dead (reauth_required):
+// only a fresh sign-in fixes it, so the banner/pill say so and a
+// tap opens sign-in instead of retrying the check forever.
+let planReauth = false;
 async function refreshPlan() {
   if (planInFlight) {
     // A check is already running (boot, or the showView auto-
@@ -535,6 +539,7 @@ async function refreshPlan() {
     for (let attempt = 0; attempt < 4; attempt++) {
       try {
         const raw = await keeper('plan');
+        planReauth = false;
         const parsed = parseSubscriptionPlan(raw, new Date());
         if (parsed.kind !== 'unknown') {
           planResult = parsed;
@@ -547,6 +552,11 @@ async function refreshPlan() {
         renderBanners();
         return;
       } catch (e) {
+        if (e && e.code === 'reauth_required') {
+          planReauth = true;
+          renderBanners();
+          return;
+        }
         if (planResult.kind === 'unknown') renderBanners();
         else renderBanners();
         if (attempt < 3) {
@@ -578,10 +588,14 @@ function bannerNode() {
     box.type = 'button';
     box.setAttribute('aria-busy', loading ? 'true' : 'false');
     box.setAttribute('aria-label', loading
-      ? 'Game Pass plan, checking' : "Game Pass plan, couldn't check, tap to retry");
+      ? 'Game Pass plan, checking'
+      : planReauth ? 'Game Pass plan, sign-in expired, tap to sign in again'
+      : "Game Pass plan, couldn't check, tap to retry");
     box.appendChild(el('div', 'plan-title', 'Game Pass plan'));
-    box.appendChild(el('div', 'plan-sub', loading ? 'Loading...' : "Couldn't check • Tap to retry"));
-    box.dataset.planSig = 'unknown|' + (loading ? 'loading' : 'retry');
+    box.appendChild(el('div', 'plan-sub', loading ? 'Loading...'
+      : planReauth ? 'Sign-in expired • Tap to sign in again'
+      : "Couldn't check • Tap to retry"));
+    box.dataset.planSig = 'unknown|' + (loading ? 'loading' : planReauth ? 'reauth' : 'retry');
     return box;
   }
   const box = el('div', 'plan-banner ' + (planResult.kind === 'active' ? 'active' : 'none'));
@@ -637,7 +651,7 @@ document.addEventListener('click', (event) => {
   const target = event.target && event.target.closest
     ? event.target.closest('.plan-banner.unknown, .home-plan-pill.plan-unknown')
     : null;
-  if (target) refreshPlan();
+  if (target) { if (planReauth) openSignin(); else refreshPlan(); }
 });
 
 /* ------------------------------------------------------------------ */
@@ -720,7 +734,9 @@ function renderHome() {
     planPill.type = 'button';
     planPill.setAttribute('aria-busy', planInFlight ? 'true' : 'false');
     planPill.setAttribute('aria-label', planInFlight
-      ? 'Game Pass plan, checking' : "Game Pass plan, couldn't check, tap to retry");
+      ? 'Game Pass plan, checking'
+      : planReauth ? 'Game Pass plan, sign-in expired, tap to sign in again'
+      : "Game Pass plan, couldn't check, tap to retry");
     if (planInFlight) planPill.classList.add('plan-loading');
   }
   planPill.appendChild(el('i', 'home-pill-dot'));
@@ -743,7 +759,7 @@ function renderHome() {
     // (owner-hit live 2026-12-17).
     planPill.classList.add('plan-unknown');
     planPill.appendChild(document.createTextNode('Game Pass '));
-    planPill.appendChild(el('b', '', planInFlight ? 'Checking…' : "Couldn't check"));
+    planPill.appendChild(el('b', '', planInFlight ? 'Checking…' : planReauth ? 'Sign in again' : "Couldn't check"));
   }
   pills.appendChild(planPill);
   const regionPill = el('span', 'home-pill');
@@ -2372,6 +2388,7 @@ async function doLogout() {
   clearSnapshot();
   clearCatalog();
   planResult = { kind: 'unknown' };
+  planReauth = false;
   renderAll();
   showView('home');
 }

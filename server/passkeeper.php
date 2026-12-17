@@ -209,7 +209,12 @@ function fail(string $code, int $status = 400, string $event = ''): void
     if ($event !== '') {
         klog('error', $event . ' ' . $code);
     }
-    json_out(['error' => $code], $status);
+    // Any codes-only diagnostics collected before this failure
+    // ride along: the live 2026-12-17 plan failure died inside
+    // chain refresh (device_token/sisu_authorize) and several
+    // exit paths dropped the diag entirely, leaving the browser
+    // a bare error code with no stage/status to diagnose from.
+    json_out(keeper_error_body($code), $status);
 }
 
 // Codes-only diagnostics for authenticated error responses: HTTP
@@ -229,7 +234,101 @@ function keeper_diag(): array
 function fail_with_diag(string $code, int $status, string $event, array $extra = []): void
 {
     klog('error', $event . ' ' . $code);
-    json_out(array_merge(['error' => $code], $extra, ['diag' => keeper_diag()]), $status);
+    json_out(keeper_error_body($code, $extra), $status);
+}
+/** Error response body: code + caller extras (e.g. plan attempts)
+ * + diag whenever any was collected. Pure, so tests can prove
+ * attempts/diag actually surface in every failure shape. */
+function keeper_error_body(string $code, array $extra = []): array
+{
+    $body = array_merge(['error' => $code], $extra);
+    if (keeper_diag() !== []) {
+        $body['diag'] = keeper_diag();
+    }
+    return $body;
+}
+
+/**
+ * A sanitised upstream error CODE (never a message/body): the
+ * short machine-readable field Microsoft token/emerald errors
+ * carry (error, XErr, code...). Anything that does not look like
+ * a bare code is withheld whole — error text is untrusted and
+ * can embed request URIs (app scrub.ts rule).
+ */
+function upstream_error_code($data): ?string
+{
+    if (!is_array($data)) {
+        return null;
+    }
+    foreach (['error', 'XErr', 'errorCode', 'ErrorCode', 'code', 'Code'] as $field) {
+        $v = $data[$field] ?? null;
+        if (is_int($v)) {
+            return (string) $v;
+        }
+        if (is_string($v) && preg_match('/^[A-Za-z0-9_.\-]{1,80}$/', $v) === 1) {
+            return $v;
+        }
+    }
+    return null;
+}
+/** Top-level field NAMES of an upstream object (app plan
+ * diagnostics record keys the same way); values never read. */
+function upstream_shape_keys($data): array
+{
+    if (!is_array($data)) {
+        return [];
+    }
+    $keys = [];
+    foreach (array_keys($data) as $k) {
+        if (is_string($k) && preg_match('/^[A-Za-z0-9_.\-]{1,64}$/', $k) === 1) {
+            $keys[] = $k;
+        }
+        if (count($keys) >= 8) {
+            break;
+        }
+    }
+    return $keys;
+}
+
+/**
+ * Signing-clock correction. Xbox proof-of-possession signatures
+ * carry a timestamp the auth endpoints validate; the app signs
+ * with the phone's NTP clock, the keeper with shared-hosting
+ * time. If that clock is skewed, every signed call (device,
+ * Sisu, XSTS mint) fails while cached-token catalogue reads
+ * keep painting — exactly the live split. The Date header of a
+ * TLS response from Microsoft is a trustworthy clock sample:
+ * learn a bounded offset from it and sign with corrected time
+ * on the retry. Small skews (<30s, inside any validation
+ * window) are ignored so a healthy host never churns.
+ */
+function clock_offset_from_date(?string $dateHeader, int $now): int
+{
+    if ($dateHeader === null || $dateHeader === '') {
+        return 0;
+    }
+    $server = strtotime($dateHeader);
+    if ($server === false) {
+        return 0;
+    }
+    $offset = $server - $now;
+    if (abs($offset) < 30 || abs($offset) > 86400) {
+        return 0;
+    }
+    return $offset;
+}
+function note_upstream_clock(array $respHeaders): void
+{
+    $offset = clock_offset_from_date($respHeaders['date'] ?? null, time());
+    if ($offset !== 0) {
+        $GLOBALS['keeper_clock_offset'] = $offset;
+        keeper_diag_note('clockSkewSec', $offset);
+        klog('http', 'clock_skew_sec_' . $offset);
+    }
+}
+function signing_time(): int
+{
+    return time() + (int) ($GLOBALS['keeper_clock_offset'] ?? 0);
 }
 
 // ---------------------------------------------------------------------
@@ -350,11 +449,81 @@ function save_json_file(string $path, array $data, ?string $key = null): void
 // account's logout never deletes it.
 // ---------------------------------------------------------------------
 
+function device_jwk(string $x, string $y): array
+{
+    return [
+        'use' => 'sig',
+        'alg' => 'ES256',
+        'kty' => 'EC',
+        'crv' => 'P-256',
+        'x'   => b64url_encode(str_pad($x, 32, "\x00", STR_PAD_LEFT)),
+        'y'   => b64url_encode(str_pad($y, 32, "\x00", STR_PAD_LEFT)),
+    ];
+}
+
+/**
+ * Is a stored device record internally consistent — does the
+ * ProofKey (jwk x/y) actually belong to the private scalar the
+ * signer uses (d)? A record whose halves disagree (torn write,
+ * hand-moved data dir, wrap-key change orphaning one file)
+ * makes EVERY signed call fail proof-of-possession forever
+ * while cached tokens keep the catalogue painting, and nothing
+ * in the old code ever noticed: it trusted any record with the
+ * four fields present. Returns the repaired record, or null
+ * when the private material itself is unusable.
+ */
+function device_record_repair(array $stored): ?array
+{
+    // Preferred source of truth: the PEM. Derive x/y/d from it.
+    $pem = $stored['pem'] ?? null;
+    if (is_string($pem) && $pem !== '') {
+        $res = openssl_pkey_get_private($pem);
+        if ($res !== false) {
+            $details = openssl_pkey_get_details($res);
+            if (isset($details['ec']['x'], $details['ec']['y'], $details['ec']['d'])) {
+                return [
+                    'pem' => $pem,
+                    'd'   => b64url_encode(str_pad($details['ec']['d'], 32, "\x00", STR_PAD_LEFT)),
+                    'jwk' => device_jwk($details['ec']['x'], $details['ec']['y']),
+                ];
+            }
+        }
+    }
+    // Fallback: the scalar d alone determines the public point.
+    $d = isset($stored['d']) && is_string($stored['d'])
+        ? b64url_decode($stored['d']) : '';
+    if (strlen($d) === 32) {
+        $point = ec_mul(bi_bin($d), [bi_hex(P256_GX), bi_hex(P256_GY)]);
+        if ($point !== null) {
+            return [
+                'pem' => is_string($pem) ? $pem : '',
+                'd'   => b64url_encode($d),
+                'jwk' => device_jwk(bi_to_32bytes($point[0]), bi_to_32bytes($point[1])),
+            ];
+        }
+    }
+    return null;
+}
+
 function device_key(): array
 {
     $stored = load_json_file(device_path());
     if ($stored !== null && isset($stored['jwk']['x'], $stored['jwk']['y'], $stored['pem'], $stored['d'])) {
-        return $stored;
+        $repaired = device_record_repair($stored);
+        if ($repaired !== null) {
+            if ($repaired['jwk'] !== $stored['jwk'] || $repaired['d'] !== $stored['d']) {
+                keeper_diag_note('deviceKeyRepaired', true);
+                klog('auth', 'device_key_repaired');
+                save_json_file(device_path(), $repaired);
+            }
+            return $repaired;
+        }
+        // Private material unusable: fall through and mint a new
+        // device identity. Chain refresh re-authorises Sisu
+        // under the new proof key, so this self-heals without a
+        // re-sign-in (the refresh token is untouched).
+        keeper_diag_note('deviceKeyRegenerated', true);
+        klog('auth', 'device_key_regenerated');
     }
     $res = openssl_pkey_new([
         'private_key_type' => OPENSSL_KEYTYPE_EC,
@@ -366,20 +535,11 @@ function device_key(): array
     $pem = '';
     openssl_pkey_export($res, $pem);
     $details = openssl_pkey_get_details($res);
-    $x = str_pad($details['ec']['x'], 32, "\x00", STR_PAD_LEFT);
-    $y = str_pad($details['ec']['y'], 32, "\x00", STR_PAD_LEFT);
     $record = [
         'pem' => $pem,
         // Private scalar, for the digest-signing path (C-4 fix).
         'd'   => b64url_encode(str_pad($details['ec']['d'], 32, "\x00", STR_PAD_LEFT)),
-        'jwk' => [
-            'use' => 'sig',
-            'alg' => 'ES256',
-            'kty' => 'EC',
-            'crv' => 'P-256',
-            'x'   => b64url_encode($x),
-            'y'   => b64url_encode($y),
-        ],
+        'jwk' => device_jwk($details['ec']['x'], $details['ec']['y']),
     ];
     save_json_file(device_path(), $record);
     return $record;
@@ -596,7 +756,7 @@ function xbox_sign(string $url, string $authorization, string $body): string
     $parts = parse_url($url);
     $path = $parts['path'] ?? '/';
 
-    $filetime = (time() + 11644473600) * 10000000;
+    $filetime = (signing_time() + 11644473600) * 10000000;
     $ts = pack('NN', intdiv($filetime, 4294967296), $filetime % 4294967296);
 
     $toSign = "\x00\x00\x00\x01\x00" . $ts . "\x00"
@@ -713,6 +873,7 @@ function http_request(string $method, string $url, array $headers, ?string $body
     if ($status === 429) {
         klog('http', 'rate_limited');
     }
+    note_upstream_clock($respHeaders);
     return [$status, $respHeaders, $respBody];
 }
 
@@ -753,31 +914,103 @@ function is_jwt_part($v): bool
 // The XAL chain, ported from src/xal/index.ts
 // ---------------------------------------------------------------------
 
-function ms_device_token(): array
+/**
+ * JSON encoding byte-identical to the app's JSON.stringify:
+ * PHP's default json_encode escapes '/' as '\/', so the keeper
+ * was sending "http:\/\/auth.xboxlive.com" where the app sends
+ * "http://auth.xboxlive.com". JSON-equivalent and the signature
+ * is self-consistent, but byte-compare against src/xal/index.ts
+ * (2026-12-17 chain failure) removes the divergence class
+ * entirely: signed XAL bodies now match the app byte for byte.
+ */
+function xal_json(array $payload): string
 {
-    $key = device_key();
-    $payload = [
+    return json_encode($payload, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+}
+
+/** Device-token payload, field order exactly as the app's
+ * getDeviceToken (src/xal/index.ts). */
+function device_token_payload(array $jwk, string $id, string $serial): array
+{
+    return [
         'Properties' => [
             'AuthMethod'   => 'ProofOfPossession',
-            'Id'           => '{' . uuid4() . '}',
+            'Id'           => '{' . $id . '}',
             'DeviceType'   => 'Android',
-            'SerialNumber' => '{' . uuid4() . '}',
+            'SerialNumber' => '{' . $serial . '}',
             'Version'      => '15.0',
-            'ProofKey'     => $key['jwk'],
+            'ProofKey'     => $jwk,
         ],
         'RelyingParty' => 'http://auth.xboxlive.com',
         'TokenType'    => 'JWT',
     ];
-    $body = json_encode($payload);
+}
+
+/** One device-token attempt. [token|null, status, errorCode|null],
+ * never exits. */
+function ms_device_token_try(): array
+{
+    $key = device_key();
+    $body = xal_json(device_token_payload($key['jwk'], uuid4(), uuid4()));
     $url = 'https://device.auth.xboxlive.com/device/authenticate';
     [$status, , $data] = http_json('POST', $url, [
         'x-xbl-contract-version' => '1',
         'Cache-Control'          => 'no-store, must-revalidate, no-cache',
         'Signature'              => xbox_sign($url, '', $body),
         'Content-Type'           => 'application/json',
-    ], $body);
-    need($status === 200 && is_jwt_part($data), 'DeviceToken');
-    return $data;
+    ], $body, true);
+    keeper_diag_note('deviceStatus', $status);
+    if ($status !== 200 || !is_jwt_part($data)) {
+        $err = upstream_error_code($data);
+        if ($err !== null) {
+            keeper_diag_note('deviceError', $err);
+        }
+        klog('auth', 'device_token_failed_status_' . $status);
+        return [null, $status, $err];
+    }
+    return [$data, $status, null];
+}
+
+/**
+ * Device-token retry discipline, app parity
+ * (getDeviceTokenHack): a 400 is retried up to twice — the
+ * endpoint answers transient 400s the app has absorbed for
+ * years, while the keeper died on the first one, taking the
+ * whole chain refresh (and the plan banner) with it. Each
+ * retry re-signs (fresh Id/Serial/signature, and a corrected
+ * signing clock if the failed response's Date header just
+ * taught us the host clock is skewed). Other statuses stop.
+ * Pure orchestration; $try returns [token|null, status, err].
+ */
+function device_token_with_retry(callable $try, ?callable $sleep = null): array
+{
+    $sleep = $sleep ?? function (): void { usleep(300000); };
+    $attempts = 0;
+    while (true) {
+        $attempts++;
+        [$token, $status, $err] = $try();
+        keeper_diag_note('deviceAttempts', $attempts);
+        // 400: app retry discipline. 401/403 once, only when the
+        // failed response just taught us the host clock is skewed
+        // (note_upstream_clock) — the retry re-signs corrected.
+        $clockRetry = ($status === 401 || $status === 403)
+            && $attempts === 1
+            && !empty($GLOBALS['keeper_clock_offset']);
+        if ($token !== null || ($status !== 400 && !$clockRetry) || $attempts >= 3) {
+            return [$token, $status, $err, $attempts];
+        }
+        $sleep();
+    }
+}
+
+function ms_device_token(): array
+{
+    [$token, $status] = device_token_with_retry(
+        function (): array { return ms_device_token_try(); });
+    if ($token === null) {
+        fail_with_diag('session_refresh_failed', 502, 'validate_DeviceToken');
+    }
+    return $token;
 }
 
 function ms_sisu_authenticate(array $deviceToken, string $codeChallenge, string $state): array
@@ -797,14 +1030,19 @@ function ms_sisu_authenticate(array $deviceToken, string $codeChallenge, string 
             'state'               => $state,
         ],
     ];
-    $body = json_encode($payload);
+    $body = xal_json($payload);
     $url = 'https://sisu.xboxlive.com/authenticate';
     [$status, $headers, $data] = http_json('POST', $url, [
         'x-xbl-contract-version' => '1',
         'Cache-Control'          => 'no-store, must-revalidate, no-cache',
         'Signature'              => xbox_sign($url, '', $body),
         'Content-Type'           => 'application/json',
-    ], $body);
+    ], $body, true);
+    keeper_diag_note('sisuAuthStatus', $status);
+    $err = upstream_error_code($data);
+    if ($err !== null) {
+        keeper_diag_note('sisuAuthError', $err);
+    }
     // A-11 (fixed in the app in v6.3.29): MsaOauthRedirect is the one
     // field this step's consumer needs.
     need($status === 200 && is_array($data)
@@ -827,13 +1065,35 @@ function ms_exchange_code(string $code, string $verifier): array
     [$status, , $data] = http_json('POST', 'https://login.live.com/oauth20_token.srf', [
         'Content-Type'  => 'application/x-www-form-urlencoded',
         'Cache-Control' => 'no-store, must-revalidate, no-cache',
-    ], $body);
+    ], $body, true);
+    keeper_diag_note('exchangeStatus', $status);
+    $err = upstream_error_code($data);
+    if ($err !== null) {
+        keeper_diag_note('exchangeError', $err);
+    }
     need($status === 200 && is_array($data)
         && !empty($data['access_token']) && !empty($data['refresh_token']), 'UserToken');
     return $data;
 }
 
-function ms_refresh_user_token(string $refreshToken): array
+/**
+ * Is this refresh-token failure the credential itself being
+ * dead (only a fresh interactive sign-in can fix it), as
+ * opposed to a transient/shape failure? Microsoft answers a
+ * revoked/expired refresh token with invalid_grant; a bare
+ * 401 is the same statement. Everything else — 429, 5xx,
+ * transport, a 200 missing fields — must NOT tell the owner
+ * to re-sign-in, because the live 2026-12-17 failure was the
+ * opposite: refresh succeeded, device/Sisu steps failed.
+ */
+function refresh_reauth_required(int $status, ?string $errorCode): bool
+{
+    return $errorCode === 'invalid_grant' || $status === 401;
+}
+
+/** One refresh-token exchange. [data|null, status, errorCode|null],
+ * never exits. */
+function ms_refresh_user_token_try(string $refreshToken): array
 {
     $body = http_build_query([
         'client_id'    => APP_ID,
@@ -844,46 +1104,160 @@ function ms_refresh_user_token(string $refreshToken): array
     [$status, , $data] = http_json('POST', 'https://login.live.com/oauth20_token.srf', [
         'Content-Type'  => 'application/x-www-form-urlencoded',
         'Cache-Control' => 'no-store, must-revalidate, no-cache',
-    ], $body);
+    ], $body, true);
+    keeper_diag_note('refreshStatus', $status);
     // Review M-2: match the app exactly — refresh runs through
     // validateOAuthTokenData(…, requireRefreshToken=true); a reply
     // without a refresh token fails closed instead of silently
     // keeping a possibly-dead one.
-    need($status === 200 && is_array($data)
-        && !empty($data['access_token']) && !empty($data['refresh_token']), 'UserTokenRefresh');
+    if ($status !== 200 || !is_array($data)
+        || empty($data['access_token']) || empty($data['refresh_token'])) {
+        $err = upstream_error_code($data);
+        if ($err !== null) {
+            keeper_diag_note('refreshError', $err);
+        }
+        klog('auth', 'refresh_failed_status_' . $status);
+        return [null, $status, $err];
+    }
+    return [$data, $status, null];
+}
+
+function ms_refresh_user_token(string $refreshToken): array
+{
+    [$data, $status, $err] = ms_refresh_user_token_try($refreshToken);
+    if ($data === null) {
+        if (refresh_reauth_required($status, $err)) {
+            fail_with_diag('reauth_required', 401, 'validate_UserTokenRefresh');
+        }
+        fail_with_diag('session_refresh_failed', 502, 'validate_UserTokenRefresh');
+    }
     return $data;
 }
 
-function ms_sisu_authorize(string $accessToken, array $deviceToken, ?string $sessionId): array
+/** Sisu-authorize payload, field order exactly as the app's
+ * doSisuAuthorization; SessionId last and only when present —
+ * the app's refresh path never sends one. */
+function sisu_authorize_payload(string $accessToken, string $deviceToken, array $jwk, ?string $sessionId): array
 {
-    $key = device_key();
     $payload = [
         'AccessToken'       => 't=' . $accessToken,
         'AppId'             => APP_ID,
-        'DeviceToken'       => $deviceToken['Token'],
+        'DeviceToken'       => $deviceToken,
         'Sandbox'           => 'RETAIL',
         'SiteName'          => 'user.auth.xboxlive.com',
         'UseModernGamertag' => true,
-        'ProofKey'          => $key['jwk'],
+        'ProofKey'          => $jwk,
     ];
     if ($sessionId !== null && $sessionId !== '') {
         $payload['SessionId'] = $sessionId;
     }
-    $body = json_encode($payload);
+    return $payload;
+}
+
+/** One Sisu-authorize attempt. [sisu|null, status, errorCode|null],
+ * never exits. */
+function ms_sisu_authorize_try(string $accessToken, array $deviceToken, ?string $sessionId): array
+{
+    $key = device_key();
+    $body = xal_json(sisu_authorize_payload(
+        $accessToken, $deviceToken['Token'], $key['jwk'], $sessionId));
     $url = 'https://sisu.xboxlive.com/authorize';
     [$status, , $data] = http_json('POST', $url, [
         'x-xbl-contract-version' => '1',
         'Cache-Control'          => 'no-store, must-revalidate, no-cache',
         'Signature'              => xbox_sign($url, '', $body),
         'Content-Type'           => 'application/json',
-    ], $body);
+    ], $body, true);
+    keeper_diag_note('sisuStatus', $status);
     // Exactly the app's validateSisuTokenData: all three parts,
     // Token + parseable NotAfter each (A-09).
-    need($status === 200 && is_array($data)
-        && is_jwt_part($data['UserToken'] ?? null)
-        && is_jwt_part($data['TitleToken'] ?? null)
-        && is_jwt_part($data['AuthorizationToken'] ?? null), 'SisuToken');
-    return $data;
+    if ($status !== 200 || !is_array($data)
+        || !is_jwt_part($data['UserToken'] ?? null)
+        || !is_jwt_part($data['TitleToken'] ?? null)
+        || !is_jwt_part($data['AuthorizationToken'] ?? null)) {
+        $err = upstream_error_code($data);
+        if ($err !== null) {
+            keeper_diag_note('sisuError', $err);
+        }
+        klog('auth', 'sisu_authorize_failed_status_' . $status);
+        return [null, $status, $err];
+    }
+    return [$data, $status, null];
+}
+
+/**
+ * Sisu authorize with exactly one recovery attempt. The live
+ * failure died here (chainStage sisu_authorize) with the
+ * refresh token proven good: the keeper was replaying the
+ * ORIGINAL sign-in SessionId on every refresh — a session id
+ * Microsoft issued for that one sign-in, long dead — while
+ * the app's refreshTokens calls doSisuAuthorization with NO
+ * SessionId at all. Chain refresh now sends none (see
+ * vault_chain_refresh); this recovery covers the remaining
+ * shapes: an auth-shaped refusal (400/401/403, or a 200 that
+ * fails validation) is retried once with a FRESH device token
+ * and no SessionId, re-signed (corrected clock if just
+ * learned). 429/5xx/transport stop — retrying into a throttle
+ * or outage only deepens it. $try/$freshDevice injected for
+ * offline tests; $freshDevice returns [token|null, status, err].
+ */
+function sisu_authorize_with_recovery(
+    string $accessToken,
+    array $deviceToken,
+    ?string $sessionId,
+    callable $freshDevice,
+    ?callable $try = null
+): array {
+    $try = $try ?? function (string $at, array $dt, ?string $sid): array {
+        return ms_sisu_authorize_try($at, $dt, $sid);
+    };
+    [$sisu, $status, $err] = $try($accessToken, $deviceToken, $sessionId);
+    keeper_diag_note('sisuAttempts', 1);
+    if ($sisu !== null) {
+        return [$sisu, $status, $err, 1];
+    }
+    $authShaped = $status === 200
+        || ($status >= 400 && $status < 500 && $status !== 429);
+    if (!$authShaped) {
+        return [null, $status, $err, 1];
+    }
+    [$fresh, $deviceStatus, $deviceErr] = $freshDevice();
+    if ($fresh === null) {
+        return [null, $status, $err, 1];
+    }
+    keeper_diag_note('sisuRecoveryRetry', true);
+    [$sisu, $status, $err] = $try($accessToken, $fresh, null);
+    keeper_diag_note('sisuAttempts', 2);
+    return [$sisu, $status, $err, 2];
+}
+
+function ms_sisu_authorize(string $accessToken, array $deviceToken, ?string $sessionId): array
+{
+    [$sisu] = sisu_authorize_with_recovery(
+        $accessToken, $deviceToken, $sessionId,
+        function (): array {
+            return device_token_with_retry(
+                function (): array { return ms_device_token_try(); });
+        });
+    if ($sisu === null) {
+        fail_with_diag('session_refresh_failed', 502, 'validate_SisuToken');
+    }
+    return $sisu;
+}
+
+/**
+ * Classify one mint response. A 200 carrying an error shape
+ * (XErr/Message, no Token) is a FAILED mint, never a token —
+ * and xsts_mint_should_force_refresh() treats it as dead-Sisu
+ * evidence, so the chain refresh actually triggers for it.
+ * Pure, so the 200-with-error shape is testable offline.
+ */
+function xsts_mint_classify(int $status, $data): array
+{
+    if ($status !== 200 || !is_jwt_part($data)) {
+        return [null, $status, upstream_error_code($data)];
+    }
+    return [$data, $status, null];
 }
 
 /**
@@ -907,7 +1281,7 @@ function ms_xsts_try(array $sisuToken, string $relyingParty): array
         'RelyingParty' => $relyingParty,
         'TokenType'    => 'JWT',
     ];
-    $body = json_encode($payload);
+    $body = xal_json($payload);
     $url = 'https://xsts.auth.xboxlive.com/xsts/authorize';
     [$status, , $data] = http_json('POST', $url, [
         'x-xbl-contract-version' => '1',
@@ -915,11 +1289,15 @@ function ms_xsts_try(array $sisuToken, string $relyingParty): array
         'Signature'              => xbox_sign($url, '', $body),
         'Content-Type'           => 'application/json',
     ], $body, true);
-    if ($status !== 200 || !is_jwt_part($data)) {
+    [$token, $status, $err] = xsts_mint_classify($status, $data);
+    if ($token === null) {
+        if ($err !== null) {
+            keeper_diag_note('mintError', $err);
+        }
         klog('xsts', 'mint_failed_status_' . $status);
         return [null, $status];
     }
-    return [$data, $status];
+    return [$token, $status];
 }
 
 function ms_xsts(array $sisuToken, string $relyingParty): array
@@ -1230,7 +1608,7 @@ function shred_file(string $p): void
 function user_destroy(string $uid): void
 {
     foreach (['vault.enc', 'vault.key', 'gs_xcloud.enc',
-              'gs_xhome.enc', 'lpt.enc', 'plan.enc'] as $name) {
+              'gs_xhome.enc', 'lpt.enc', 'plan.enc', 'chain-state.enc'] as $name) {
         shred_file(user_cache_path($uid, $name));
     }
     foreach (glob(user_dir($uid) . '/xsts_*.enc') ?: [] as $f) {
@@ -1283,16 +1661,135 @@ function sisu_is_fresh($sisu): bool
     return true;
 }
 
+const CHAIN_FAILURE_COOLDOWN = 45;        // seconds between chain attempts after a failure
+const PLAN_CHAIN_ESCALATION_COOLDOWN = 600; // seconds between plan-driven chain escalations
+
+/**
+ * Per-account chain-refresh state (chain-state.enc): the last
+ * chain failure (for the anti-herd cooldown below) and the
+ * last plan-driven chain escalation. Codes/statuses/times
+ * only, encrypted like every other per-account cache.
+ */
+function chain_state_load(string $uid): array
+{
+    $state = load_json_file(user_cache_path($uid, 'chain-state.enc'), user_wrap_key($uid));
+    return is_array($state) ? $state : [];
+}
+function chain_state_save(string $uid, array $patch): void
+{
+    $state = array_merge(chain_state_load($uid), $patch);
+    save_json_file(user_cache_path($uid, 'chain-state.enc'), $state, user_wrap_key($uid));
+}
+function chain_failure_cooldown_remaining(array $state, int $now): int
+{
+    $failedAt = $state['failedAt'] ?? null;
+    if (!is_int($failedAt)) {
+        return 0;
+    }
+    return max(0, CHAIN_FAILURE_COOLDOWN - ($now - $failedAt));
+}
+function chain_escalation_due(array $state, int $now): bool
+{
+    $last = $state['lastEscalationAt'] ?? null;
+    return !is_int($last) || ($now - $last) >= PLAN_CHAIN_ESCALATION_COOLDOWN;
+}
+
+/**
+ * Anti-herd gate. Page startup fires plan + catalogue + profile
+ * concurrently; they serialise on the account lock in
+ * require_vault(), and when the first chain refresh FAILED
+ * (Sisu still expired) every waiter used to run the full chain
+ * again in turn — rotating the refresh token and hammering
+ * the device/Sisu endpoints once per queued request, which
+ * keeps any throttling alive and makes the failure permanent
+ * (live 2026-12-17: chainStage alternating device_token /
+ * sisu_authorize across reloads). After a failure, chain
+ * attempts pause for CHAIN_FAILURE_COOLDOWN seconds: waiters
+ * and the frontend's backoff retries fail fast with the
+ * recorded stage/status/code, and the next tap after the
+ * pause retries the real chain.
+ */
+function chain_cooldown_gate(string $uid): void
+{
+    $state = chain_state_load($uid);
+    $remaining = chain_failure_cooldown_remaining($state, time());
+    if ($remaining <= 0) {
+        return;
+    }
+    keeper_diag_note('chainCooldownSec', $remaining);
+    if (isset($state['stage']) && is_string($state['stage'])) {
+        keeper_diag_note('chainStage', $state['stage']);
+    }
+    if (isset($state['status']) && is_int($state['status'])) {
+        keeper_diag_note('chainStatus', $state['status']);
+    }
+    $code = ($state['code'] ?? '') === 'reauth_required'
+        ? 'reauth_required' : 'session_refresh_failed';
+    fail_with_diag($code, $code === 'reauth_required' ? 401 : 502, 'chain_cooldown');
+}
+
+/** Record a chain failure (cooldown marker) and exit with the
+ * distinct code: reauth_required ONLY when the refresh token
+ * itself was rejected; device/Sisu/transient failures are
+ * session_refresh_failed — the owner must not be told to
+ * re-sign-in for a failure re-sign-in cannot fix. */
+function chain_fail(string $uid, string $stage, int $status, ?string $err, string $code): void
+{
+    chain_state_save($uid, [
+        'failedAt' => time(),
+        'stage' => $stage,
+        'status' => $status,
+        'error' => $err,
+        'code' => $code,
+    ]);
+    keeper_diag_note('chainStage', $stage);
+    keeper_diag_note('chainStatus', $status);
+    fail_with_diag($code, $code === 'reauth_required' ? 401 : 502, 'chain_' . $stage);
+}
+
 /**
  * Run the full chain refresh (refresh token -> device -> Sisu)
  * regardless of NotAfter. Caller MUST hold the account lock
  * (review H-2): the refresh token rotates, and two racing
  * refreshes can persist a dead token.
+ *
+ * App parity (src/xal/index.ts refreshTokens): device token
+ * with 400-retries, Sisu authorize with NO SessionId. The
+ * keeper previously replayed the original sign-in SessionId
+ * here forever; that session is long dead, which is the
+ * sisu_authorize half of the live failure. The stored
+ * sisuSessionId is cleared on success so no future path can
+ * resurrect it.
+ *
+ * $deps injects the three steps for offline tests:
+ * refresh(rt)/device()/sisu(access,device), each returning
+ * [data|null, status, errorCode|null].
  */
-function vault_chain_refresh(string $uid, array $vault): array
+function vault_chain_refresh(string $uid, array $vault, ?array $deps = null): array
 {
+    $deps = $deps ?? [
+        'refresh' => function (string $rt): array {
+            return ms_refresh_user_token_try($rt);
+        },
+        'device' => function (): array {
+            return device_token_with_retry(
+                function (): array { return ms_device_token_try(); });
+        },
+        'sisu' => function (string $access, array $device): array {
+            return sisu_authorize_with_recovery($access, $device, null,
+                function (): array {
+                    return device_token_with_retry(
+                        function (): array { return ms_device_token_try(); });
+                });
+        },
+    ];
     keeper_diag_note('chainStage', 'refresh_token');
-    $user = ms_refresh_user_token($vault['refreshToken']);
+    [$user, $status, $err] = $deps['refresh']($vault['refreshToken']);
+    if ($user === null) {
+        chain_fail($uid, 'refresh_token', $status, $err,
+            refresh_reauth_required($status, $err)
+                ? 'reauth_required' : 'session_refresh_failed');
+    }
     // Review M-1 (A-12 discipline, as the app implements it): a
     // rotated refresh token is persisted IMMEDIATELY — before the
     // device/Sisu steps that might fail transiently — because the
@@ -1302,18 +1799,27 @@ function vault_chain_refresh(string $uid, array $vault): array
         vault_save($uid, $vault);
     }
     keeper_diag_note('chainStage', 'device_token');
-    $device = ms_device_token();
+    [$device, $status, $err] = $deps['device']();
+    if ($device === null) {
+        chain_fail($uid, 'device_token', $status, $err, 'session_refresh_failed');
+    }
     keeper_diag_note('chainStage', 'sisu_authorize');
-    $vault['sisuToken'] = ms_sisu_authorize(
-        $user['access_token'],
-        $device,
-        $vault['sisuSessionId'] ?? null
-    );
+    [$sisu, $status, $err] = $deps['sisu']($user['access_token'], $device);
+    if ($sisu === null) {
+        chain_fail($uid, 'sisu_authorize', $status, $err, 'session_refresh_failed');
+    }
+    $vault['sisuToken'] = $sisu;
+    $vault['sisuSessionId'] = null;
     vault_save($uid, $vault);
     // Every cached XSTS token was derived from the old Sisu
     // session; none of them may outlive it.
     xsts_caches_invalidate_all($uid);
+    chain_state_save($uid, [
+        'failedAt' => null, 'stage' => null, 'status' => null,
+        'error' => null, 'code' => null,
+    ]);
     keeper_diag_note('chainStage', 'done');
+    keeper_diag_note('chainRefreshed', true);
     klog('auth', 'chain_refreshed');
     return $vault;
 }
@@ -1324,6 +1830,7 @@ function vault_fresh_sisu(string $uid, array $vault): array
     if (sisu_is_fresh($vault['sisuToken'] ?? null)) {
         return $vault;
     }
+    chain_cooldown_gate($uid);
     return vault_chain_refresh($uid, $vault);
 }
 
@@ -1350,6 +1857,7 @@ function vault_force_refresh(string $uid, array $snapshot): array
             xsts_caches_invalidate_all($uid);
             return $vault;
         }
+        chain_cooldown_gate($uid);
         return vault_chain_refresh($uid, $vault);
     });
 }
@@ -1815,6 +2323,10 @@ function complete_signin(string $refreshToken, array $sisu, ?string $sisuSession
         // XSTS tokens derived from the previous session must not
         // be served to the new one.
         xsts_caches_invalidate_all($uid);
+        // A fresh interactive sign-in supersedes any recorded
+        // chain failure (including reauth_required): the
+        // cooldown must never block the new session.
+        shred_file(user_cache_path($uid, 'chain-state.enc'));
         session_start_new($uid);
     });
     return $uid;
@@ -2002,16 +2514,134 @@ function plan_attempt_bodies(): array
 
 /**
  * May this emerald response be cached/served as a plan result?
- * Only a 200 carrying the entitlements/recurrences wrapper the
- * parser consumes. Failures are NEVER cached (app parity,
- * planCache.ts) — and a cached entry that no longer meets this
- * bar is poison, not a result: it must not be served on every
- * tap-retry for an hour.
+ * Only a 200 carrying a wrapper the app parser recognises
+ * (src/subscription/plan.ts WRAPPER_KEYS, case-insensitive,
+ * plus the captured recurrences field) with an array/dict
+ * value — a scalar wrapper is a shape the parser calls
+ * unknown, so serving/caching it would stick the banner on
+ * "Couldn't check" for the cache hour. A bare list is the
+ * parser's definitive empty answer. Failures are NEVER
+ * cached (app parity, planCache.ts).
  */
 function plan_response_cacheable(int $status, $data): bool
 {
-    return $status === 200 && is_array($data)
-        && (isset($data['entitlements']) || isset($data['recurrences']));
+    if ($status !== 200 || !is_array($data)) {
+        return false;
+    }
+    if ($data === [] || array_keys($data) === range(0, count($data) - 1)) {
+        return true; // bare entitlement list (possibly empty)
+    }
+    $wrappers = ['entitlements', 'entitlementdetails', 'items',
+        'results', 'data', 'recurrences'];
+    foreach ($data as $k => $v) {
+        if (is_string($k) && in_array(strtolower($k), $wrappers, true)
+            && is_array($v)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
+ * Does this emerald failure blame the token/session (as
+ * opposed to throttling/outage/transport)? Any 4xx other than
+ * 429 — not just 401/403: emerald can refuse a stale/poisoned
+ * mp token or a revoked session with 400, and the old keeper
+ * only invalidated the mp cache on 401/403, so a 400 repeated
+ * identically on every tap until the cached token expired.
+ * A 200 with an unrecognised/error shape is the same class.
+ */
+function plan_emerald_token_blaming(int $status, $data): bool
+{
+    if ($status === 200) {
+        return !plan_response_cacheable($status, $data);
+    }
+    return $status >= 400 && $status < 500 && $status !== 429;
+}
+
+/** App attempt-loop stop rules (src/web/index.ts shouldStopAfter):
+ * 429, 5xx, transport failure and non-4xx HTTP errors stop;
+ * 4xx (not 429) and unparseable 200 advance to the next body. */
+function plan_emerald_should_stop(int $status, $data): bool
+{
+    if (plan_response_cacheable($status, $data)) {
+        return false;
+    }
+    return $status === 0 || $status === 429 || $status >= 500
+        || ($status >= 300 && $status < 400);
+}
+
+/**
+ * Emerald A/B attempts with bounded token recovery. Pure
+ * orchestration (callables injected) so live-shaped failures
+ * are testable offline:
+ *   $attempt(variant, body): [status, data]
+ *   $recover(mode): bool — mode 'remint' (invalidate mp cache,
+ *     remint) or 'chain' (force chain refresh, then remint);
+ *     returns whether the chain was refreshed along the way.
+ *     The real recover may exit on mint/chain failure; the
+ *     attempt log is mirrored into diag after every attempt so
+ *     that exit still surfaces attempts + diag.
+ * Recovery ladder, at most one rung each: a token that came
+ * from cache is first reminted (cheap; the cached slot may be
+ * poisoned in ways expiry cannot see); if emerald still
+ * blames the token — or the token was already fresh — one
+ * chain refresh + remint follows (dead-Sisu session whose
+ * mint still issues tokens emerald refuses), unless the chain
+ * was already refreshed this request / escalation cooldown
+ * ($allowChain false). Stop-rule failures (429/5xx/0/3xx)
+ * never recover: hammering a throttling/erroring emerald
+ * with fresh tokens helps nothing.
+ * Returns [data|null, attemptLog].
+ */
+function plan_run_attempts(
+    callable $attempt,
+    callable $recover,
+    bool $tokenFromCache,
+    bool $allowChain
+): array {
+    $attemptLog = [];
+    $stage = $tokenFromCache ? 0 : 1; // 0 remint next, 1 chain next, 2 done
+    while (true) {
+        $allBlaming = true;
+        foreach (plan_attempt_bodies() as [$variant, $body]) {
+            [$status, $data] = $attempt($variant, $body);
+            $entry = ['variant' => $variant, 'status' => $status];
+            $err = upstream_error_code($data);
+            if ($err !== null) {
+                $entry['error'] = $err;
+            }
+            $keys = upstream_shape_keys($data);
+            if ($keys !== []) {
+                $entry['keys'] = $keys;
+            }
+            $attemptLog[] = $entry;
+            keeper_diag_note('attempts', $attemptLog);
+            if (plan_response_cacheable($status, $data)) {
+                return [$data, $attemptLog];
+            }
+            if (plan_emerald_should_stop($status, $data)) {
+                return [null, $attemptLog];
+            }
+            if (!plan_emerald_token_blaming($status, $data)) {
+                $allBlaming = false;
+            }
+        }
+        if (!$allBlaming) {
+            return [null, $attemptLog];
+        }
+        if ($stage === 0) {
+            $chainDone = $recover('remint');
+            $stage = ($chainDone || !$allowChain) ? 2 : 1;
+            continue;
+        }
+        if ($stage === 1 && $allowChain) {
+            $recover('chain');
+            $stage = 2;
+            continue;
+        }
+        return [null, $attemptLog];
+    }
 }
 
 function action_plan(): void
@@ -2039,55 +2669,54 @@ function action_plan(): void
     }
     $vault = require_vault($uid);
     $mp = ms_xsts_cached($uid, $vault, 'http://mp.microsoft.com/');
-    // App attempts (src/web/index.ts): A {ProductIds}, then B
-    // {productSkuIds} when A is refused 4xx (not 429) or returns
-    // unparseable; 5xx/429 stops. Same frozen emerald recipe:
-    // URL+locale, mp-RP token, exactly four headers.
-    //
-    // Keeper addition (owner live 2026-12-17, catalogue fresh but
-    // plan dead every tap): an emerald 401/403 means the mp token
-    // itself was refused — a cached slot can be stale/poisoned in
-    // ways expiry cannot see. Invalidate that RP slot, remint
-    // (with dead-Sisu chain recovery inside the mint), and retry
-    // attempt A exactly once before the normal A/B flow resumes.
+    $tokenFromCache = (keeper_diag()['xstsCache'] ?? '') === 'hit';
+    // Chain escalation is bounded: never twice in one request
+    // (require_vault/mint recovery may already have refreshed),
+    // and at most once per PLAN_CHAIN_ESCALATION_COOLDOWN across
+    // requests, so the frontend's backoff retries cannot rotate
+    // the refresh token on every attempt.
+    $allowChain = empty(keeper_diag()['chainRefreshed'])
+        && chain_escalation_due(chain_state_load($uid), time());
+    // Frozen emerald recipe (app src/web/index.ts): POST
+    // entitlements/bulk?locale=en-US, mp-RP token, exactly four
+    // headers, attempt A {ProductIds} then B {productSkuIds}.
     $cv = make_correlation_vector();
-    $attemptLog = [];
-    $queue = plan_attempt_bodies();
-    $tokenRetried = false;
-    while ($queue !== []) {
-        [$variant, $body] = array_shift($queue);
-        [$status, , $data] = http_json('POST',
-            'https://emerald.xboxservices.com/xboxcomfd/entitlements/bulk?locale=en-US', [
-                'Authorization'    => xbl_auth_header($mp),
-                'Content-Type'     => 'application/json',
-                'x-ms-api-version' => '1.0',
-                'ms-cv'            => $cv,
-            ], $body, true);
-        klog('plan', 'attempt_' . $variant . '_status_' . $status);
-        $attemptLog[] = ['variant' => $variant, 'status' => $status];
-        if (plan_response_cacheable($status, $data)) {
-            save_json_file(user_cache_path($uid, 'plan.enc'), [
-                'raw' => $data, 'expiresAt' => time() + 3600,
-            ], user_wrap_key($uid));
-            header('X-Keeper-Plan-Source: live');
-            json_out($data);
-        }
-        if (($status === 401 || $status === 403) && !$tokenRetried) {
-            $tokenRetried = true;
-            keeper_diag_note('emeraldTokenRetry', true);
-            klog('plan', 'emerald_auth_refused_remint');
+    [$data, $attemptLog] = plan_run_attempts(
+        function (string $variant, string $body) use (&$mp, $cv): array {
+            [$status, , $data] = http_json('POST',
+                'https://emerald.xboxservices.com/xboxcomfd/entitlements/bulk?locale=en-US', [
+                    'Authorization'    => xbl_auth_header($mp),
+                    'Content-Type'     => 'application/json',
+                    'x-ms-api-version' => '1.0',
+                    'ms-cv'            => $cv,
+                ], $body, true);
+            klog('plan', 'attempt_' . $variant . '_status_' . $status);
+            return [$status, $data];
+        },
+        function (string $mode) use ($uid, &$vault, &$mp): bool {
+            keeper_diag_note('emeraldRecovery', $mode);
+            klog('plan', 'emerald_token_blamed_' . $mode);
+            if ($mode === 'chain') {
+                chain_state_save($uid, ['lastEscalationAt' => time()]);
+                $vault = vault_force_refresh($uid, $vault);
+            }
             xsts_cache_invalidate($uid, 'http://mp.microsoft.com/');
             $mp = mint_xsts_recovering($uid, $vault, 'http://mp.microsoft.com/', true, true);
-            $queue = plan_attempt_bodies();
-            continue;
-        }
-        if ($status === 429 || $status >= 500 || $status === 0) {
-            break;
-        }
+            return !empty(keeper_diag()['chainRefreshed']);
+        },
+        $tokenFromCache,
+        $allowChain
+    );
+    if ($data !== null) {
+        save_json_file(user_cache_path($uid, 'plan.enc'), [
+            'raw' => $data, 'expiresAt' => time() + 3600,
+        ], user_wrap_key($uid));
+        header('X-Keeper-Plan-Source: live');
+        json_out($data);
     }
     // Codes-only detail for the signed-in browser: attempt
-    // variants/statuses plus mint/cache diagnostics. No token
-    // material, no upstream body.
+    // variants/statuses/error codes/shape keys plus mint/chain
+    // diagnostics. No token material, no upstream body.
     fail_with_diag('plan_check_failed', 502, 'plan', ['attempts' => $attemptLog]);
 }
 function action_xbox(): void
