@@ -304,6 +304,8 @@ export default {
     'Recently played': '最近遊玩',
     'Popular on cloud': '雲端熱門',
     'Game Pass': 'Game Pass',
+    'No active plan': '無有效計劃',
+    'Checking...': '正在檢查...',
     'games, no downloads': '款遊戲，無需下載',
     'No downloads, just play': '無需下載，直接遊玩',
     'Pick a game to play': '選一款遊戲開始遊玩',

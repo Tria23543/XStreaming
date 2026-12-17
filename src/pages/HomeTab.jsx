@@ -16,6 +16,7 @@ import {useIsFocused} from '@react-navigation/native';
 import {useTranslation} from 'react-i18next';
 import TitleItem from '../components/TitleItem';
 import PlanBanner from '../components/PlanBanner';
+import {usePlan} from '../subscription/usePlan';
 import {loadCatalogCache, catalogOwnerOf} from '../store/catalogCache';
 import {loadSessionMarker} from '../store/startupSnapshot';
 import {getSettings} from '../store/settingStore';
@@ -142,6 +143,11 @@ function HomeTabScreen({navigation}) {
   const [catalog, setCatalog] = React.useState(() =>
     readHomeCatalog(webToken),
   );
+  // Game Pass pill state: the SAME emerald plan check the plan
+  // card (PlanBanner) renders, via the shared hook + cache — the
+  // pill was hardcoded green "Cloud" before v6.3.36 and claimed an
+  // active plan the account did not have.
+  const {plan, checking: planChecking, retry: retryPlan} = usePlan(webToken);
 
   const isSignedOut = authChecked && !isLogined;
 
@@ -426,12 +432,43 @@ function HomeTabScreen({navigation}) {
       </Text>
 
       <View style={styles.statusRow}>
-        <View style={styles.pill}>
-          <View style={styles.pillDot} />
+        <Pressable
+          style={styles.pill}
+          onPress={plan && plan.kind === 'unknown' ? retryPlan : undefined}
+          accessibilityRole={plan && plan.kind === 'unknown' ? 'button' : undefined}
+          accessibilityLabel={
+            plan && plan.kind === 'unknown'
+              ? t('Game Pass') + ' ' + t("Couldn't check") + '. ' + t('Tap to retry')
+              : undefined
+          }>
+          <View
+            style={[
+              styles.pillDot,
+              {
+                backgroundColor:
+                  plan && plan.kind === 'active'
+                    ? design.green
+                    : plan && plan.kind === 'none'
+                      ? design.red
+                      : design.muted,
+              },
+            ]}
+          />
           <Text style={styles.pillText}>
-            {t('Game Pass')} <Text style={styles.pillBold}>Cloud</Text>
+            {t('Game Pass')}{' '}
+            <Text style={styles.pillBold}>
+              {plan && plan.kind === 'active'
+                ? plan.planName.replace(/^Game Pass /, '')
+                : plan && plan.kind === 'none'
+                  ? t('No active plan')
+                  : plan && plan.kind === 'unknown'
+                    ? planChecking
+                      ? t('Checking...')
+                      : t("Couldn't check")
+                    : t('Checking...')}
+            </Text>
           </Text>
-        </View>
+        </Pressable>
         <View style={styles.pill}>
           <Text style={styles.pillText}>
             {t('Region')} <Text style={styles.pillBold}>{regionLabel}</Text>

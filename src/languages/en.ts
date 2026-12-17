@@ -285,6 +285,8 @@ export default {
     'Recently played': 'Recently played',
     'Popular on cloud': 'Popular on cloud',
     'Game Pass': 'Game Pass',
+    'No active plan': 'No active plan',
+    'Checking...': 'Checking...',
     'games, no downloads': 'games, no downloads',
     'No downloads, just play': 'No downloads, just play',
     'Pick a game to play': 'Pick a game to play',

@@ -238,6 +238,25 @@ function renderHome(navigation: any = {navigate: jest.fn()}) {
   return {renderer, navigation};
 }
 
+// v6.3.36: background colours of every 8x8 status dot in the tree
+// (the Home pill dot is the only one) — pill state by colour.
+function pillDotColors(root: any): string[] {
+  const colors: string[] = [];
+  root.findAll((n: any) => {
+    const style = n.props?.style;
+    if (!Array.isArray(style)) {
+      return false;
+    }
+    const flat = Object.assign({}, ...style.filter(Boolean));
+    if (flat.width === 8 && flat.height === 8 && flat.backgroundColor) {
+      colors.push(flat.backgroundColor);
+      return true;
+    }
+    return false;
+  });
+  return [...new Set(colors)];
+}
+
 function allText(root: any): string {
   const parts: string[] = [];
   root.findAll((n: any) => typeof n.props?.children === 'string').forEach(
@@ -381,6 +400,10 @@ describe('Home tab (v6.3.33, approved mock)', () => {
     let text = allText(view.renderer.root);
     expect(text).toContain('Game Pass Ultimate • Active');
     expect(text).toContain('Ends 13 Dec 2026 • 6 days left');
+    // v6.3.36: the status pill mirrors the same plan state —
+    // active plan name, never the old hardcoded "Cloud".
+    expect(text).toContain('Ultimate');
+    expect(pillDotColors(view.renderer.root)).toEqual(['#16c60c']);
     await act(async () => view.renderer.unmount());
 
     mockGetCachedPlan.mockReturnValue({
@@ -392,6 +415,9 @@ describe('Home tab (v6.3.33, approved mock)', () => {
     text = allText(view.renderer.root);
     expect(text).toContain('No active Game Pass plan');
     expect(text).toContain('Not subscribed');
+    // Pill agrees with the banner: red "No active plan" state.
+    expect(text).toContain('No active plan');
+    expect(pillDotColors(view.renderer.root)).toEqual(['#ff5c5c']);
     await act(async () => view.renderer.unmount());
 
     mockGetCachedPlan.mockReturnValue({
@@ -403,6 +429,8 @@ describe('Home tab (v6.3.33, approved mock)', () => {
     text = allText(view.renderer.root);
     expect(text).toContain('Game Pass plan');
     expect(text).toContain("Couldn't check • Tap to retry");
+    // Pill agrees: grey unknown, never green "Cloud".
+    expect(pillDotColors(view.renderer.root)).toEqual(['#9db3a1']);
     await act(async () => view.renderer.unmount());
   });
 

@@ -304,6 +304,8 @@ export default {
     'Recently played': '最近游玩',
     'Popular on cloud': '云端热门',
     'Game Pass': 'Game Pass',
+    'No active plan': '无有效计划',
+    'Checking...': '正在检查...',
     'games, no downloads': '款游戏，无需下载',
     'No downloads, just play': '无需下载，直接游玩',
     'Pick a game to play': '选一款游戏开始游玩',

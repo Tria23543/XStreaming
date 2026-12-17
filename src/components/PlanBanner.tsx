@@ -2,17 +2,8 @@ import React from 'react';
 import {StyleSheet, View, Pressable, Alert} from 'react-native';
 import {Text, useTheme} from 'react-native-paper';
 import {useTranslation} from 'react-i18next';
-import {useSelector} from 'react-redux';
-import WebApi, {PlanAttemptDiagnostic} from '../web';
-import {PlanResult} from '../subscription/plan';
-import {
-  getCachedPlan,
-  getOrFetchPlan,
-} from '../subscription/planCache';
-import {debugFactory} from '../utils/debug';
+import {usePlan} from '../subscription/usePlan';
 import {getPinningErrors} from '../security/pinning';
-
-const log = debugFactory('PlanBanner');
 
 type Props = {
   // The redux web token (state.webToken). The banner fetches with
@@ -21,14 +12,6 @@ type Props = {
   // so a different account signing in can never inherit a stale plan.
   webToken: any;
 };
-
-// The uhs of a web token — the account identity the shared plan
-// cache is keyed by, extracted exactly the way WebApi reads it
-// (DisplayClaims.xui[0].uhs). Null when the token is not ready.
-function tokenUhs(token: any): string | null {
-  const uhs = token?.data?.DisplayClaims?.xui?.[0]?.uhs;
-  return typeof uhs === 'string' && uhs.length > 0 ? uhs : null;
-}
 
 // The approved Game Pass plan banner: green when a plan is active
 // ("Game Pass Ultimate • Active" / "Ends 13 Dec 2026 • 6 days
@@ -69,116 +52,9 @@ function tokenUhs(token: any): string | null {
 const PlanBanner: React.FC<Props> = ({webToken}) => {
   const {t} = useTranslation();
   const theme = useTheme();
-  // The shared Authentication instance (redux, set at sign-in):
-  // it owns the Xal machinery that mints the marketplace token
-  // the entitlements check needs (v6.3.15). Read fresh on every
-  // render; runFetch below depends on it, so a fetch can never
-  // outlive the session it started in.
-  const authentication = useSelector((state: any) => state.authentication);
-  const [plan, setPlan] = React.useState<PlanResult | null>(null);
-  const [diagnostics, setDiagnostics] = React.useState<PlanAttemptDiagnostic[]>(
-    [],
-  );
-  const [checking, setChecking] = React.useState(false);
-  const fetchInFlightRef = React.useRef(false);
-  // The token object the current fetch belongs to: a completion for
-  // a superseded token (e.g. an account switch mid-fetch) is dropped.
-  const fetchTokenRef = React.useRef<any>(null);
-
-  const runFetch = React.useCallback(
-    (token: any, force: boolean = false) => {
-      if (!force && fetchInFlightRef.current && fetchTokenRef.current === token) {
-        return;
-      }
-      const uhs = tokenUhs(token);
-      if (!uhs) {
-        return;
-      }
-      fetchInFlightRef.current = true;
-      fetchTokenRef.current = token;
-      setChecking(true);
-      // The marketplace mint is offered only when the shared
-      // sign-in instance is available; WebApi falls back to the
-      // web token when it is not (or when the mint fails).
-      const marketplaceTokenProvider =
-        authentication &&
-        typeof authentication.getMarketplaceToken === 'function'
-          ? () => authentication.getMarketplaceToken()
-          : undefined;
-      // Single-flight across banner instances lives in planCache:
-      // if the other mounted banner is already fetching for this
-      // uhs, this call joins its promise instead of fetching again.
-      // A forced retry bypasses the cache and any in-flight fetch
-      // and refreshes the cache with its result.
-      getOrFetchPlan(
-        uhs,
-        () => {
-          const webApi = new WebApi(token, marketplaceTokenProvider);
-          return webApi.getSubscriptionPlanWithDiagnostics();
-        },
-        {force},
-      )
-        .then(outcome => {
-          if (fetchTokenRef.current === token) {
-            setPlan(outcome.result);
-            setDiagnostics(outcome.diagnostics || []);
-          }
-        })
-        .catch(e => {
-          log.error('Plan fetch failed:', (e && e.message) || e);
-          if (fetchTokenRef.current === token) {
-            setPlan({kind: 'unknown'});
-            setDiagnostics([]);
-          }
-        })
-        .finally(() => {
-          if (fetchTokenRef.current === token) {
-            fetchInFlightRef.current = false;
-            setChecking(false);
-          }
-        });
-    },
-    [authentication],
-  );
-
-  React.useEffect(() => {
-    // The redux store initialises webToken to {} before sign-in:
-    // only a token carrying its data.Token can build the XBL3.0
-    // auth header, so anything else is "not ready", not a failure.
-    if (!webToken || !webToken.data || !webToken.data.Token) {
-      setPlan(null);
-      setDiagnostics([]);
-      return undefined;
-    }
-    // Shared-cache hit (P1-02 + P3-12.3): a result for THIS
-    // account's uhs renders immediately — no fetch, and crucially
-    // no setPlan(null) flicker while a same-account token object
-    // is swapped in by a re-check.
-    const uhs = tokenUhs(webToken);
-    if (uhs) {
-      const cached = getCachedPlan(uhs);
-      if (cached) {
-        setPlan(cached.result);
-        setDiagnostics(cached.diagnostics || []);
-        return undefined;
-      }
-    }
-    // A new token means any plan on screen belongs to the previous
-    // account: clear it before fetching the new account's.
-    setPlan(null);
-    setDiagnostics([]);
-    runFetch(webToken);
-    return undefined;
-  }, [webToken, runFetch]);
-
-  // Tap on the 'unknown' banner = retry, directly (P4-07): a
-  // forced refetch that bypasses and refreshes the shared cache,
-  // with the banner's existing loading state while it runs.
-  const handleRetry = React.useCallback(() => {
-    if (webToken && webToken.data && webToken.data.Token) {
-      runFetch(webToken, true);
-    }
-  }, [webToken, runFetch]);
+  // Plan state/fetch shared with the Home status pill (v6.3.36) —
+  // same emerald check, same cache, never disagreeing surfaces.
+  const {plan, diagnostics, checking, retry: handleRetry} = usePlan(webToken);
 
   // The attempt diagnostics (variant, status, response shape —
   // never tokens, headers or response values) live behind a
