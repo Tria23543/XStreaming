@@ -208,6 +208,125 @@ export function isStreamBundleUrl(url) {
 // to surfaceStreamDead, which fires at most once.
 export const KEEPALIVE_FAILURE_LIMIT = 3;
 
+// ---------------------------------------------------------------------------
+// Pending stream start (v6.3.34; owner report 2026-12-17, Retro
+// Classics: "Streaming is not ready yet. Please go back and try
+// again.").
+//
+// The bundle posts 'xcloudReady' exactly once, at player init
+// (~1.3 s after this screen mounts: the 500 ms + 800 ms WebView
+// timers). The session can only start when the streaming API for
+// the route's kind exists, which needs the GSSV streaming token
+// (and a region in it). Since v6.3.33 the Home tab paints games
+// from the catalogue cache at cold start and its Play button
+// diverts to the game detail while the token is still minting —
+// but the detail's Start button (and every cached-tile path) has
+// no token gate, so this screen is routinely entered tokenless
+// while the startup mint (refresh + XSTS + GSSV login, slower
+// still with a forced region) is in flight. The old handler
+// consumed that one-shot 'xcloudReady', alerted instantly, and
+// never re-drove the start when the token landed seconds later:
+// the screen was dead even though streaming had become ready,
+// and only going back and re-entering worked.
+//
+// The fix: a 'xcloudReady' that arrives before its API exists is
+// remembered as a pending start instead of failing. When the API
+// is built (token arrival), the pending start is replayed through
+// the exact same startSession flow. Only if no API appears within
+// the wait — the mint failed, the session is signed out, or the
+// token carries no region — does the original alert fire. 30 s
+// matches the watchdog window above and comfortably covers a slow
+// cold-start mint; the user can back out at any point (the exit
+// cancels the wait), so the longer bound costs nothing when the
+// token is truly never coming beyond delaying that alert.
+export const STREAM_TOKEN_WAIT_MS = 30000;
+
+export function createPendingStreamStart({timeoutMs, onTimeout} = {}) {
+  const limit =
+    typeof timeoutMs === 'number' && timeoutMs > 0
+      ? timeoutMs
+      : STREAM_TOKEN_WAIT_MS;
+  let timer = null;
+  let pending = false;
+  const disarm = () => {
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  };
+  return {
+    // The bundle asked to start. With an API present the caller
+    // starts now (true) and any pending wait is cleared; without
+    // one the request is held (false) and the wait armed — a
+    // repeat request while pending keeps the ORIGINAL deadline
+    // rather than extending it.
+    request(api) {
+      if (api) {
+        pending = false;
+        disarm();
+        return true;
+      }
+      if (!pending) {
+        pending = true;
+        timer = setTimeout(() => {
+          timer = null;
+          if (pending) {
+            pending = false;
+            if (onTimeout) {
+              onTimeout();
+            }
+          }
+        }, limit);
+      }
+      return false;
+    },
+    // The API now exists: true exactly once if a start was being
+    // held, so the caller replays it; false otherwise.
+    apiReady() {
+      if (!pending) {
+        return false;
+      }
+      pending = false;
+      disarm();
+      return true;
+    },
+    cancel() {
+      pending = false;
+      disarm();
+    },
+    isPending() {
+      return pending;
+    },
+  };
+}
+
+// Build one kind's streaming API from its token, or null when the
+// token is absent or carries no region. The region-missing case
+// is logged distinctly (kind only, no token material): it used to
+// be indistinguishable from a missing token, and both surfaced as
+// the same "not ready" alert with no diagnosable trace. A saved
+// signal-server choice that is not in the token's region list
+// does NOT land here — setDefaultRegion leaves Microsoft's
+// default region in place, so getDefaultRegion still resolves.
+function buildStreamApi(kind, token, authentication) {
+  if (!token) {
+    return null;
+  }
+  const region = token.getDefaultRegion();
+  if (!region) {
+    log.error(
+      kind + ' streaming token present but no region; API not built',
+    );
+    return null;
+  }
+  return new XcloudApi(
+    region.baseUri,
+    token.data.gsToken,
+    kind,
+    authentication,
+  );
+}
+
 // The gamepad state singleton and its button helpers live in
 // common/gamepadState (extracted, audit P6-12): the native event
 // listener below, the on-screen handlers, and the send-on-change
@@ -254,6 +373,15 @@ function StreamScreen({navigation, route}) {
   const hasStreamingTokens = !!(
     streamingTokens.xCloudToken || streamingTokens.xHomeToken
   );
+  // v6.3.34: the APIs actually built for this mount, by kind. The
+  // session effect below builds both kinds from the snapshot; the
+  // late-token effect after it builds a kind that was missing
+  // then. This ref is the shared record both consult (state alone
+  // cannot serve: on the commit where the session effect builds,
+  // the late-token effect still sees the pre-build state), and the
+  // session cleanup stops whatever it holds — including a
+  // late-built API — so no session is orphaned server-side.
+  const builtApisRef = React.useRef({home: null, cloud: null});
 
   const [xHomeApi, setXHomeApi] = React.useState(null);
   const [xCloudApi, setXCloudApi] = React.useState(null);
@@ -436,33 +564,23 @@ function StreamScreen({navigation, route}) {
     keepaliveFailuresRef.current = 0;
     streamDeadSurfacedRef.current = false;
     const tokens = streamTokensRef.current || {};
-    let builtHomeApi = null;
-    let builtCloudApi = null;
-    if (tokens.xHomeToken) {
-      const region = tokens.xHomeToken.getDefaultRegion();
-      if (region) {
-        const _xHomeApi = new XcloudApi(
-          region.baseUri,
-          tokens.xHomeToken.data.gsToken,
-          'home',
-          authentication,
-        );
-        builtHomeApi = _xHomeApi;
-        setXHomeApi(_xHomeApi);
-      }
+    const _xHomeApi = buildStreamApi(
+      'home',
+      tokens.xHomeToken,
+      authentication,
+    );
+    if (_xHomeApi) {
+      builtApisRef.current.home = _xHomeApi;
+      setXHomeApi(_xHomeApi);
     }
-    if (tokens.xCloudToken) {
-      const region = tokens.xCloudToken.getDefaultRegion();
-      if (region) {
-        const _xCloudApi = new XcloudApi(
-          region.baseUri,
-          tokens.xCloudToken.data.gsToken,
-          'cloud',
-          authentication,
-        );
-        builtCloudApi = _xCloudApi;
-        setXCloudApi(_xCloudApi);
-      }
+    const _xCloudApi = buildStreamApi(
+      'cloud',
+      tokens.xCloudToken,
+      authentication,
+    );
+    if (_xCloudApi) {
+      builtApisRef.current.cloud = _xCloudApi;
+      setXCloudApi(_xCloudApi);
     }
 
     // Keep every timer id so the cleanup can cancel the whole chain:
@@ -528,10 +646,14 @@ function StreamScreen({navigation, route}) {
       nexusTimersRef.current = [];
       // Leaving without Disconnect must not orphan the session
       // server-side (the console slot stays busy until Microsoft's
-      // timeout reaps it): stop the stream on the APIs this effect
-      // built. handleExit stops it too — a second stop on a closed
-      // session just errors and is swallowed here.
-      [builtCloudApi, builtHomeApi].forEach(api => {
+      // timeout reaps it): stop the stream on every API built for
+      // this mount — the session effect's own and any the
+      // late-token effect built for a kind that arrived after it
+      // (v6.3.34). handleExit stops it too — a second stop on a
+      // closed session just errors and is swallowed here.
+      const builtApis = builtApisRef.current;
+      builtApisRef.current = {home: null, cloud: null};
+      [builtApis.cloud, builtApis.home].forEach(api => {
         if (api && api.stopStream) {
           try {
             const stopResult = api.stopStream();
@@ -565,6 +687,44 @@ function StreamScreen({navigation, route}) {
     navigation,
     authentication,
   ]);
+
+  // v6.3.34: build a MISSING kind's API when its token arrives
+  // after the session effect ran. The session effect's token dep
+  // is deliberately the hasStreamingTokens BOOLEAN (a token-object
+  // dep would re-run it on every mid-stream refresh and its
+  // cleanup would stop the live session), but the boolean cannot
+  // see the second kind arrive: a snapshot captured cloud-only
+  // (the xhome mint failed that flow — a tolerated partial
+  // success) kept xHomeApi null forever even after a re-check
+  // minted the xhome token and the snapshot fill adopted it, so
+  // console streams hit the same "not ready" alert. This effect
+  // fills only a kind with no built API yet — an existing API is
+  // never replaced, so a token refresh mid-stream swaps nothing —
+  // and records the build in builtApisRef, whose session-effect
+  // cleanup stops it on exit/unmount exactly like its own builds.
+  // It also retries a kind whose earlier token carried no region
+  // when a refreshed token lands.
+  React.useEffect(() => {
+    const tokens = streamTokensRef.current || {};
+    if (!builtApisRef.current.home) {
+      const api = buildStreamApi('home', tokens.xHomeToken, authentication);
+      if (api) {
+        builtApisRef.current.home = api;
+        setXHomeApi(api);
+      }
+    }
+    if (!builtApisRef.current.cloud) {
+      const api = buildStreamApi(
+        'cloud',
+        tokens.xCloudToken,
+        authentication,
+      );
+      if (api) {
+        builtApisRef.current.cloud = api;
+        setXCloudApi(api);
+      }
+    }
+  }, [streamingTokens, authentication]);
 
   // C-01: route ALL exits through the deliberate path. Any removal
   // that is not already handleExit's own navigate (hardware back,
@@ -672,6 +832,50 @@ function StreamScreen({navigation, route}) {
   const tipsShownRef = React.useRef(false);
   const connectedToastRef = React.useRef(false);
   const [webviewError, setWebviewError] = React.useState(false);
+  // v6.3.34: the held 'xcloudReady' start (see
+  // createPendingStreamStart). Created once, watchdog-style; its
+  // timeout alert goes through a ref refreshed every render so it
+  // always reads the current language and exit state — an exit
+  // already begun (or an unmounted screen) suppresses the alert,
+  // and handleExit cancels the wait outright.
+  const pendingStartRef = React.useRef(null);
+  const pendingStartAlertRef = React.useRef(null);
+  pendingStartAlertRef.current = () => {
+    if (exitedRef.current || !streamAliveRef.current) {
+      return;
+    }
+    log.error(
+      'Stream API still not ready after ' +
+        STREAM_TOKEN_WAIT_MS / 1000 +
+        's token wait',
+    );
+    Alert.alert(
+      t('Error'),
+      t('Streaming is not ready yet. Please go back and try again.'),
+    );
+  };
+  if (!pendingStartRef.current) {
+    pendingStartRef.current = createPendingStreamStart({
+      onTimeout: () => {
+        if (pendingStartAlertRef.current) {
+          pendingStartAlertRef.current();
+        }
+      },
+    });
+  }
+  // Unmount-only: cancel a held start so its timer cannot fire
+  // after the screen is gone. Deliberately NOT the session
+  // effect's cleanup — that also runs when the first tokens land
+  // (the boolean dep flipping), which is exactly the moment the
+  // held start is about to be replayed.
+  React.useEffect(
+    () => () => {
+      if (pendingStartRef.current) {
+        pendingStartRef.current.cancel();
+      }
+    },
+    [],
+  );
 
   const handlePowerOff = async () => {
     try {
@@ -718,6 +922,11 @@ function StreamScreen({navigation, route}) {
     // arriving in that window must already see the flag, or its
     // alert pops over Home and its Confirm runs a second exit.
     exitedRef.current = true;
+    // v6.3.34: an exit cancels a held pending start — its token
+    // wait must not alert over the Home screen afterwards.
+    if (pendingStartRef.current) {
+      pendingStartRef.current.cancel();
+    }
     // C-01: this IS the deliberate exit — the beforeRemove guard
     // must let finishExit's navigate (which pops this route)
     // through instead of intercepting it as an outside exit.
@@ -874,6 +1083,93 @@ function StreamScreen({navigation, route}) {
     return true;
   };
 
+  // The startSession flow, shared by the bundle's 'xcloudReady'
+  // and by the v6.3.34 pending-start replay when the streaming
+  // API only appears after that one-shot message. Identical
+  // either way: same session id, same settings read, same
+  // failure alert (Confirm routes through the latest handleExit
+  // via its ref, the P1-13/P3-10 pattern).
+  const startSessionFlow = api => {
+    const _settings = getSettings();
+
+    api
+      .startSession(route.params?.sessionId, _settings.resolution)
+      .then(configuration => {
+        postData2Webview('startSessionEnd', configuration);
+      })
+      .catch(e => {
+        // waitState rejects with '' when the session was stopped
+        // mid-start. While an exit is already in progress that is
+        // expected and stays silent; in every other case the start
+        // has failed and the user must be told — silence would
+        // leave this screen hanging on a dead picture forever.
+        if (e === '' && isExiting) {
+          return;
+        }
+        let msg = '';
+        if (typeof e === 'string') {
+          if (e.includes('WaitingForServerToRegister')) {
+            msg =
+              '[StartSession] Fail:' + t('WaitingForServerToRegister') + e;
+          } else if (e !== '') {
+            // e.g. 'Streaming failed' from an unknown session
+            // state: show the reason itself instead of an alert
+            // with an empty body.
+            msg = '[StartSession] Fail:' + e;
+          } else {
+            msg = '[StartSession] Fail:' + t('Streaming is closed.');
+          }
+        } else {
+          if (e?.message?.indexOf('400') > -1) {
+            const error = t('noAllow');
+            msg = '[StartSession] Fail:' + error;
+          } else {
+            msg = '[StartSession] Fail:' + ((e && e.message) || String(e));
+          }
+        }
+        Alert.alert(t('Warning'), msg, [
+          {
+            text: t('Confirm'),
+            style: 'default',
+            onPress: () => {
+              // P1-13: route through handleExit() (idempotent,
+              // stops the session, navigates with needRefresh)
+              // instead of a plain navigation that captured this
+              // render's stale isExiting and left the session
+              // unstopped.
+              if (handleExitRef.current) {
+                handleExitRef.current();
+              }
+            },
+          },
+        ]);
+      });
+  };
+
+  // v6.3.34: replay a held start the moment this route kind's
+  // API appears (token landed after 'xcloudReady'). apiReady()
+  // answers true exactly once per held start, so re-renders and
+  // later API changes cannot double-start the session; an exit
+  // already begun cancels the hold in handleExit and is also
+  // checked here.
+  React.useEffect(() => {
+    if (
+      streamApi &&
+      !exitedRef.current &&
+      pendingStartRef.current &&
+      pendingStartRef.current.apiReady()
+    ) {
+      log.info(
+        'Streaming API arrived after xcloudReady; starting held session',
+      );
+      startSessionFlow(streamApi);
+    }
+    // startSessionFlow is re-created every render; the replay must
+    // key on the API appearing, not on function identity (the
+    // session effect's startGamepadBridge reasoning above).
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [streamApi]);
+
   const handleWebviewMessage = event => {
     let data;
     try {
@@ -911,77 +1207,37 @@ function StreamScreen({navigation, route}) {
         log.info('WebView other message with no content');
       }
     }
-    // The session-flow messages dereference streamApi; if it was never
-    // created (missing token/region), fail visibly instead of throwing.
+    // The session-flow messages dereference streamApi; if it was
+    // never created (missing token/region), fail visibly instead
+    // of throwing. 'xcloudReady' is the exception since v6.3.34:
+    // it is one-shot, and entering this screen while the startup
+    // token mint is still in flight is normal (Home paints from
+    // cache; the detail Start button has no token gate), so the
+    // start is HELD as pending and replayed when the API appears
+    // (see createPendingStreamStart) instead of alerting at once
+    // and leaving a dead screen. Only the wait expiring — mint
+    // failed, signed out, regionless token — raises the original
+    // "not ready" alert.
     if (
-      (type === 'xcloudReady' ||
-        type === 'xcloudOfferReady' ||
+      (type === 'xcloudOfferReady' ||
         type === 'sendICEReady' ||
         type === 'sendKeepalive') &&
       !streamApi
     ) {
       log.error('Stream API not ready for message:', type);
-      if (type === 'xcloudReady') {
-        Alert.alert(
-          t('Error'),
-          t('Streaming is not ready yet. Please go back and try again.'),
-        );
-      }
       return;
     }
     if (type === 'xcloudReady') {
-      const _settings = getSettings();
-
-      streamApi
-        .startSession(route.params?.sessionId, _settings.resolution)
-        .then(configuration => {
-          postData2Webview('startSessionEnd', configuration);
-        })
-        .catch(e => {
-          // waitState rejects with '' when the session was stopped
-          // mid-start. While an exit is already in progress that is
-          // expected and stays silent; in every other case the start
-          // has failed and the user must be told — silence would
-          // leave this screen hanging on a dead picture forever.
-          if (e === '' && isExiting) {
-            return;
-          }
-          let msg = '';
-          if (typeof e === 'string') {
-            if (e.includes('WaitingForServerToRegister')) {
-              msg =
-                '[StartSession] Fail:' + t('WaitingForServerToRegister') + e;
-            } else if (e !== '') {
-              // e.g. 'Streaming failed' from an unknown session
-              // state: show the reason itself instead of an alert
-              // with an empty body.
-              msg = '[StartSession] Fail:' + e;
-            } else {
-              msg = '[StartSession] Fail:' + t('Streaming is closed.');
-            }
-          } else {
-            if (e?.message?.indexOf('400') > -1) {
-              const error = t('noAllow');
-              msg = '[StartSession] Fail:' + error;
-            } else {
-              msg = '[StartSession] Fail:' + ((e && e.message) || String(e));
-            }
-          }
-          Alert.alert(t('Warning'), msg, [
-            {
-              text: t('Confirm'),
-              style: 'default',
-              onPress: () => {
-                // P1-13: route through handleExit() (idempotent,
-                // stops the session, navigates with needRefresh)
-                // instead of a plain navigation that captured this
-                // render's stale isExiting and left the session
-                // unstopped.
-                handleExit();
-              },
-            },
-          ]);
-        });
+      const startNow = pendingStartRef.current
+        ? pendingStartRef.current.request(streamApi)
+        : !!streamApi;
+      if (startNow) {
+        startSessionFlow(streamApi);
+      } else {
+        log.info(
+          'xcloudReady before streaming API ready; holding start for token',
+        );
+      }
     }
     if (type === 'xcloudOfferReady') {
       // log.info('receive client offer:', message);
