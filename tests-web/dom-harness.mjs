@@ -14,6 +14,7 @@
  *   mode: signedin | signedout | snapshot | streamready | streamfailed
  *         | snapshotnocatalog | auxpartial | snapshotquality
  *         | snapshotgrow | planretry | snapshotmru
+ *         | snapshotmruretry | snapshotmrurecover
  *   (streamready/streamfailed need a stub run with the matching
  *   STUB_STATE_MODE; snapshotnocatalog needs STUB_SLOW_CATALOG;
  *   auxpartial needs STUB_FAIL_CHUNK_ONCE=1 and STUB_FAIL_SIGL set
@@ -24,7 +25,16 @@
  *   then drives tap-to-retry on the Home pill and both banner
  *   slots via /__plan_control; snapshotmru needs STUB_BIG_CATALOG=1
  *   and STUB_FAIL_CHUNK_CONTAINING=9GEN0000250, seeding a pre-v2
- *   snapshot whose recentIds order is stale/wrong)
+ *   snapshot whose recentIds order is stale/wrong;
+ *   snapshotmruretry = snapshotmru seed + STUB_EMPTY_MRU_TIMES=1
+ *   STUB_FAIL_MRU_TIMES=1 (MRU aux empty then 502 then good — the
+ *   live missing-Jump-back-in shape; a single-shot silent aux
+ *   failure must not leave the section missing);
+ *   snapshotmrurecover = snapshotmru seed + STUB_FAIL_MRU_TIMES=99
+ *   (MRU dead for the whole boot series: library/Popular paint,
+ *   Jump back in missing, empty MRU must not be sealed as schema
+ *   v2; then /__mru_control heals it and entering Xcloud must
+ *   refetch the MRU without a reload)
  */
 import pkg from '/tmp/domtest/node_modules/jsdom/lib/api.js';
 const { JSDOM, requestInterceptor } = pkg;
@@ -89,7 +99,8 @@ const dom = new JSDOM(html, {
     window.open = () => null;
     if (mode === 'snapshot' || mode === 'snapshotnocatalog' || mode === 'auxpartial'
       || mode === 'snapshotquality' || mode === 'snapshotgrow'
-      || mode === 'snapshotmru') {
+      || mode === 'snapshotmru' || mode === 'snapshotmruretry'
+      || mode === 'snapshotmrurecover') {
       const snap = {
         owner: 'StubGamer',
         profile: { gamertag: 'StubGamer', displayName: 'Stub Gamer', gamerscore: '12345', pic: '' },
@@ -153,7 +164,8 @@ const dom = new JSDOM(html, {
           };
         }
       }
-      if (mode === 'snapshotmru') {
+      if (mode === 'snapshotmru' || mode === 'snapshotmruretry'
+        || mode === 'snapshotmrurecover') {
         // Pre-v2 snapshot (no schemaVersion — the owner's phone):
         // titles + other sections are good, but recentIds carries
         // the stale spliced order (Racing first, Retro demoted,
@@ -806,6 +818,94 @@ if (mode === 'snapshotmru') {
       + JSON.stringify(snap.catalogData.sections.recentIds));
   ok(snap.catalogData.titles.length === 202,
     'persisted snapshot titles kept/grown (202), got ' + snap.catalogData.titles.length);
+}
+
+if (mode === 'snapshotmruretry' || mode === 'snapshotmrurecover') {
+  // Live 2026-12-17 after snapshot v2: pre-v2 snapshot painted
+  // library + Popular, but Jump back in / Continue Playing were
+  // missing entirely and never repopulated — the v2 discard made
+  // the section depend on ONE silent MRU aux fetch, with no
+  // retry and no refetch trigger, and unrelated saves sealed the
+  // emptied recentIds as trusted schema v2.
+  const section = (title) => [...doc.querySelectorAll('.cloud-section')]
+    .find(s => { const t = s.querySelector('.section-title'); return t && t.textContent === title; });
+  const tileOrder = (sec) => sec
+    ? [...sec.querySelectorAll('.game-tile .name')].map(n => n.textContent) : [];
+  const mruCount = async () => (await getRequests())
+    .filter(r => r.action === 'gssv' && r.path && r.path.startsWith('/v2/titles/mru')).length;
+  const freshOrder = ['Stub Retro Classics', 'Stub Generated 250', 'Stub Racing'];
+  nav('xcloud');
+  if (mode === 'snapshotmruretry') {
+    // MRU aux: empty results once, 502 once, then the real list.
+    // Neither the empty nor the failed response may stand as the
+    // authoritative MRU — the retry series must land the fresh
+    // order in Jump back in, the Home hero/grid, and the snapshot.
+    await waitFor(() => JSON.stringify(tileOrder(section('Jump back in')))
+      === JSON.stringify(freshOrder),
+      'Jump back in lands in fresh MRU order after empty+failed MRU aux');
+    ok(JSON.stringify(tileOrder(section('Jump back in'))) === JSON.stringify(freshOrder),
+      'Jump back in order is the fresh MRU order, got '
+        + tileOrder(section('Jump back in')).join(' | '));
+    ok(await mruCount() >= 3,
+      'MRU aux was retried (empty + failure + success), got ' + await mruCount());
+    nav('home');
+    await sleep(300);
+    ok(text('.home-hero-title').includes('Stub Retro Classics'),
+      'Home hero is the fresh MRU first game, got ' + text('.home-hero-title'));
+    const homeJump = [...doc.querySelectorAll('.home-section')]
+      .find(sec => sec.querySelector('.home-section-head h2').textContent === 'Jump back in');
+    ok(JSON.stringify(tileOrder(homeJump)) === JSON.stringify(freshOrder),
+      'Home Jump back in order is the fresh MRU order, got '
+        + tileOrder(homeJump).join(' | '));
+    const snap = JSON.parse(window.localStorage.getItem('xs.snapshot.v1'));
+    ok(snap.schemaVersion === 2
+      && JSON.stringify(snap.catalogData.sections.recentIds) === JSON.stringify(
+        ['9W1234567891', '9GEN0000250', '9NBLGGH4V7JJ']),
+      'persisted recentIds is the fresh MRU order at schema v2, got '
+        + snap.schemaVersion + ' '
+        + JSON.stringify(snap.catalogData.sections.recentIds));
+  } else {
+    // MRU dead for the whole boot series: the live symptom
+    // (library + Most popular painted, Jump back in missing) —
+    // but the emptied recentIds must NOT be sealed as schema v2
+    // by the profile/plan/catalog saves, and once the MRU source
+    // heals, entering Xcloud must refetch it without a reload.
+    await waitForAsync(async () => (await mruCount()) >= 3,
+      'boot MRU series attempted retries against the dead MRU source', 30000);
+    await sleep(2500);
+    ok(!!section('Most popular') && !!section('All games'),
+      'library + Most popular painted while MRU source is dead');
+    ok(!section('Jump back in'),
+      'Jump back in missing while MRU source is dead (live symptom)');
+    const deadSnap = JSON.parse(window.localStorage.getItem('xs.snapshot.v1'));
+    ok(!(deadSnap.schemaVersion === 2
+        && !(deadSnap.catalogData.sections.recentIds || []).length),
+      'empty MRU not sealed as trusted schema v2, got schemaVersion '
+        + deadSnap.schemaVersion + ' recentIds '
+        + JSON.stringify(deadSnap.catalogData.sections.recentIds));
+    await fetch(base + '__mru_control', { method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ failures: 0, empty: 0 }) });
+    nav('home');
+    await sleep(200);
+    nav('xcloud');
+    await waitFor(() => JSON.stringify(tileOrder(section('Jump back in')))
+      === JSON.stringify(freshOrder),
+      'entering Xcloud refetches the MRU and Jump back in returns', 30000);
+    ok(JSON.stringify(tileOrder(section('Jump back in'))) === JSON.stringify(freshOrder),
+      'Jump back in order is the fresh MRU order after recovery, got '
+        + tileOrder(section('Jump back in')).join(' | '));
+    nav('home');
+    await sleep(300);
+    ok(text('.home-hero-title').includes('Stub Retro Classics'),
+      'Home hero is the recovered MRU first game, got ' + text('.home-hero-title'));
+    const snap = JSON.parse(window.localStorage.getItem('xs.snapshot.v1'));
+    ok(snap.schemaVersion === 2
+      && JSON.stringify(snap.catalogData.sections.recentIds) === JSON.stringify(
+        ['9W1234567891', '9GEN0000250', '9NBLGGH4V7JJ']),
+      'recovered MRU persisted at schema v2, got ' + snap.schemaVersion + ' '
+        + JSON.stringify(snap.catalogData.sections.recentIds));
+  }
 }
 
 if (mode === 'signedout') {

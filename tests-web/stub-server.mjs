@@ -19,6 +19,11 @@
  *      STUB_FAIL_PLAN_TIMES=n first n plan calls -> 502
  *      STUB_PLAN_DELAY_MS=<ms> delay every plan response (a slow
  *        keeper/upstream; tap-to-retry must show Loading at once)
+ *      STUB_FAIL_MRU_TIMES=n first n MRU calls -> 502
+ *      STUB_EMPTY_MRU_TIMES=n first n MRU calls -> empty results
+ *        (both: the live MRU aux failing/emptying silently after
+ *        the snapshot-v2 discard left Jump back in missing;
+ *        adjustable mid-test via POST /__mru_control)
  *      GET /__requests returns the recorded keeper calls (the
  *        harness counts plan requests from this log); POST /__reset
  *        clears the log and the session state machine and restores
@@ -194,6 +199,10 @@ const PLAN_FAILURES_ENV = Number(process.env.STUB_FAIL_PLAN_TIMES || 0);
 const PLAN_DELAY_ENV = Number(process.env.STUB_PLAN_DELAY_MS || 0);
 let planFailuresLeft = PLAN_FAILURES_ENV;
 let planDelayMs = PLAN_DELAY_ENV;
+const MRU_FAILURES_ENV = Number(process.env.STUB_FAIL_MRU_TIMES || 0);
+const MRU_EMPTY_ENV = Number(process.env.STUB_EMPTY_MRU_TIMES || 0);
+let mruFailuresLeft = MRU_FAILURES_ENV;
+let mruEmptyLeft = MRU_EMPTY_ENV;
 const REQUESTS = [];
 const sessionState = { polls: 0, connected: false };
 let chunkAttempts = 0;
@@ -319,7 +328,14 @@ function keeper(req, res, url) {
           }
           return json(res, titles);
         }
-        if (path.startsWith('/v2/titles/mru')) return json(res, BIG_CATALOG ? MRU_BIG : MRU);
+        if (path.startsWith('/v2/titles/mru')) {
+          if (mruEmptyLeft > 0) { mruEmptyLeft--; return json(res, { results: [] }); }
+          if (mruFailuresLeft > 0) {
+            mruFailuresLeft--;
+            return json(res, { error: 'stub_mru_down' }, 502);
+          }
+          return json(res, BIG_CATALOG ? MRU_BIG : MRU);
+        }
         if (path.endsWith('/play')) {
           const type = path.includes('/home/') ? 'home' : 'cloud';
           sessionState.polls = 0;
@@ -378,6 +394,8 @@ const server = http.createServer(async (req, res) => {
     sessionState.connected = false;
     planFailuresLeft = PLAN_FAILURES_ENV;
     planDelayMs = PLAN_DELAY_ENV;
+    mruFailuresLeft = MRU_FAILURES_ENV;
+    mruEmptyLeft = MRU_EMPTY_ENV;
     return json(res, { reset: true });
   }
   if (url.pathname === '/__plan_control' && req.method === 'POST') {
@@ -389,6 +407,18 @@ const server = http.createServer(async (req, res) => {
       if (Number.isFinite(input.failures)) planFailuresLeft = input.failures;
       if (Number.isFinite(input.delayMs)) planDelayMs = input.delayMs;
       return json(res, { failures: planFailuresLeft, delayMs: planDelayMs });
+    });
+    return;
+  }
+  if (url.pathname === '/__mru_control' && req.method === 'POST') {
+    let body = '';
+    req.on('data', c => { body += c; });
+    req.on('end', () => {
+      let input = {};
+      try { input = JSON.parse(body || '{}'); } catch (e) {}
+      if (Number.isFinite(input.failures)) mruFailuresLeft = input.failures;
+      if (Number.isFinite(input.empty)) mruEmptyLeft = input.empty;
+      return json(res, { failures: mruFailuresLeft, empty: mruEmptyLeft });
     });
     return;
   }

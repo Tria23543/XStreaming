@@ -30,7 +30,11 @@ const SNAPSHOT_KEY = 'xs.snapshot.v1';
  * titles and every other section (and their counts) are kept, so
  * instant-open and counts-never-shrink are unchanged — and the
  * fresh MRU from the next catalogue refresh lands in its true
- * order. Every save stamps the current version. */
+ * order. Only a save that actually carries a fresh MRU stamps
+ * the current version (see saveSnapshot): stamping it on any
+ * save sealed the discarded empty recentIds as trusted v2
+ * before the fresh MRU ever landed (live 2026-12-17: Jump back
+ * in / Continue Playing missing entirely, never repopulating). */
 const SNAPSHOT_SCHEMA = 2;
 const LAYOUTS_KEY = 'xs.vgamepad.v1';
 
@@ -247,9 +251,23 @@ function loadSnapshot() {
     return snap;
   } catch (e) { return null; }
 }
-function saveSnapshot(patch) {
+function saveSnapshot(patch, opts) {
   const cur = loadSnapshot() || {};
-  const next = { ...cur, ...patch, schemaVersion: SNAPSHOT_SCHEMA, savedAt: Date.now() };
+  const next = { ...cur, ...patch, savedAt: Date.now() };
+  // The schema stamp means "this snapshot's recentIds came from
+  // a fresh MRU fetch", so only a catalog save carrying one may
+  // stamp it. An unrelated save (profile, plan) — or a catalog
+  // save whose MRU fetch failed, leaving the v2-discarded empty
+  // recentIds in place — must preserve the previous version, or
+  // the empty MRU is sealed as trusted v2 and the discard (and
+  // the refetch it exists to force) never runs again.
+  if (patch.catalogData && !(opts && opts.stampSchema === false)) {
+    next.schemaVersion = SNAPSHOT_SCHEMA;
+  } else if (cur.schemaVersion === undefined) {
+    delete next.schemaVersion;
+  } else {
+    next.schemaVersion = cur.schemaVersion;
+  }
   if (xuid) next.ownerXuid = xuid;
   try { localStorage.setItem(SNAPSHOT_KEY, JSON.stringify(next)); } catch (e) {}
   return next;
@@ -369,6 +387,16 @@ function showView(name) {
   if (name === 'xcloud' || name === 'settings' || name === 'home') {
     renderBanners();
     if (signedIn && planResult.kind === 'unknown') refreshPlan();
+  }
+  // Jump back in / Continue Playing read the MRU section: if it
+  // is empty while a catalogue is painted (the boot MRU fetch
+  // failed or emptied — live 2026-12-17, missing entirely after
+  // the snapshot-v2 discard), entering Home/Xcloud refetches
+  // just the MRU, exactly like the unknown-plan recheck above.
+  // refreshRecent itself no-ops while a series is in flight.
+  if ((name === 'xcloud' || name === 'home') && signedIn
+    && catalogLoaded && !sectionLists.recent.length) {
+    refreshRecent();
   }
   if (name === 'consoles' && signedIn && Date.now() - lastConsolesRefresh > 60000) {
     lastConsolesRefresh = Date.now();
@@ -1356,6 +1384,95 @@ async function siglIds(siglId) {
   if (!Array.isArray(list) || !list.length) throw new Error('sigl empty');
   return list.map(item => item && item.id).filter(Boolean);
 }
+
+/* The MRU list (the app's getRecentTitles: /v2/titles/mru?mr=25,
+ * ids from details.productId) is the ONLY source of Jump back
+ * in / Continue Playing (sections.recentIds). It used to be a
+ * single silent aux fetch: one failed or empty response at boot
+ * (racing the plan/profile calls and the keeper's token mint on
+ * shared hosting) left the section missing for the whole
+ * session — masked while the snapshot painted a stale MRU, then
+ * exposed live 2026-12-17 when snapshot v2 discarded that stale
+ * order. So, like the plan check and the hydration chunks, the
+ * MRU fetch retries with backoff; an empty result is a failure,
+ * never an authoritative wipe (siglIds already treats empty
+ * that way); each attempt is time-boxed so a hung keeper call
+ * cannot latch the series (and the catalogue refresh awaiting
+ * it) forever; a landed MRU applies immediately over whatever
+ * titles are painted instead of waiting for hydration and the
+ * other galleries; and entering Home/Xcloud with an empty
+ * recent section refetches it (showView / refreshRecent). */
+let lastCloudHost = null; // streaming-region host of the last catalogue refresh
+let mruInFlight = null;   // the running MRU retry series, if any
+async function fetchRecentIds(host) {
+  const res = await Promise.race([
+    gssv('cloud', host, '/v2/titles/mru?mr=25', 'GET'),
+    new Promise((_, reject) => setTimeout(
+      () => reject(new Error('mru timeout')), 15000)),
+  ]);
+  if (!res || !Array.isArray(res.results)) throw new Error('mru shape');
+  const ids = res.results
+    .map(item => item && item.details && item.details.productId)
+    .filter(Boolean);
+  if (!ids.length) throw new Error('mru empty');
+  return ids;
+}
+function recentIdsWithRetry(host) {
+  if (mruInFlight) return mruInFlight;
+  mruInFlight = (async () => {
+    let lastError = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try { return await fetchRecentIds(host); } catch (e) {
+        lastError = e;
+        if (attempt < 2) {
+          await new Promise(r => setTimeout(r, 900 * (attempt + 1)));
+        }
+      }
+    }
+    throw lastError;
+  })();
+  const clear = () => { mruInFlight = null; };
+  mruInFlight.then(clear, clear);
+  return mruInFlight;
+}
+/* Land a fresh MRU over the titles already painted (snapshot or
+ * fresh catalogue): Jump back in / Continue Playing return as
+ * soon as the MRU source answers, without waiting for the rest
+ * of a catalogue refresh, and the fresh order persists into the
+ * snapshot (titles and other sections kept exactly as saved)
+ * so the next open paints it instantly. */
+function applyRecentIds(ids) {
+  catalogSectionsIds = { ...catalogSectionsIds, recentIds: ids.slice() };
+  sectionLists = { ...sectionLists, recent: ids.map(id =>
+    titleMap[id] || titleMap[String(id).toUpperCase()]
+      || titleMap[String(id).toLowerCase()]).filter(Boolean) };
+  renderCatalog();
+  renderHome();
+  const saved = loadSnapshot();
+  if (saved && saved.catalogData && Array.isArray(saved.catalogData.titles)
+    && saved.catalogData.titles.length
+    && (!saved.ownerXuid || !xuid || saved.ownerXuid === xuid)) {
+    saveSnapshot({ catalogData: { titles: saved.catalogData.titles,
+      sections: { ...(saved.catalogData.sections || {}),
+        recentIds: ids.slice() } } });
+  }
+}
+/* MRU-only refetch for an empty recent section (showView,
+ * visibilitychange): cheap, and the recovery path when the
+ * boot series exhausted against a dead MRU source. With no
+ * known streaming host yet, a full catalogue refresh is the
+ * only way to learn one. */
+async function refreshRecent() {
+  if (!signedIn || mruInFlight || !catalogLoaded
+    || sectionLists.recent.length) return;
+  if (!lastCloudHost) { refreshCatalog(); return; }
+  const owner = xuid;
+  try {
+    const ids = await recentIdsWithRetry(lastCloudHost);
+    if (!signedIn || xuid !== owner) return;
+    applyRecentIds(ids);
+  } catch (e) { /* still empty; the next Home/Xcloud entry retries */ }
+}
 async function fetchOfficialTitleIds() {
   const validate = (data) => {
     if (!data || typeof data !== 'object' || !Array.isArray(data.Products)) return null;
@@ -1488,6 +1605,7 @@ async function refreshCatalogInner(gen) {
     const region = pickRegion(regions, settings.signaling_cloud);
     if (!region || !region.baseUri) throw new Error('No streaming region available');
     const host = region.baseUri.replace(/^https?:\/\//, '').replace(/\/$/, '');
+    lastCloudHost = host;
 
     const titlesRes = await gssv('cloud', host, '/v2/titles', 'GET');
     const results = titlesRes && titlesRes.results;
@@ -1496,16 +1614,25 @@ async function refreshCatalogInner(gen) {
     // Curated galleries in parallel; each fails independently.
     const auxOrNull = (p) => p.catch(() => null);
     const idList = (list) => (list || []).map(item => item && item.id).filter(Boolean);
+    // The MRU series retries (see fetchRecentIds) and lands the
+    // moment it succeeds — over the snapshot titles already
+    // painted — instead of waiting for hydration and every
+    // gallery; freshRecentIds then protects that landed order
+    // from the intermediate painted-sections paint below.
+    let freshRecentIds = null;
+    const mruPromise = recentIdsWithRetry(host);
+    mruPromise.then(ids => {
+      if (gen !== catalogGen || !signedIn) return;
+      freshRecentIds = ids;
+      if (catalogLoaded) applyRecentIds(ids);
+    }, () => {});
     const auxPromise = Promise.all([
       auxOrNull(siglIds(SIGL_POPULAR)),
       auxOrNull(siglIds(SIGL_LEAVING)),
       auxOrNull(siglIds(SIGL_MKB)),
       auxOrNull(siglIds(SIGL_TOUCH)),
       auxOrNull(siglIds(SIGL_NEW)),
-      auxOrNull(gssv('cloud', host, '/v2/titles/mru?mr=25', 'GET').then(res => {
-        if (!res || !Array.isArray(res.results)) throw new Error('mru shape');
-        return res.results.map(item => item && item.details && item.details.productId).filter(Boolean);
-      })),
+      auxOrNull(mruPromise),
     ]);
 
     // Hydration (the app's getGamePassProducts): v2 entries merged
@@ -1607,7 +1734,9 @@ async function refreshCatalogInner(gen) {
     // hydration lands merged over the painted catalog instead, so
     // counts never shrink while the curated lists are in flight.
     applyCatalogData(hydrationPartial ? unionWithPainted(all) : all,
-      paintedSections, false);
+      freshRecentIds
+        ? { ...paintedSections, recentIds: freshRecentIds }
+        : paintedSections, false);
     const aux = await auxPromise;
     const auxPartial = aux.some(list => list === null);
     const partial = hydrationPartial || auxPartial;
@@ -1643,7 +1772,13 @@ async function refreshCatalogInner(gen) {
       || (savedTitles.length >= all.length
         && savedTitles.some(t => !freshIds.has(t.productId)));
     if (!partial || !savedIsFuller) {
-      saveSnapshot({ catalogData: { titles: candidate.map(projectTitle), sections } });
+      // Stamp schema v2 only when this save's recentIds are a
+      // fresh MRU (or a non-empty painted order standing because
+      // the fetch failed): a failed MRU over the v2-discarded
+      // empty list must stay un-stamped so the next open still
+      // discards/refetches instead of trusting the empty list.
+      saveSnapshot({ catalogData: { titles: candidate.map(projectTitle), sections } },
+        { stampSchema: aux[5] !== null || sections.recentIds.length > 0 });
     } else if (aux[5] !== null && saved && saved.catalogData) {
       // The fuller snapshot stands (titles/sections not
       // downgraded by a partial refresh), but a fresh MRU is
@@ -3650,6 +3785,7 @@ document.addEventListener('visibilitychange', () => {
   const snap = loadSnapshot();
   const age = snap && snap.savedAt ? Date.now() - snap.savedAt : Infinity;
   if (age > 15 * 60 * 1000) refreshCatalog();
+  else if (catalogLoaded && !sectionLists.recent.length) refreshRecent();
   if (planResult.kind === 'unknown') refreshPlan();
 });
 applyTheme();
