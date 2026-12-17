@@ -55,6 +55,7 @@ $helpers = ['ms_xsts_try', 'token_uhs', 'sisu_uhs', 'xsts_usable_for_sisu',
     'sisu_authorize_payload', 'device_token_with_retry',
     'sisu_authorize_with_recovery', 'refresh_reauth_required',
     'xsts_mint_classify', 'chain_state_load', 'chain_state_save',
+    'streamconnect_region_ip',
     'chain_failure_cooldown_remaining', 'chain_escalation_due',
     'plan_emerald_token_blaming', 'plan_emerald_should_stop',
     'plan_run_attempts'];
@@ -520,6 +521,38 @@ ok(!plan_response_cacheable(200, ['entitlements' => 'scalar']),
     'plan cache: scalar wrapper never cached/served');
 ok(!plan_response_cacheable(200, ['error' => 'BadRequest']),
     'plan cache: 200 error shape never cached');
+
+// ---- streamconnect region inheritance (2026-12-17 connect_failed)
+// The page's streamconnect call omitted forceRegionIp; once the
+// GSSV cache was keyed by region IP, connect reminted unforced
+// instead of reusing the session's Korea token. Absent key must
+// inherit the session cache region; an explicit value (incl. '')
+// always wins.
+$koreaCache = ['forceRegionIp' => '168.126.63.1', 'gsToken' => 'fake.gs'];
+ok(streamconnect_region_ip([], $koreaCache) === '168.126.63.1',
+    'connect region: absent key inherits session cache region (Korea)');
+ok(streamconnect_region_ip(['forceRegionIp' => '168.126.63.1'], null) === '168.126.63.1',
+    'connect region: explicit Korea honoured without cache');
+ok(streamconnect_region_ip(['forceRegionIp' => ''], $koreaCache) === '',
+    'connect region: explicit empty = deliberately unforced, no inherit');
+ok(streamconnect_region_ip(['forceRegionIp' => '4.2.2.2'], $koreaCache) === '4.2.2.2',
+    'connect region: explicit region beats cached region');
+ok(streamconnect_region_ip([], null) === '',
+    'connect region: absent key + no cache = unforced');
+ok(streamconnect_region_ip([], ['forceRegionIp' => 42]) === '',
+    'connect region: junk cached region never trusted');
+ok(streamconnect_region_ip(['forceRegionIp' => ['x']], $koreaCache) === '168.126.63.1',
+    'connect region: junk input type falls back to session cache');
+// Connect failure diag shape: stage/status/cache surface, codes only.
+$GLOBALS['keeper_diag'] = ['connectStage' => 'connect_post',
+    'connectStatus' => 403, 'gsCache' => 'hit', 'gsRegionForced' => 'yes'];
+$body = keeper_error_body('connect_failed');
+ok(($body['error'] ?? null) === 'connect_failed'
+    && ($body['diag']['connectStage'] ?? null) === 'connect_post'
+    && ($body['diag']['connectStatus'] ?? null) === 403
+    && ($body['diag']['gsCache'] ?? null) === 'hit',
+    'connect diag: stage/status/cache surface in error body');
+$GLOBALS['keeper_diag'] = [];
 
 // ---- diagnostics carry codes only
 keeper_diag_note('mintStatus', 401);

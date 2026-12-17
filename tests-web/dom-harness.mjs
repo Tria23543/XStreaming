@@ -12,6 +12,8 @@
  * stub keeper's request log.
  * Usage: node dom-harness.mjs <baseUrl> <mode>
  *   mode: signedin | signedout | snapshot | streamready | streamfailed
+ *         | streamconnectfail (STUB_STATE_MODE=ready +
+ *           STUB_CONNECT_FAIL=1: /connect refused with diag)
  *         | snapshotnocatalog | auxpartial | snapshotquality
  *         | snapshotgrow | planretry | snapshotmru
  *         | snapshotmruretry | snapshotmrurecover
@@ -1135,7 +1137,7 @@ if (mode === 'snapshotquality' || mode === 'snapshotgrow') {
 /* State-machine branches of the session flow, each against a stub run
  * with the matching STUB_STATE_MODE. Reduced boot: catalogue -> title
  * -> Start game -> drive the real player protocol. */
-if (mode === 'streamready' || mode === 'streamfailed') {
+if (mode === 'streamready' || mode === 'streamfailed' || mode === 'streamconnectfail') {
   doc.querySelector('#sidebar [data-view="xcloud"]').click();
   await waitFor(() => allText().includes('Stub Racing'), 'catalogue renders');
   const tile = [...doc.querySelectorAll('#xcloudBody .game-tile')]
@@ -1162,11 +1164,39 @@ if (mode === 'streamready' || mode === 'streamfailed') {
     ok(connects.length === 1, 'exactly one connect call for ReadyToConnect');
     ok(connects.length === 1 && connects[0].offering === 'xcloud'
       && connects[0].sessionId === 'SESSION1', 'connect call carries offering + session id');
+    // Regression (2026-12-17 connect_failed): the connect call must
+    // carry the same force-region IP as session create, or the
+    // keeper's region-keyed token cache remints unforced.
+    ok(connects.length === 1 && connects[0].forceRegionIp === '168.126.63.1',
+      'connect call carries the Korea force-region IP, got '
+        + (connects[0] && connects[0].forceRegionIp));
+    const playReq = reqs.find(r => r.action === 'gssv' && r.path && r.path.endsWith('/play'));
+    ok(!!playReq && playReq.forceRegionIp === connects[0].forceRegionIp,
+      'session create and connect agree on force-region IP');
     const stateIdx = reqs.findIndex(r => r.action === 'gssv' && r.path && r.path.endsWith('/state'));
     const connectIdx = reqs.indexOf(connects[0]);
     const confIdx = reqs.findIndex(r => r.action === 'gssv' && r.path && r.path.endsWith('/configuration'));
     ok(stateIdx > -1 && connectIdx > stateIdx && confIdx > connectIdx,
       'order: state (ReadyToConnect) -> connect -> configuration');
+  } else if (mode === 'streamconnectfail') {
+    await waitFor(() => !doc.querySelector('#alertModal').hidden, 'failure alert shows');
+    ok(true, 'failure alert shows');
+    const alertText = text('#alertModal');
+    ok(alertText.includes('[StartSession] Fail:connect_failed'),
+      'alert names connect_failed');
+    ok(alertText.includes('connectStage=connect_post')
+      && alertText.includes('connectStatus=403'),
+      'alert surfaces codes-only connect diag (stage+status)');
+    ok(alertText.includes('gsCache=hit') && alertText.includes('gsRegionForced=yes'),
+      'alert surfaces token-cache diag facts');
+    ok(!framePosts().some(p => p.type === 'startSessionEnd'), 'no startSessionEnd on connect failure');
+    const reqs = await getRequests();
+    const connects = reqs.filter(r => r.action === 'streamconnect');
+    ok(connects.length === 1 && connects[0].forceRegionIp === '168.126.63.1',
+      'failed connect still carried the Korea force-region IP');
+    doc.querySelector('#alertOk').click();
+    await sleep(300);
+    ok(visible('xcloud'), 'alert Confirm returns to Xcloud');
   } else {
     await waitFor(() => !doc.querySelector('#alertModal').hidden, 'failure alert shows');
     ok(true, 'failure alert shows');

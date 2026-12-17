@@ -308,6 +308,11 @@ async function keeper(action, body) {
   if (!res.ok) {
     const err = new Error((data && data.error) || ('HTTP ' + res.status));
     err.code = (data && data.error) || res.status;
+    // Codes-only keeper diagnostics (stage/status/cache facts,
+    // never tokens) ride along so a stream failure alert can show
+    // WHY, not just the bare code (connect_failed, 2026-12-17).
+    err.status = res.status;
+    if (data && data.diag && typeof data.diag === 'object') err.diag = data.diag;
     throw err;
   }
   return data;
@@ -3188,7 +3193,15 @@ class StreamSession {
       if (state === 'ReadyToConnect') {
         if (attempts >= 180) throw 'Streaming failed: timed out waiting for the session to become ready';
         attempts++;
-        await keeper('streamconnect', { offering: this.offering, host: this.host, sessionId: this.sessionId });
+        // forceRegionIp MUST ride along exactly like gssv() and
+        // fetchRegions(): the keeper's token cache is keyed by it,
+        // and omitting it made /connect remint an unforced token
+        // from the hosting egress instead of reusing the session's
+        // region-forced one -> connect_failed (2026-12-17).
+        await keeper('streamconnect', {
+          offering: this.offering, host: this.host, sessionId: this.sessionId,
+          forceRegionIp: settings.force_region_ip || undefined,
+        });
         await sleepMs(1000);
         continue;
       }
@@ -3270,7 +3283,17 @@ function startFailMessage(e) {
   if (e && typeof e.message === 'string' && e.message.indexOf('400') > -1) {
     return '[StartSession] Fail:Permission denied for streaming or cloud gaming. Please verify your login status and try logging in again. For cloud gaming, ensure you have an active XGPU subscription. For non-XGPU games, verify that you own the game.';
   }
-  return '[StartSession] Fail:' + errText(e);
+  // Append the keeper's codes-only diag (stage/status/cache) when
+  // present: 'connect_failed' alone was undiagnosable live.
+  let diag = '';
+  if (e && e.diag && typeof e.diag === 'object') {
+    const parts = Object.entries(e.diag)
+      .filter(([, v]) => ['string', 'number', 'boolean'].includes(typeof v))
+      .slice(0, 8)
+      .map(([k, v]) => k + '=' + v);
+    if (parts.length) diag = ' (' + parts.join(' ') + ')';
+  }
+  return '[StartSession] Fail:' + errText(e) + diag;
 }
 async function onXcloudReady() {
   if (!streamCtx || streamSession) return;

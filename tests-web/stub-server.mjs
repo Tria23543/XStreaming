@@ -6,6 +6,9 @@
  * Env: STUB_SIGNED_IN=1 (default) | 0
  *      STUB_PLAN=none (default) | active
  *      STUB_STATE_MODE=provisioned (default) | ready | failed
+ *      STUB_CONNECT_FAIL=1 streamconnect -> 502 connect_failed
+ *        with codes-only diag (the live 2026-12-17 shape; the
+ *        alert must surface stage/status, not the bare code)
  *      STUB_SLOW_CATALOG=<ms> delay the /v2/titles response
  *        (mobile-data catalog load; loading-state assertions)
  *      STUB_FAIL_CHUNK_ONCE=1 first v3 products POST -> 500
@@ -223,6 +226,7 @@ function keeper(req, res, url) {
       action, offering: input.offering, host: input.host, path: input.path,
       method: input.method, body: input.body, headers: input.headers,
       sessionId: input.sessionId,
+      forceRegionIp: input.forceRegionIp,
     });
     switch (action) {
       case 'session': return json(res, SIGNED_IN
@@ -263,6 +267,15 @@ function keeper(req, res, url) {
         if (!['xcloud', 'xhome'].includes(input.offering)
           || !/^[A-Za-z0-9-]+$/.test(input.sessionId || '')) {
           return json(res, { error: 'bad_request' }, 400);
+        }
+        if (process.env.STUB_CONNECT_FAIL === '1') {
+          return json(res, {
+            error: 'connect_failed',
+            diag: {
+              connectStage: 'connect_post', connectStatus: 403,
+              gsCache: 'hit', gsRegionForced: 'yes',
+            },
+          }, 502);
         }
         sessionState.connected = true;
         return json(res, { connected: true });

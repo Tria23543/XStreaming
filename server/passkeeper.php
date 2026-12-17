@@ -2825,6 +2825,29 @@ function action_gssv(): void
         $headers['Content-Type'] = 'application/json';
     }
     [$status, , $data, $raw] = http_json($method, $url, $headers, $body);
+    // Session-create failures carried no stage/status the page
+    // could show (a bare upstream body, or non-JSON): attach
+    // codes-only diag (stage + upstream status + sanitised error
+    // code + token-cache facts; never the body or any token).
+    if ($status >= 400 && $method === 'POST'
+        && preg_match('#^/v5/sessions/(cloud|home)/play$#', $path) === 1) {
+        $diag = keeper_diag();
+        $diag['stage'] = 'session_create';
+        $diag['upstreamStatus'] = $status;
+        $code = upstream_error_code($data);
+        if ($code !== null) {
+            $diag['upstreamError'] = $code;
+        }
+        $out = is_array($data) ? $data : ['error' => 'session_create_failed'];
+        if (!isset($out['diag'])) {
+            $out['diag'] = $diag;
+        }
+        http_response_code($status);
+        header('Content-Type: application/json');
+        header('Cache-Control: no-store');
+        echo json_encode($out);
+        exit;
+    }
     http_response_code($status);
     header('Content-Type: application/json');
     header('Cache-Control: no-store');
@@ -2832,28 +2855,68 @@ function action_gssv(): void
     exit;
 }
 
+/**
+ * Region IP the /connect handshake must mint/reuse its GSSV token
+ * under. The app holds ONE streaming token (minted with the
+ * force-region x-forwarded-for) and uses it for create, state and
+ * sendMSALAuth alike. The keeper split that invariant: create/state
+ * arrive via action_gssv carrying forceRegionIp, but the page's
+ * streamconnect call did not — harmless while the token cache
+ * ignored region (the Korea-minted token was reused), fatal once
+ * the cache was keyed by region IP (d18407e, 2026-12-16): connect
+ * then saw wantIp='' against a Korea cache entry, reminted WITHOUT
+ * x-forwarded-for from the hosting egress, clobbered the cache, and
+ * POSTed /connect with a token from a different market/region set
+ * than the session was created under -> upstream refused ->
+ * connect_failed (owner live 2026-12-17, Retro Classics; played
+ * fine 2026-12-10). An explicit forceRegionIp in the input always
+ * wins (including '' = deliberately unforced); when the key is
+ * absent the session's own cached region is inherited, so even a
+ * stale cached page bundle connects with the session's token.
+ * Pure, so tests can pin the decision table.
+ */
+function streamconnect_region_ip(array $input, ?array $cached): string
+{
+    if (array_key_exists('forceRegionIp', $input)
+        && is_string($input['forceRegionIp'])) {
+        return $input['forceRegionIp'];
+    }
+    $ip = $cached['forceRegionIp'] ?? '';
+    return is_string($ip) ? $ip : '';
+}
+
 /** Mint (and briefly cache in the session record) a GSSV streaming token. */
-function gssv_token(string $uid, array &$vault, string $offering, array $input): string
+function gssv_token(string $uid, array &$vault, string $offering, array $input,
+    bool $inheritCachedRegion = false): string
 {
     // The streaming token is account material: cached per account,
     // encrypted under that account's wrap key.
     $cacheFile = user_cache_path($uid, 'gs_' . $offering . '.enc');
     $cached = load_json_file($cacheFile, user_wrap_key($uid));
-    $wantIp = (!empty($input['forceRegionIp']) && is_string($input['forceRegionIp']))
-        ? $input['forceRegionIp'] : '';
+    // Only /connect inherits the cached region (see
+    // streamconnect_region_ip): regions/catalogue/session calls
+    // always state the current setting, so a Korea -> Default
+    // change still remints unforced there.
+    $wantIp = $inheritCachedRegion
+        ? streamconnect_region_ip($input, $cached)
+        : ((!empty($input['forceRegionIp']) && is_string($input['forceRegionIp']))
+            ? $input['forceRegionIp'] : '');
+    keeper_diag_note('gsRegionForced', $wantIp !== '' ? 'yes' : 'no');
     if ($cached !== null && ($cached['expiresAt'] ?? 0) > time() + 60
         && !empty($cached['gsToken'])
         && ($cached['forceRegionIp'] ?? '') === $wantIp) {
+        keeper_diag_note('gsCache', 'hit');
         return $cached['gsToken'];
     }
+    keeper_diag_note('gsCache', 'miss');
     $xsts = mint_xsts_recovering($uid, $vault, 'http://gssv.xboxlive.com/', false, false);
     $headers = [
         'Content-Type'  => 'application/json',
         'Cache-Control' => 'no-store, must-revalidate, no-cache',
         'x-gssv-client' => 'XboxComBrowser',
     ];
-    if (!empty($input['forceRegionIp']) && is_string($input['forceRegionIp'])) {
-        $headers['x-forwarded-for'] = $input['forceRegionIp'];
+    if ($wantIp !== '') {
+        $headers['x-forwarded-for'] = $wantIp;
     }
     // Mirror the app's getStreamToken callers: cloud mints against
     // the xgpuweb offering first and falls back to xgpuwebf2p; the
@@ -2866,10 +2929,12 @@ function gssv_token(string $uid, array &$vault, string $offering, array $input):
             'https://' . $label . '.gssv-play-prod.xboxlive.com/v2/login/user',
             $headers, json_encode(['token' => $xsts['Token'], 'offeringId' => $label]));
         if ($status === 200 && is_array($data) && !empty($data['gsToken'])) {
+            keeper_diag_note('gsOffering', $label);
             break;
         }
         $data = null;
     }
+    keeper_diag_note('gsMintStatus', $status);
     // A-10: durationInSeconds is required too — validity derives from it.
     need($status === 200 && is_array($data) && !empty($data['gsToken'])
         && isset($data['durationInSeconds']) && (int) $data['durationInSeconds'] > 0, 'StreamingToken');
@@ -2928,6 +2993,7 @@ function action_streamconnect(): void
         fail('bad_request', 400, 'streamconnect');
     }
     $vault = require_vault($uid);
+    keeper_diag_note('connectStage', 'lpt');
 
     // The lpt is account material: per-account cache, account key.
     $cacheFile = user_cache_path($uid, 'lpt.enc');
@@ -2971,17 +3037,31 @@ function action_streamconnect(): void
         }
     }
 
-    $gsToken = gssv_token($uid, $vault, $offering, $input);
+    keeper_diag_note('connectStage', 'gssv_token');
+    // Inherit the session's cached region when the page did not
+    // state one: /connect must present the same token family the
+    // session was created under (see streamconnect_region_ip).
+    $gsToken = gssv_token($uid, $vault, $offering, $input, true);
     $url = 'https://' . $host
         . '/v5/sessions/' . $type . '/' . $sessionId . '/connect';
-    [$status, , , $raw] = http_json('POST', $url, [
+    keeper_diag_note('connectStage', 'connect_post');
+    [$status, , $data] = http_json('POST', $url, [
         'Authorization' => 'Bearer ' . $gsToken,
         'Content-Type'  => 'application/json',
         'Cache-Control' => 'no-store, must-revalidate, no-cache',
     ], json_encode(['userToken' => $lpt]));
     if ($status < 200 || $status >= 300) {
         klog('stream', 'connect_status_' . $status);
-        fail('connect_failed', 502, 'streamconnect');
+        // Codes-only diag: stage, upstream status, sanitised
+        // upstream error code, token-cache facts. No body, no
+        // token material — the page shows these in the alert so a
+        // live failure is diagnosable from a screenshot.
+        keeper_diag_note('connectStatus', $status);
+        $code = upstream_error_code($data);
+        if ($code !== null) {
+            keeper_diag_note('connectError', $code);
+        }
+        fail_with_diag('connect_failed', 502, 'streamconnect');
     }
     json_out(['connected' => true]);
 }
