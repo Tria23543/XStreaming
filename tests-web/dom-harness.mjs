@@ -604,6 +604,20 @@ if (mode === 'signedin') {
   const remoteRecv = diagEvents.find(e => e.stage === 'ice_remote_received');
   ok(remoteRecv && remoteRecv.remoteTotal === 4 && remoteRecv.remoteHost === 4,
     'diag remote candidate type counts');
+  // Fullscreen-on-Play: jsdom has no element fullscreen, so the
+  // Play tap must report the unsupported path (never throw, never
+  // block the stream) — and the standalone-install head tags
+  // that give iPhone Safari its no-tab-bar route must be present.
+  const fsDiag = diagEvents.find(e => e.stage === 'fullscreen');
+  ok(fsDiag && fsDiag.result === 'unsupported',
+    'fullscreen requested on Play, unsupported reported codes-only');
+  ok(!!doc.querySelector('link[rel="manifest"]'),
+    'web app manifest linked (standalone install)');
+  ok(doc.querySelector('meta[name="apple-mobile-web-app-capable"]')
+      ?.getAttribute('content') === 'yes',
+    'apple-mobile-web-app-capable yes (iPhone home-screen fullscreen)');
+  ok(!!doc.querySelector('link[rel="apple-touch-icon"]'),
+    'apple touch icon present');
   ok(!JSON.stringify(diagEvents).includes('10.0.0.5')
     && !JSON.stringify(diagEvents).includes('192.168.1.10')
     && !JSON.stringify(diagEvents).includes('194.177.160.159'),

@@ -2923,6 +2923,109 @@ function applyPerfVisibility() {
 }
 
 let streamReturnView = null;
+/* Fullscreen on Play. Desktop/Android Chrome and iPad Safari
+ * support element fullscreen: request it on the stream view
+ * synchronously inside the Play tap (the user gesture the API
+ * requires), then try to lock landscape. iPhone Safari has NO
+ * element fullscreen — the only no-tab-bar route there is
+ * Add to Home Screen (manifest + apple-mobile-web-app-capable
+ * in index.html), which launches standalone; detect that and
+ * skip. Video-element fullscreen is deliberately never used:
+ * it would hide the pad overlay. Every failure is swallowed —
+ * fullscreen is an enhancement, never a stream blocker — and
+ * reported codes-only via stream diag. */
+function isStandaloneDisplay() {
+  try {
+    return window.navigator.standalone === true
+      || window.matchMedia('(display-mode: fullscreen)').matches
+      || window.matchMedia('(display-mode: standalone)').matches;
+  } catch (e) { return false; }
+}
+function enterStreamFullscreen() {
+  if (isStandaloneDisplay()) {
+    streamDiag({ stage: 'fullscreen', result: 'standalone' });
+    return;
+  }
+  const el = $('#view-stream');
+  const req = el.requestFullscreen || el.webkitRequestFullscreen;
+  if (!req) {
+    streamDiag({ stage: 'fullscreen', result: 'unsupported' });
+    return;
+  }
+  if (document.fullscreenElement || document.webkitFullscreenElement) return;
+  let p;
+  try {
+    p = el.requestFullscreen
+      ? el.requestFullscreen({ navigationUI: 'hide' })
+      : el.webkitRequestFullscreen();
+  } catch (e) {
+    // Older engines throw on the options argument; retry plain.
+    try { p = req.call(el); } catch (e2) {
+      streamDiag({ stage: 'fullscreen', result: 'rejected' });
+      return;
+    }
+  }
+  const lockLandscape = () => {
+    try {
+      const o = window.screen && window.screen.orientation;
+      if (o && o.lock) o.lock('landscape').catch(() => {});
+    } catch (e) { /* orientation lock is best-effort */ }
+  };
+  if (p && p.then) {
+    p.then(() => {
+      streamDiag({ stage: 'fullscreen', result: 'entered' });
+      lockLandscape();
+    }).catch(() => {
+      streamDiag({ stage: 'fullscreen', result: 'rejected' });
+    });
+  } else {
+    streamDiag({ stage: 'fullscreen', result: 'requested' });
+    lockLandscape();
+  }
+}
+function exitStreamFullscreen() {
+  try {
+    const o = window.screen && window.screen.orientation;
+    if (o && o.unlock) o.unlock();
+  } catch (e) { /* best-effort */ }
+  try {
+    if (document.fullscreenElement && document.exitFullscreen) {
+      document.exitFullscreen().catch(() => {});
+    } else if (document.webkitFullscreenElement
+        && document.webkitExitFullscreen) {
+      document.webkitExitFullscreen();
+    }
+  } catch (e) { /* best-effort */ }
+}
+/* Keep the stream exactly the visible viewport even while the
+ * browser chrome (Safari tab/address bar) is present: dvh in
+ * CSS covers most engines, and visualViewport tracks the real
+ * visible height as chrome shows/hides mid-stream. The pad is
+ * rebuilt from window size on resize; visualViewport changes
+ * (chrome collapse) do not always fire window resize on iOS,
+ * so listen to both. */
+function syncStreamViewport() {
+  const vv = window.visualViewport;
+  if (vv && vv.height) {
+    document.documentElement.style.setProperty(
+      '--stream-h', Math.round(vv.height) + 'px');
+  }
+}
+if (window.visualViewport) {
+  window.visualViewport.addEventListener('resize', () => {
+    syncStreamViewport();
+    if (streamCtx) { buildVirtualPad(); applyVpadVisibility(); }
+  });
+}
+document.addEventListener('fullscreenchange', () => {
+  syncStreamViewport();
+  if (streamCtx) { buildVirtualPad(); applyVpadVisibility(); }
+});
+document.addEventListener('webkitfullscreenchange', () => {
+  syncStreamViewport();
+  if (streamCtx) { buildVirtualPad(); applyVpadVisibility(); }
+});
+
 function startStream(mode, targetId, targetName) {
   if (!targetId) return;
   streamReturnView = (currentView === 'home' || currentView === 'consoles'
@@ -2943,6 +3046,10 @@ function startStream(mode, targetId, targetName) {
   perfVisibleSession = null;
   perfCarry = { br: null, decode: null };
   showView('stream');
+  // Still inside the Play tap's user gesture: go fullscreen
+  // (where supported) before any async stream work starts.
+  syncStreamViewport();
+  enterStreamFullscreen();
   $('#streamConnecting').hidden = false;
   $('#streamConnecting').textContent = 'Connecting…';
   $('#streamFailed').hidden = true;
@@ -3004,6 +3111,7 @@ function exitStream() {
     session.stopStream().catch(() => {});
   }
   streamCtx = null;
+  exitStreamFullscreen();
   stopGpLoop();
   const f = $frame();
   f.src = 'about:blank';
